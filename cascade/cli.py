@@ -26,7 +26,8 @@ from .providers.usage import Usage
 from .tools import build_tool_registry
 from .ui import render_header, render_response, render_comparison
 from .ui.output import render_error, stream_response
-from .ui.theme import console, CYAN, VIOLET
+from .theme import PALETTE
+from .ui.output import console
 from .plugins import FileOpsPlugin
 from .agents.loader import load_agents_from_dict
 from .agents.runner import AgentRunner
@@ -88,7 +89,15 @@ class CascadeCore:
                 try:
                     self.providers[provider_name] = provider_class(config)
                 except Exception as e:
-                    console.print(f"Failed to initialize {provider_name}: {e}", style="dim red")
+                    console.print(f"Failed to initialize {provider_name}: {e}", style=PALETTE.err)
+        # Link transport-level fallbacks now that every instance exists: a
+        # provider whose endpoint produces nothing hands the request to its
+        # configured sibling (e.g. self-hosted deepseek -> openrouter).
+        for provider in self.providers.values():
+            target = getattr(provider.config, "fallback_provider", None)
+            if target and target in self.providers:
+                provider.latency_fallback = self.providers[target]
+                provider.latency_fallback_name = target
         self._wire_provider_hooks()
 
     def _build_permission_engine(self):
@@ -691,7 +700,7 @@ class CascadeCore:
         """Interactive chat mode."""
         prov = self.get_provider(provider)
         render_header("CASCADE CHAT", f"Model: {prov.config.model}")
-        console.print("\nType 'quit' or 'exit' to leave\n", style=f"dim {CYAN}")
+        console.print("\nType 'quit' or 'exit' to leave\n", style=PALETTE.accent)
 
         messages = []
 
@@ -700,7 +709,7 @@ class CascadeCore:
                 prompt = click.prompt(f"[{prov.name}]", default="", show_default=False)
 
                 if prompt.lower() in ["quit", "exit"]:
-                    console.print("Goodbye!", style=f"dim {VIOLET}")
+                    console.print("Goodbye!", style=PALETTE.text_dim)
                     break
 
                 if not prompt.strip():
@@ -710,7 +719,7 @@ class CascadeCore:
                 render_response(response, provider=prov.name)
                 messages.append({"prompt": prompt, "response": response})
         except KeyboardInterrupt:
-            console.print("\n\nInterrupted.", style="dim red")
+            console.print("\n\nInterrupted.", style=PALETTE.err)
 
     def analyze(self, file_path: str, prompt: Optional[str] = None, provider: Optional[str] = None) -> str:
         """Analyze a file with AI."""
@@ -1003,7 +1012,7 @@ def benchmark(
         click.echo(encoded)
         return
 
-    console.print("\n[bold]Local harness benchmark[/bold]", style=CYAN)
+    console.print("\n[bold]Local harness benchmark[/bold]", style=PALETTE.accent)
     console.print(
         f"  tool batch: {report.serial_seconds * 1000:.2f} ms serial → "
         f"{report.parallel_seconds * 1000:.2f} ms parallel "
@@ -1041,11 +1050,11 @@ def init_project(project_type):
     project_dir = Path(".").resolve()
     detected = detect_project_type(project_dir)
 
-    console.print("\n[bold]CASCADE Init[/bold]", style=CYAN)
+    console.print("\n[bold]CASCADE Init[/bold]", style=PALETTE.accent)
     console.print(f"Project directory: {project_dir}\n", style="dim")
 
     if project_type is None:
-        console.print(f"Detected project type: {detected}", style=f"bold {CYAN}")
+        console.print(f"Detected project type: {detected}", style=f"bold {PALETTE.accent}")
         console.print()
         for i, pt in enumerate(PROJECT_TYPES, 1):
             marker = " (detected)" if pt == detected else ""
@@ -1090,7 +1099,7 @@ def init_project(project_type):
         enable_agents=features["agents"],
         enable_context=features["context"],
     )
-    console.print(f"\n{summary}\n", style=f"bold {CYAN}")
+    console.print(f"\n{summary}\n", style=f"bold {PALETTE.accent}")
 
 
 @cli.command()
@@ -1107,7 +1116,7 @@ def history(limit, search):
         console.print("No sessions found.", style="dim")
         return
 
-    console.print(f"\nConversation history ({len(sessions)} sessions):\n", style=f"bold {CYAN}")
+    console.print(f"\nConversation history ({len(sessions)} sessions):\n", style=f"bold {PALETTE.accent}")
     for s in sessions:
         title = s["title"] or "(untitled)"
         console.print(

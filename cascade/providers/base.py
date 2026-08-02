@@ -55,6 +55,12 @@ class ProviderConfig:
     # True}). Pins good-quant hosts so throughput-sorted routing cannot silently
     # truncate completions. None means send no routing hint.
     provider_preferences: Optional[dict] = None
+    # Transport-level fallback: the provider NAME a request reruns on when this
+    # endpoint has produced nothing (connection failure, or no first token
+    # within first_token_deadline seconds). Wired to a live instance by
+    # CascadeCore after all providers are built.
+    fallback_provider: Optional[str] = None
+    first_token_deadline: Optional[float] = None
 
 
 class BaseProvider(ABC):
@@ -67,6 +73,12 @@ class BaseProvider(ABC):
         self.name = self.__class__.__name__
         self._last_usage: Optional[Usage] = None
         self._last_round_usage: Optional[Usage] = None
+        # Who ACTUALLY served the last request, as (provider name, model).
+        # None means this provider served it itself. A latency fallback sets
+        # this so cost and on-screen attribution follow the endpoint that did
+        # the work -- crediting a paid fallback to a free self-hosted lane
+        # would silently report $0.00 for real spend.
+        self._last_served_by: Optional[tuple[str, str]] = None
         # Wired by CascadeCore after construction so TOOL_CALL/TOOL_RESULT
         # hooks fire inside every provider tool loop. None disables hooks.
         self.hook_runner: Optional["HookRunner"] = None
@@ -83,6 +95,11 @@ class BaseProvider(ABC):
     def last_usage(self) -> Optional[Usage]:
         """Usage accumulated over the last call (all tool rounds) — spend."""
         return self._last_usage
+
+    @property
+    def last_served_by(self) -> Optional[tuple[str, str]]:
+        """``(provider, model)`` that served the last request, or None for self."""
+        return self._last_served_by
 
     @property
     def last_round_usage(self) -> Optional[Usage]:
