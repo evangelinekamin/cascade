@@ -5,6 +5,15 @@ from pathlib import Path
 from typing import Optional, Dict, Any, Collection
 import yaml
 
+from .models import (
+    DEFAULT_MODELS,
+    ESCALATION_TARGETS,
+    FALLBACK_MODELS,
+    FAST_MODELS,
+    LATENCY_FALLBACKS,
+    RECON_MODEL,
+    ROUTER_MODEL,
+)
 from .providers.base import ProviderConfig
 from .theme import MODE_CYCLE, MODES
 
@@ -12,7 +21,7 @@ from .theme import MODE_CYCLE, MODES
 _DEFAULT_MODE_CONFIG = {
     mode_name: {
         "provider": mode_cfg["provider"],
-        "model": "",
+        "model": mode_cfg["model"],
     }
     for mode_name, mode_cfg in MODES.items()
 }
@@ -62,27 +71,30 @@ class ConfigManager:
                 "gemini": {
                     "enabled": False,
                     "api_key": "${GEMINI_API_KEY}",
-                    "model": "gemini-3.1-pro-preview",
-                    "fast_model": "gemini-3-flash-preview",
+                    "model": DEFAULT_MODELS["gemini"],
+                    "fast_model": FAST_MODELS["gemini"],
                     "temperature": 0.7,
                 },
                 "claude": {
                     "enabled": False,
                     "api_key": "${CLAUDE_API_KEY}",
-                    "model": "claude-opus-4-8",
-                    "fast_model": "claude-sonnet-5",
+                    "model": DEFAULT_MODELS["claude"],
+                    "fast_model": FAST_MODELS["claude"],
                     "temperature": 0.7,
                 },
                 "openrouter": {
                     "enabled": False,
                     "api_key": "${OPENROUTER_API_KEY}",
-                    "model": "qwen/qwen3.5-9b",
-                    "fallback_model": "minimax/minimax-m2.5",
+                    "model": DEFAULT_MODELS["openrouter"],
+                    # A failed run hands off to the stronger glm provider
+                    # rather than staying on the bulk model.
+                    "escalate_to": ESCALATION_TARGETS["openrouter"],
+                    "fallback_model": FALLBACK_MODELS["openrouter"],
                     # Speed-over-quality one-shot tier (/ultrafast, /fast): fast,
                     # cheap, and -- unlike the old mercury-2 default (9% cache-hit)
                     # -- it caches well (~93%), so it stays cheap under Cascade's
                     # cache-heavy traffic instead of cold-prefilling every turn.
-                    "fast_model": "stepfun/step-3.7-flash",
+                    "fast_model": FAST_MODELS["openrouter"],
                     "temperature": 0.7,
                     # Pin good-quant fast upstream hosts. Throughput-sorted
                     # routing silently truncates completions, so prefer known
@@ -99,7 +111,14 @@ class ConfigManager:
                 "openai": {
                     "enabled": False,
                     "api_key": "${OPENAI_API_KEY}",
-                    "model": "gpt-5.6-terra",
+                    "model": DEFAULT_MODELS["openai"],
+                    "temperature": 0.7,
+                },
+                "kimi": {
+                    "enabled": False,
+                    "api_key": "${KIMI_API_KEY}",
+                    "base_url": "https://api.moonshot.ai/v1",
+                    "model": DEFAULT_MODELS["kimi"],
                     "temperature": 0.7,
                 },
                 "local": {
@@ -108,7 +127,7 @@ class ConfigManager:
                     "enabled": False,
                     "requires_key": False,
                     "base_url": "http://127.0.0.1:8080/v1",
-                    "model": "qwen36",
+                    "model": DEFAULT_MODELS["local"],
                     "temperature": 0.7,
                     # Self-hosted small window -- keeps the agentic loop from
                     # overflowing a 32K-context local model.
@@ -120,13 +139,28 @@ class ConfigManager:
                     "enabled": False,
                     "requires_key": False,
                     "base_url": "http://512s2.netbird.cloud:52415/v1",
-                    "model": "pipenetwork/GLM-5.2-MLX-8bit",
+                    "model": DEFAULT_MODELS["glm"],
                     "temperature": 0.7,
                     "context_window": 32768,
                 },
+                "deepseek": {
+                    # Self-hosted DeepSeek on a mesh endpoint. When it has
+                    # produced nothing within the deadline (offline, cold model
+                    # swap, unroutable address), the request reruns on
+                    # openrouter's hosted twin.
+                    "enabled": False,
+                    "requires_key": False,
+                    "base_url": "http://127.0.0.1:8210/v1",
+                    "model": DEFAULT_MODELS["deepseek"],
+                    "temperature": 0.7,
+                    "context_window": 1048576,
+                    "first_token_deadline": 20,
+                    "fallback_provider": LATENCY_FALLBACKS["deepseek"],
+                    "escalate_to": ESCALATION_TARGETS["deepseek"],
+                },
             },
             "defaults": {
-                "provider": "gemini",
+                "provider": "kimi",
                 "theme": "deep-stream",
             },
             "modes": _DEFAULT_MODE_CONFIG,
@@ -193,11 +227,11 @@ class ConfigManager:
                 "enabled": True,
                 "modes": ["design", "plan", "build", "test"],
                 "router_provider": "openrouter",
-                "router_model": "openai/gpt-oss-120b",
+                "router_model": ROUTER_MODEL,
                 "recon_provider": "openrouter",
-                "recon_model": "openai/gpt-oss-120b",
+                "recon_model": RECON_MODEL,
                 "fast_provider": "openrouter",
-                "fast_model": "stepfun/step-3.7-flash",
+                "fast_model": FAST_MODELS["openrouter"],
                 "fast_provider_preferences": {
                     "allow_fallbacks": True,
                     "require_parameters": True,
@@ -237,23 +271,17 @@ class ConfigManager:
             if not overwrite:
                 return
 
-        # Default models per provider
-        default_models = {
-            "gemini": "gemini-3.1-pro-preview",
-            "claude": "claude-opus-4-8",
-            "openai": "gpt-5.6-terra",
-            "openrouter": "qwen/qwen3.5-9b",
-        }
-
         entry["enabled"] = True
         # Never persist the OAuth secret: store a sentinel that get_provider_config
         # resolves read-through. Providers without a source CLI (e.g. openrouter's
         # pasted API key) keep storing their value.
         entry["api_key"] = _CLI_CREDENTIAL_SENTINELS.get(provider_name, token)
-        entry.setdefault("model", default_models.get(provider_name, ""))
+        entry.setdefault("model", DEFAULT_MODELS.get(provider_name, ""))
         if provider_name == "openrouter":
-            entry.setdefault("fallback_model", "minimax/minimax-m2.5")
-            entry.setdefault("fast_model", "stepfun/step-3.7-flash")
+            entry.setdefault("fallback_model", FALLBACK_MODELS["openrouter"])
+            entry.setdefault("fast_model", FAST_MODELS["openrouter"])
+        if provider_name == "kimi":
+            entry.setdefault("base_url", "https://api.moonshot.ai/v1")
         entry.setdefault("temperature", 0.7)
 
     def get_provider_config(self, provider_name: str) -> Optional[ProviderConfig]:
@@ -277,6 +305,8 @@ class ConfigManager:
             fallback_model=provider_data.get("fallback_model"),
             context_window=provider_data.get("context_window"),
             provider_preferences=provider_data.get("provider_preferences"),
+            fallback_provider=provider_data.get("fallback_provider"),
+            first_token_deadline=provider_data.get("first_token_deadline"),
         )
 
     def _resolve_api_key(self, value: str) -> str:
@@ -319,18 +349,28 @@ class ConfigManager:
 
     def get_default_provider(self) -> str:
         """Get the default provider name."""
-        return self.data.get("defaults", {}).get("provider", "gemini")
+        return self.data.get("defaults", {}).get("provider", "kimi")
 
     def get_mode_config(self, mode_name: str) -> Dict[str, str]:
-        """Return provider/model config for a mode with defaults applied."""
+        """Return provider/model config for a mode with builtin bindings applied.
+
+        The builtin binding is a provider/model PAIR. A user override of the
+        provider alone invalidates the builtin model with it -- otherwise the
+        old provider's model id would be sent to the new provider (e.g.
+        openrouter's "deepseek/..." id to a self-hosted endpoint). With no
+        explicit mode model, the new provider's own configured model applies.
+        """
         base = dict(_DEFAULT_MODE_CONFIG.get(mode_name, {}))
         raw = self.data.get("modes", {}).get(mode_name, {})
         if isinstance(raw, dict):
             provider = raw.get("provider")
             model = raw.get("model")
             if isinstance(provider, str) and provider.strip():
-                base["provider"] = provider.strip().lower()
-            if isinstance(model, str):
+                overridden = provider.strip().lower()
+                if overridden != base.get("provider"):
+                    base["model"] = ""
+                base["provider"] = overridden
+            if isinstance(model, str) and model.strip():
                 base["model"] = model.strip()
         return base
 
@@ -338,7 +378,7 @@ class ConfigManager:
         """Return the configured provider for a mode."""
         return self.get_mode_config(mode_name).get(
             "provider",
-            MODES.get(mode_name, {}).get("provider", "gemini"),
+            MODES.get(mode_name, {}).get("provider", "kimi"),
         )
 
     def get_mode_model_override(self, mode_name: str) -> str:
@@ -541,11 +581,11 @@ class ConfigManager:
             "local_router": True,
             "modes": ["design", "plan", "build", "test"],
             "router_provider": "openrouter",
-            "router_model": "openai/gpt-oss-120b",
+            "router_model": ROUTER_MODEL,
             "recon_provider": "openrouter",
-            "recon_model": "openai/gpt-oss-120b",
+            "recon_model": RECON_MODEL,
             "fast_provider": "openrouter",
-            "fast_model": "stepfun/step-3.7-flash",
+            "fast_model": FAST_MODELS["openrouter"],
             "fast_provider_preferences": {
                 "allow_fallbacks": True,
                 "require_parameters": True,

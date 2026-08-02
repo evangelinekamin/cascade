@@ -1,7 +1,7 @@
 """Syntax-highlighted code container with box-drawing border.
 
 Language label (accent color) top-left, "copy" top-right.
-Code bg #161b22, border #30363d.
+Colors are sourced from the canonical palette.
 """
 
 from rich.syntax import Syntax
@@ -9,7 +9,7 @@ from rich.text import Text
 from rich.panel import Panel
 from textual.widgets import Static
 
-from ..theme import PALETTE, get_accent
+from ..theme import PALETTE, get_provider_tint
 
 
 class CodeBlock(Static):
@@ -27,7 +27,7 @@ class CodeBlock(Static):
         self,
         code: str,
         language: str = "text",
-        provider: str = "gemini",
+        provider: str = "kimi",
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -37,7 +37,7 @@ class CodeBlock(Static):
 
     def render(self) -> Panel | Text:
         try:
-            accent = get_accent(self._provider)
+            accent = get_provider_tint(self._provider)
 
             syntax = Syntax(
                 self._code or "",
@@ -45,7 +45,7 @@ class CodeBlock(Static):
                 theme="native",
                 line_numbers=True,
                 word_wrap=False,
-                background_color=PALETTE.code_bg,
+                background_color=PALETTE.surface,
             )
 
             title = Text()
@@ -55,8 +55,8 @@ class CodeBlock(Static):
                 syntax,
                 title=title,
                 title_align="left",
-                border_style=PALETTE.border,
-                style=f"on {PALETTE.code_bg}",
+                border_style=PALETTE.edge,
+                style=f"on {PALETTE.surface}",
                 padding=(0, 1),
                 expand=True,
             )

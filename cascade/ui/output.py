@@ -1,26 +1,52 @@
-"""Output rendering for the one-shot `cascade-cli` commands.
+"""Rich rendering shared by Cascade's non-Textual command surfaces."""
 
-Self-contained: theme-accented headers plus plain text bodies. The old
-gutter/stream renderer machinery lived here for the Rich REPL, which is
-gone; one-shot output does not need incremental markdown rendering.
-"""
+from __future__ import annotations
 
 import sys
 from typing import Iterator
 
+from rich.console import Console
+from rich.panel import Panel
 from rich.text import Text
 
-from .theme import DEFAULT_THEME, console
+from ..theme import PALETTE, get_provider_tint
+
+
+console = Console()
+
+
+def render_header(title: str, subtitle: str = "") -> None:
+    header = Text(title, style=f"bold {PALETTE.bright}")
+    if subtitle:
+        header.append(f"\n{subtitle}", style=PALETTE.text_dim)
+    console.print(
+        Panel(
+            header,
+            border_style=PALETTE.rule,
+            padding=(1, 2),
+            expand=False,
+        )
+    )
+
+
+def render_footer(text: str, provider: str = "") -> None:
+    footer = Text(text, style=PALETTE.text_dim)
+    if provider:
+        footer.append(" · ", style=PALETTE.faint)
+        footer.append(provider, style=get_provider_tint(provider))
+    console.print(footer)
+
+
+def render_divider() -> None:
+    console.print(Text("─" * 80, style=PALETTE.rule))
 
 
 def _print_provider_header(provider: str) -> None:
     if not provider:
         return
-    theme = DEFAULT_THEME.get_provider(provider)
     header = Text()
-    header.append(f"{theme.abbreviation} ", style=f"bold {theme.accent}")
-    header.append("| ", style=f"dim {DEFAULT_THEME.palette.text_muted}")
-    header.append(f"[{provider}]", style=f"dim {DEFAULT_THEME.palette.text_dim}")
+    header.append("▌", style=get_provider_tint(provider))
+    header.append(f" {provider}", style=PALETTE.text_dim)
     console.print(header)
 
 
@@ -30,31 +56,24 @@ def render_response(
     thinking: str = "",
     language: str = "text",
 ) -> None:
-    """Render a complete response with a provider-accented header."""
+    """Render a complete response with a provider identity marker."""
+    del language
     if thinking:
-        palette = DEFAULT_THEME.palette
-        think_line = Text()
-        think_line.append("[thinking] ", style=f"dim {palette.text_dim}")
-        think_line.append(thinking[:200], style=f"dim {palette.text}")
+        think_line = Text("⏵ ", style=PALETTE.accent)
+        think_line.append(thinking[:200], style=PALETTE.text_dim)
         console.print(think_line)
-
     _print_provider_header(provider)
-    console.print(Text(text))
+    console.print(Text(text, style=PALETTE.text))
 
 
-def stream_response(
-    stream_iter: Iterator[str],
-    provider: str = "",
-) -> str:
+def stream_response(stream_iter: Iterator[str], provider: str = "") -> str:
     """Stream chunks to stdout as they arrive; return the full text."""
     _print_provider_header(provider)
-
     full_text = ""
     for chunk in stream_iter:
         full_text += chunk
         sys.stdout.write(chunk)
         sys.stdout.flush()
-
     if not full_text.endswith("\n"):
         sys.stdout.write("\n")
         sys.stdout.flush()
@@ -62,30 +81,20 @@ def stream_response(
 
 
 def render_error(text: str) -> None:
-    """Render an error message."""
-    palette = DEFAULT_THEME.palette
-    err = Text()
-    err.append("err ", style=f"bold {palette.error}")
-    err.append("| ", style=f"dim {palette.text_muted}")
-    err.append(text, style=palette.error)
+    err = Text("err ", style=f"bold {PALETTE.err}")
+    err.append("│ ", style=PALETTE.rule)
+    err.append(text, style=PALETTE.err)
     console.print(err)
 
 
 def render_comparison(results: list[dict]) -> None:
-    """Render comparison results from multiple providers."""
     for result in results:
-        provider = result.get("provider", "unknown")
-        response = result.get("response", "")
-        _print_provider_header(provider)
-        console.print(Text(response))
+        _print_provider_header(result.get("provider", "unknown"))
+        console.print(Text(result.get("response", ""), style=PALETTE.text))
         console.print()
 
 
 def render_thinking(text: str) -> None:
-    """Render thinking/processing output."""
-    palette = DEFAULT_THEME.palette
-    t = Text()
-    t.append("... ", style=f"dim {palette.spinner}")
-    t.append("| ", style=f"dim {palette.text_muted}")
-    t.append(text, style=f"dim {palette.text}")
-    console.print(t)
+    row = Text("⏵ ", style=PALETTE.accent)
+    row.append(text, style=PALETTE.text_dim)
+    console.print(row)

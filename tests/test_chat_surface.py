@@ -19,10 +19,10 @@ from cascade.history import HistoryDB
 from cascade.screens.main import MainScreen
 from cascade.swarm.lifecycle import RunContext
 from cascade.widgets.input_frame import InputFrame, ChatTextArea
+from cascade.widgets.run_panel import RunPanel
 from cascade.widgets.message import (
     QueuePreview,
     QueuedPromptRow,
-    TurnIndicator,
     summarize_queued_prompt,
 )
 
@@ -50,15 +50,13 @@ def test_summarize_queued_prompt_passthrough_truncate_and_line_count():
     assert "(+2 lines)" in multi
 
 
-def test_turn_indicator_render_shows_label_and_elapsed_clock():
-    ti = TurnIndicator()
-    ti._label = "calling read_file..."
-    ti._started_at = time.monotonic() - 3
-    out = _console_render(ti.render())
+def test_run_panel_render_shows_label_and_elapsed_clock():
+    panel = RunPanel(provider="claude", label="calling read_file...")
+    panel._started_at = time.monotonic() - 3
+    out = _console_render(panel.render())
     assert "calling read_file..." in out
-    assert "3s" in out
-    # The spinner glyph is present (first frame while idle).
-    assert TurnIndicator.SPINNER_FRAMES[0] in out
+    assert "0:03" in out
+    assert "⏵ running" in out
 
 
 def test_queued_prompt_row_render_shows_summary_and_affordance():
@@ -102,7 +100,7 @@ async def test_turn_indicator_pins_above_input_and_collapses_when_idle(
         async with app.run_test(size=(100, 30)) as pilot:
             await _settle(pilot)
             screen = app.screen
-            ti = screen.query_one(TurnIndicator)
+            ti = screen.query_one(RunPanel)
             frame = screen.query_one(InputFrame)
 
             # Idle: collapsed to zero height, contributing nothing.
@@ -112,7 +110,7 @@ async def test_turn_indicator_pins_above_input_and_collapses_when_idle(
             ti.start("claude", "thinking...")
             await pilot.pause()
             assert ti.active
-            assert ti.region.height == 1
+            assert ti.region.height == 3
             # Actually laid out and rendered (not just constructed).
             assert ti.render_line(0).text.strip() != ""
             # Docked at the bottom of the chat area, above the input frame.

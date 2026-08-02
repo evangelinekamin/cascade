@@ -31,7 +31,8 @@ def _cli_app(providers):
         config=manager,
         context_builder=SimpleNamespace(source_count=0),
         providers=providers,
-        tool_registry=SimpleNamespace(tool_names=lambda: list(_CHAT_TOOLS)),
+        # Shaped like the real thing: a plain dict of tool name -> ToolDef.
+        tool_registry={name: object() for name in _CHAT_TOOLS},
     )
 
 
@@ -92,3 +93,32 @@ def test_missing_providers_attr_does_not_crash():
     screen = MainScreen(active_provider="openrouter", mode="build")
     # Should not raise despite no `providers` attribute.
     screen._build_system_prompt(cli_app, "hi", "openrouter")
+
+
+def test_build_system_prompt_survives_a_tool_capable_provider():
+    """Regression: the dict registry has no .tool_names(); a direct-API
+    provider (deepseek/openrouter/local) reaching the guidance branch must
+    not crash the whole turn worker."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from cascade.screens.main import MainScreen
+    from cascade.tools import build_tool_registry
+
+    screen = MainScreen(active_provider="deepseek", mode="build", providers={})
+    prov = SimpleNamespace(
+        config=SimpleNamespace(model="mlx-community/DeepSeek-V4-Flash"),
+        _use_cli_proxy=False,
+        _use_oauth_cli=False,
+    )
+    cli_app = MagicMock()
+    cli_app.tool_registry = build_tool_registry()
+    cli_app.providers = {"deepseek": prov}
+    cli_app.prompt_pipeline = __import__(
+        "cascade.prompts.layers", fromlist=["PromptPipeline"]
+    ).PromptPipeline()
+    cli_app.config.get_prompt_config.return_value = {}
+    cli_app.context_builder.source_count = 0
+
+    out = screen._build_system_prompt(cli_app, "hello", "deepseek")
+    assert out is None or isinstance(out, str)

@@ -1,92 +1,91 @@
-"""Tests for the cascade theme system."""
+"""Contract tests for Cascade's canonical visual system."""
 
-from cascade.ui.theme import (
-    ColorPalette,
-    ProviderTheme,
-    DEFAULT_THEME,
-    PROVIDER_THEMES,
-    CYAN,
-    VIOLET,
-    DARK_BG,
-    LIGHT_TEXT,
-    THEME,
-    console,
-    render_header,
-    render_footer,
-    render_divider,
+from dataclasses import FrozenInstanceError
+from pathlib import Path
+
+import pytest
+from rich.cells import cell_len
+
+from cascade.theme import (
+    MODES,
+    PALETTE,
+    PROVIDER_TINT,
+    get_available_modes,
+    get_provider_tint,
+    theme_variables,
 )
+from cascade.ui.grid import GUTTER, MARGIN, PROSE, SPINE, TOTAL, fit
 
 
-class TestColorPalette:
-    def test_defaults(self):
-        p = ColorPalette()
-        assert p.bg == "#0c0c10"
-        assert p.error == "#e55a6e"
-        assert p.diff_add == "#34d399"
-
-    def test_frozen(self):
-        p = ColorPalette()
-        try:
-            p.bg = "#ffffff"
-            assert False, "should be frozen"
-        except AttributeError:
-            pass
+def _luminance(color: str) -> float:
+    channels = [int(color[index:index + 2], 16) / 255 for index in (1, 3, 5)]
+    linear = [
+        channel / 12.92
+        if channel <= 0.04045
+        else ((channel + 0.055) / 1.055) ** 2.4
+        for channel in channels
+    ]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
 
 
-class TestProviderTheme:
-    def test_fields(self):
-        pt = ProviderTheme(
-            name="test", accent="#ff0000", abbreviation="tst",
-            mode="dev", label="dev mode",
-        )
-        assert pt.name == "test"
-        assert pt.abbreviation == "tst"
-
-    def test_frozen(self):
-        pt = PROVIDER_THEMES["claude"]
-        try:
-            pt.accent = "#000000"
-            assert False, "should be frozen"
-        except AttributeError:
-            pass
+def _contrast(left: str, right: str) -> float:
+    lighter, darker = sorted((_luminance(left), _luminance(right)), reverse=True)
+    return (lighter + 0.05) / (darker + 0.05)
 
 
-class TestCascadeTheme:
-    def test_get_provider_known(self):
-        theme = DEFAULT_THEME
-        pt = theme.get_provider("gemini")
-        assert pt.name == "gemini"
-        assert pt.accent == "#b44dff"
-        assert pt.abbreviation == "gem"
+def test_contrast_floor():
+    """Every color used for readable values clears WCAG AA on the app bg.
 
-    def test_get_provider_unknown_fallback(self):
-        theme = DEFAULT_THEME
-        pt = theme.get_provider("unknown_provider")
-        assert pt.name == "unknown_provider"
-        assert pt.abbreviation == "unk"
-        assert pt.mode == "chat"
+    Structural surfaces, rules, folds, and intentionally non-essential faint
+    hints are excluded because they are not text roles.
+    """
+    foregrounds = {
+        "bright": PALETTE.bright,
+        "text": PALETTE.text,
+        "text_dim": PALETTE.text_dim,
+        "accent": PALETTE.accent,
+        "ok": PALETTE.ok,
+        "warn": PALETTE.warn,
+        "err": PALETTE.err,
+        **{f"provider.{name}": color for name, color in PROVIDER_TINT.items()},
+    }
+    failures = {
+        name: _contrast(color, PALETTE.bg)
+        for name, color in foregrounds.items()
+        if _contrast(color, PALETTE.bg) < 4.5
+    }
+    assert not failures
 
-    def test_all_providers_present(self):
-        for name in ("claude", "gemini", "openai", "openrouter"):
-            assert name in DEFAULT_THEME.providers
+
+def test_palette_is_frozen_and_css_variables_are_derived():
+    with pytest.raises(FrozenInstanceError):
+        PALETTE.bg = "invalid"
+    variables = theme_variables()
+    assert variables["bg"] == PALETTE.bg
+    assert variables["text-dim"] == PALETTE.text_dim
+    assert variables["diff-add-bg"] == PALETTE.diff_add_bg
 
 
-class TestBackwardCompat:
-    def test_legacy_constants_exist(self):
-        assert isinstance(CYAN, str)
-        assert isinstance(VIOLET, str)
-        assert isinstance(DARK_BG, str)
-        assert isinstance(LIGHT_TEXT, str)
+def test_duplicate_theme_module_is_gone():
+    package = Path(__file__).parents[1] / "cascade" / "ui"
+    assert not (package / "theme.py").exists()
 
-    def test_theme_dict(self):
-        assert "primary" in THEME
-        assert "error" in THEME
 
-    def test_console_is_console(self):
-        from rich.console import Console
-        assert isinstance(console, Console)
+def test_provider_identity_and_mode_bindings_are_data():
+    assert get_provider_tint("openai") == PROVIDER_TINT["openai"]
+    assert get_provider_tint("missing") == PALETTE.ghost
+    assert MODES == {
+        "design": {"provider": "kimi", "model": "kimi-k3"},
+        "plan": {"provider": "claude", "model": "claude-opus-5"},
+        "build": {"provider": "openrouter", "model": "deepseek/deepseek-v4-flash-0731"},
+        "test": {"provider": "openrouter", "model": "z-ai/glm-5.2"},
+    }
+    assert get_available_modes({"claude", "openrouter"}) == ("plan", "build", "test")
 
-    def test_render_helpers_callable(self):
-        assert callable(render_header)
-        assert callable(render_footer)
-        assert callable(render_divider)
+
+def test_ledger_breakpoints_and_single_cell_glyphs():
+    assert (GUTTER, SPINE, PROSE, MARGIN, TOTAL) == (9, 3, 96, 32, 140)
+    assert fit(140).total == 140
+    assert fit(100).total == 100 and fit(100).margin >= 24
+    assert fit(99).margin == 0 and fit(99).gutter == 7
+    assert all(cell_len(glyph) == 1 for glyph in "▁▔▚▌█▓░│┄❯⏵↑↵O")

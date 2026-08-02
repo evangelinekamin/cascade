@@ -1,221 +1,95 @@
-/* Cascade TUI -- master stylesheet */
+/* Cascade TUI -- canonical ledger stylesheet. Colors come from app variables. */
 
 Screen {
-    background: #0d1117;
+    background: $bg;
+    color: $text;
     overflow: hidden;
 }
 
-/* Elegant scrollbars: thin (1 cell), track blends into the background, thumb is
-   a low-contrast blue-gray that brightens to cyan only when grabbed. Replaces
-   Textual's chunky 2-cell default. Set on the scrollable containers since
-   scrollbar-* is not inherited. */
-ChatHistory, ToolActivityLog, TextArea, OptionList, MessageBody, _ProseBody,
+ChatHistory, TextArea, OptionList, MessageBody, _ProseBody,
 ScrollableContainer, VerticalScroll {
     scrollbar-size-vertical: 1;
     scrollbar-size-horizontal: 1;
-    scrollbar-background: #0d1117;
-    scrollbar-background-hover: #0d1117;
-    scrollbar-background-active: #0d1117;
-    scrollbar-color: #262d3d;
-    scrollbar-color-hover: #3a4457;
-    scrollbar-color-active: #00d4e5;
+    scrollbar-background: $bg;
+    scrollbar-background-hover: $bg;
+    scrollbar-background-active: $bg;
+    scrollbar-color: $rule;
+    scrollbar-color-hover: $ghost;
+    scrollbar-color-active: $accent;
 }
-
-/* ------------------------------------------------------------------ */
-/* Layout zones                                                        */
-/* ------------------------------------------------------------------ */
-
-#header_zone {
-    height: auto;
-    width: 100%;
-    padding: 1 2;
-}
-
-#chat_zone {
-    height: 1fr;
-    width: 100%;
-    overflow-y: auto;
-    padding: 0 1;
-}
-
-#input_zone {
-    dock: bottom;
-    height: auto;
-    width: 100%;
-    padding: 0 2 0 2;
-}
-
-#status_bar {
-    dock: bottom;
-    height: 1;
-    width: 100%;
-    background: #0d1117;
-    padding: 0 2;
-}
-
-/* ------------------------------------------------------------------ */
-/* Welcome header                                                      */
-/* ------------------------------------------------------------------ */
 
 #welcome_header {
     height: auto;
     width: 100%;
-    align-horizontal: center;
     padding: 1 0;
 }
-
-#banner {
-    width: auto;
-    height: auto;
-    content-align: center middle;
-}
-
-#version_line {
-    text-align: left;
-    width: 100%;
-    color: #6e7681;
-    margin-top: 1;
-    padding-left: 1;
-}
-
-#ghost_table {
-    width: auto;
-    height: auto;
-    content-align: center middle;
-    margin-top: 1;
-}
-
-/* ------------------------------------------------------------------ */
-/* Chat history                                                        */
-/* ------------------------------------------------------------------ */
 
 ChatHistory {
     height: 1fr;
     width: 100%;
     overflow-y: auto;
-    padding: 0 1;
+    padding: 0;
 }
-
-/* ------------------------------------------------------------------ */
-/* Message widgets                                                     */
-/* ------------------------------------------------------------------ */
 
 .message-row {
     height: auto;
     width: 100%;
-    padding: 0 0 1 0;
+    padding: 0;
     layout: horizontal;
 }
 
 .gutter-label {
-    width: 10;
+    width: 9;
+    min-width: 7;
+    max-width: 9;
     height: auto;
     text-align: right;
-    padding-right: 1;
-    min-width: 10;
-    max-width: 10;
 }
 
 .gutter-separator {
-    width: 1;
-    height: auto;
+    width: 3;
+    height: 100%;
     padding: 0;
 }
 
 .message-body {
     width: 1fr;
     height: auto;
-    padding-left: 1;
 }
 
 .thinking-indicator {
     height: 1;
     width: 100%;
     padding: 0 0 0 12;
-    color: #6e7681;
+    color: $text-dim;
 }
 
-/* User turns stand out in scrollback: a stronger tint, a blue left accent, and
-   a blank line above -- nothing is clipped, only emphasized. This app rule
-   wins over MessageWidget's DEFAULT_CSS, so the emphasis lives here. */
 .user-message {
-    background: #1b2130;
-    border-left: thick #5a9cf0;
-    margin-top: 1;
+    background: $bg;
 }
 
-/* ------------------------------------------------------------------ */
-/* Code block                                                          */
-/* ------------------------------------------------------------------ */
-
-.code-block {
+.code-block, .diff-block {
     height: auto;
     width: 100%;
     margin: 1 0;
-    background: #161b22;
-    border: solid #30363d;
-    padding: 0 1;
 }
-
-.code-header {
-    height: 1;
-    width: 100%;
-    padding: 0 1;
-}
-
-.code-content {
-    height: auto;
-    width: 100%;
-    padding: 0 1;
-}
-
-/* ------------------------------------------------------------------ */
-/* Diff block                                                          */
-/* ------------------------------------------------------------------ */
-
-.diff-block {
-    height: auto;
-    width: 100%;
-    margin: 1 0;
-    background: #161b22;
-    border: solid #e5c747 40%;
-    padding: 0 1;
-}
-
-/* ------------------------------------------------------------------ */
-/* Input frame                                                         */
-/* ------------------------------------------------------------------ */
 
 InputFrame {
     height: auto;
     width: 100%;
-    padding: 0 1 1 1;
-}
-
-.input-area {
-    height: 3;
-    width: 100%;
-    border: solid #b44dff;
-    background: #0d1117;
-    padding: 0 1;
-    layout: horizontal;
-}
-
-.input-area:focus-within {
-    border: solid #b44dff;
+    padding: 0;
 }
 
 .prompt-char {
     width: 2;
     height: 1;
     padding: 0;
-    content-align-vertical: middle;
 }
 
 .main-input {
     width: 1fr;
     height: 1;
-    background: #0d1117;
+    background: $bg;
     border: none;
     padding: 0;
 }
@@ -224,69 +98,18 @@ InputFrame {
     border: none;
 }
 
-.mode-indicator {
-    height: 1;
-    width: 100%;
-    text-align: center;
-    color: #6e7681;
-    padding: 0 0 0 2;
-}
-
-/* ------------------------------------------------------------------ */
-/* Status bar                                                          */
-/* ------------------------------------------------------------------ */
-
 StatusBar {
     height: 1;
-    dock: bottom;
     width: 100%;
-    background: #121218;
-    padding: 0 2;
+    background: $bg;
+    padding: 0;
 }
-
-/* ------------------------------------------------------------------ */
-/* Exit screen                                                         */
-/* ------------------------------------------------------------------ */
-
-#exit_screen {
-    align: center middle;
-    background: #0d1117;
-}
-
-.session-card {
-    width: 62;
-    height: auto;
-    border: round #30363d;
-    background: #121218;
-    padding: 2 2;
-    content-align: center middle;
-}
-
-.card-row {
-    height: 1;
-    width: 100%;
-}
-
-.card-label {
-    width: 14;
-    color: #6e7681;
-}
-
-.card-value {
-    width: 1fr;
-    color: #c9d1d9;
-}
-
-/* ------------------------------------------------------------------ */
-/* Autocomplete dropdown                                               */
-/* ------------------------------------------------------------------ */
 
 AutocompleteDropdown {
     height: auto;
     max-height: 10;
     width: 100%;
-    background: #161b22;
-    border: solid #30363d;
+    background: $surface;
     padding: 0;
     display: none;
 }
@@ -298,14 +121,5 @@ CommandSuggestion {
 }
 
 CommandSuggestion.selected {
-    background: #1c2128;
-}
-
-/* Bookmark separator */
-.bookmark {
-    height: 1;
-    width: 100%;
-    text-align: center;
-    color: #6e7681;
-    margin: 1 0;
+    background: $edge;
 }

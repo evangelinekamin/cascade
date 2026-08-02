@@ -1,38 +1,44 @@
-"""DiffBlock/WriteBlock actually render (regression: Panel had no 'background').
+"""Borderless diff/write render regression tests."""
 
-These widgets became live in Phase D (mounted on every write/edit tool call).
-Their render() built ``Panel(background=...)`` -- a kwarg Rich's Panel does not
-accept -- so the first file write crashed the whole Textual app at layout time.
-The unit suite never called render(), so it stayed green. These call render()
-directly to reproduce the crash and lock in the fix.
-"""
+import io
 
-from rich.console import Console
-from rich.panel import Panel
+from rich.console import Console, Group
+from rich.text import Text
 
 from cascade.widgets.diff_block import DiffBlock, WriteBlock
 
 
-def _renders(widget) -> Panel:
-    panel = widget.render()
-    assert isinstance(panel, Panel)
-    # Force Rich to actually realize it (Panel kwargs are validated at
-    # construction, but render to be certain the whole path is exercised).
-    Console(file=open("/dev/null", "w"), width=80).print(panel)
-    return panel
+def _print(renderable) -> str:
+    target = io.StringIO()
+    Console(file=target, width=140, no_color=True).print(renderable)
+    return target.getvalue()
 
 
-def test_write_block_renders_without_panel_kwarg_error():
-    block = WriteBlock("package.json", '{\n  "name": "x"\n}\n' * 20, language="json")
-    _renders(block)
+def test_write_block_renders_without_card_chrome():
+    rendered = WriteBlock(
+        "package.json",
+        '{\n  "name": "x"\n}\n',
+        language="json",
+    ).render()
+    assert isinstance(rendered, Group)
+    output = _print(rendered)
+    assert "write" in output and "package.json" in output
 
 
-def test_diff_block_renders_without_panel_kwarg_error():
-    diff = [(1, " ", "unchanged"), (2, "-", "old line"), (3, "+", "new line")]
-    _renders(DiffBlock("src/main.py", diff, lines_changed=2))
+def test_diff_block_is_borderless_and_aligned():
+    diff = [(1, " ", "unchanged"), (2, "-", "old line"), (2, "+", "new line")]
+    rendered = DiffBlock("src/main.py", diff, lines_changed=2).render()
+    assert isinstance(rendered, Text)
+    output = _print(rendered)
+    assert "edit" in output and "src/main.py" in output
+    assert "   2 -" in output and "   2 +" in output
+    assert "╭" not in output and "┌" not in output
 
 
-def test_write_block_folds_long_file_but_still_renders():
-    block = WriteBlock("big.py", "\n".join(f"line {i}" for i in range(200)))
-    panel = _renders(block)
-    assert panel is not None
+def test_long_diff_folds_only_unchanged_context_never_changes():
+    diff = [(line, " ", f"context {line}") for line in range(1, 30)]
+    diff += [(30, "-", "old marker"), (30, "+", "new marker")]
+    diff += [(line, " ", f"tail {line}") for line in range(31, 60)]
+    output = _print(DiffBlock("big.py", diff, lines_changed=2).render())
+    assert "old marker" in output and "new marker" in output
+    assert "unchanged" in output

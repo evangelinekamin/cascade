@@ -14,6 +14,9 @@ class _Harness(App):
         self.submitted: list[str] = []
 
     def compose(self) -> ComposeResult:
+        # The dropdown is provided by the enclosing screen (in the flow above
+        # the frame), exactly as MainScreen composes it.
+        yield AutocompleteDropdown(id="autocomplete")
         yield InputFrame(active_provider="claude", mode="plan")
 
     def on_chat_text_area_submitted(self, event: ChatTextArea.Submitted) -> None:

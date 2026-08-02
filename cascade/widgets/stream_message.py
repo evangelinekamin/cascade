@@ -5,6 +5,7 @@ Detects ```fences to switch between prose and code block rendering.
 """
 
 from enum import Enum, auto
+import time
 
 from rich.text import Text
 from textual.containers import Vertical
@@ -12,8 +13,15 @@ from textual.widget import Widget
 from textual.app import ComposeResult
 from textual.widgets import Static
 
-from .message import render_content, render_md_line, GutterLabel, GutterSeparator
+from .message import (
+    GutterLabel,
+    GutterSeparator,
+    MessageMargin,
+    render_content,
+    render_md_line,
+)
 from .code_block import CodeBlock
+from ..ui.grid import fit
 
 
 class _StreamState(Enum):
@@ -44,7 +52,8 @@ class StreamMessage(Widget):
         width: 1fr;
         height: auto;
         layout: vertical;
-        padding-left: 1;
+        padding-left: 0;
+        padding-bottom: 1;
     }
     """
 
@@ -61,6 +70,7 @@ class StreamMessage(Widget):
         self._flushed_lines = 0
         self._prose_widget: _ProseBody | None = None
         self._body_column: Vertical | None = None
+        self._started_at = time.monotonic()
 
     def compose(self) -> ComposeResult:
         yield GutterLabel(self._provider)
@@ -68,12 +78,40 @@ class StreamMessage(Widget):
         with Vertical(classes="stream-body"):
             self._prose_widget = _ProseBody("")
             yield self._prose_widget
+        yield MessageMargin()
 
     def on_mount(self) -> None:
         try:
             self._body_column = self.query_one(".stream-body", Vertical)
         except Exception:
             self._body_column = None
+        self._apply_grid()
+
+    def on_resize(self, event) -> None:
+        self._apply_grid(event.size.width)
+
+    def _apply_grid(self, width: int | None = None) -> None:
+        grid = fit(width or self.size.width or 80)
+        try:
+            body = self.query_one(".stream-body", Vertical)
+            body.styles.width = grid.prose
+            margin = self.query_one(MessageMargin)
+            margin.styles.width = grid.margin
+            margin.display = grid.margin > 0
+        except Exception:
+            pass
+
+    def set_metadata(self, *, model: str = "", tokens: int = 0, route: str = "") -> None:
+        elapsed = max(0.0, time.monotonic() - self._started_at)
+        try:
+            self.query_one(MessageMargin).set_values(
+                model=model,
+                tokens=tokens,
+                wall_time=f"{elapsed:.1f}s",
+                route=route,
+            )
+        except Exception:
+            pass
 
     def feed(self, chunk: str) -> None:
         """Feed a streaming chunk. Handles arbitrary chunk boundaries.

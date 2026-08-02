@@ -39,6 +39,7 @@ PROVIDER_WINDOWS: dict[str, int] = {
 # listed explicitly here rather than by moving the fallback.
 MODEL_WINDOWS: dict[tuple[str, str], int] = {
     ("claude", "claude-opus-4-8"): 1_000_000,
+    ("claude", "claude-opus-5"): 1_000_000,
 }
 
 # Substring windows for models reached DIRECT (the endpoint serves the model's

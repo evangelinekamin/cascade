@@ -31,7 +31,7 @@ def test_get_default_provider():
         manager = ConfigManager(str(config_path))
         
         default = manager.get_default_provider()
-        assert default == "gemini"
+        assert default == "kimi"
 
 
 def test_mode_config_defaults_follow_builtin_mapping():
@@ -40,9 +40,9 @@ def test_mode_config_defaults_follow_builtin_mapping():
         config_path = Path(tmpdir) / "config.yaml"
         manager = ConfigManager(str(config_path))
 
-        assert manager.get_mode_provider("design") == "gemini"
+        assert manager.get_mode_provider("design") == "kimi"
         assert manager.get_mode_provider("plan") == "claude"
-        assert manager.get_mode_provider("build") == "openai"
+        assert manager.get_mode_provider("build") == "openrouter"
         assert manager.get_mode_provider("test") == "openrouter"
 
 
@@ -56,7 +56,7 @@ def test_get_model_for_respects_mode_override():
         manager.data["modes"]["design"]["model"] = "kwaipilot/kat-coder-pro-v2"
 
         assert manager.get_model_for("openrouter", "design") == "kwaipilot/kat-coder-pro-v2"
-        assert manager.get_model_for("openrouter", "test") == "qwen/qwen3.5-9b"
+        assert manager.get_model_for("openrouter", "test") == "z-ai/glm-5.2"
 
 
 def test_openrouter_default_exposes_ultrafast_fast_model():
@@ -94,11 +94,11 @@ def test_get_available_modes_uses_configured_mode_providers():
         manager = ConfigManager(str(config_path))
 
         manager.data["modes"]["design"]["provider"] = "openrouter"
-        manager.data["modes"]["plan"]["provider"] = "openrouter"
+        manager.data["modes"]["plan"]["provider"] = "claude"
 
         available = manager.get_available_modes({"openrouter"})
 
-        assert available == ("design", "plan", "test")
+        assert available == ("design", "build", "test")
 
 
 def test_env_var_resolution():
@@ -333,7 +333,7 @@ def test_get_bulk_model_defaults_to_frontier_model_not_fast_model():
         manager = ConfigManager(str(config_path))
 
         assert manager.data["providers"]["openrouter"]["fast_model"] == "stepfun/step-3.7-flash"
-        assert manager.get_bulk_model("openrouter") == "qwen/qwen3.5-9b"
+        assert manager.get_bulk_model("openrouter") == "deepseek/deepseek-v4-flash-0731"
 
 
 def test_get_bulk_model_prefers_explicit_bulk_model():
@@ -352,8 +352,10 @@ def test_get_escalation_target_reads_provider_escalate_to():
         config_path = Path(tmpdir) / "config.yaml"
         manager = ConfigManager(str(config_path))
 
-        # unset by default -> None (escalate within the same provider)
-        assert manager.get_escalation_target("openrouter") is None
+        # openrouter ships with the glm (z.ai) handoff; other providers are
+        # unset -> None (escalate within the same provider)
+        assert manager.get_escalation_target("openrouter") == "glm"
+        assert manager.get_escalation_target("claude") is None
         # a provider name -> the cross-provider handoff target
         manager.data["providers"]["openrouter"]["escalate_to"] = "claude"
         assert manager.get_escalation_target("openrouter") == "claude"

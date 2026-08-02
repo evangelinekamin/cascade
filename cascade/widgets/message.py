@@ -19,7 +19,8 @@ from textual.widget import Widget
 from textual.app import ComposeResult
 from textual.widgets import Static
 
-from ..theme import PALETTE, get_accent, get_shimmer, get_abbreviation
+from ..theme import PALETTE, get_provider_tint
+from ..ui.grid import fit
 
 
 # ---------------------------------------------------------------------------
@@ -61,7 +62,7 @@ def _render_md_line(line: str) -> Text:
     m = _HEADER.match(line)
     if m:
         level = len(m.group(1))
-        style = f"bold {PALETTE.text_bright}" if level <= 2 else f"bold {PALETTE.text_primary}"
+        style = f"bold {PALETTE.bright}" if level <= 2 else f"bold {PALETTE.text}"
         return Text(m.group(2), style=style)
 
     # Bullet lists
@@ -109,22 +110,22 @@ def _inline_format(text: str) -> Text:
     pos = 0
     for start, end, kind, content, extra in filtered:
         if start > pos:
-            result.append(text[pos:start], style=PALETTE.text_primary)
+            result.append(text[pos:start], style=PALETTE.text)
         if kind == "code":
-            result.append(f" {content} ", style=f"on {PALETTE.surface} {PALETTE.inline_code}")
+            result.append(f" {content} ", style=f"on {PALETTE.surface} {PALETTE.bright}")
         elif kind == "bold":
-            result.append(content, style=f"bold {PALETTE.text_bright}")
+            result.append(content, style=f"bold {PALETTE.bright}")
         elif kind == "italic":
-            result.append(content, style=f"italic {PALETTE.text_primary}")
+            result.append(content, style=f"italic {PALETTE.text}")
         elif kind == "link":
             # Keep the URL visible -- a link with no target is decorative.
-            result.append(content, style=f"underline {PALETTE.inline_code}")
+            result.append(content, style=f"underline {PALETTE.bright}")
             if extra and extra != content:
-                result.append(f" ({extra})", style=f"dim {PALETTE.text_dim}")
+                result.append(f" ({extra})", style=PALETTE.text_dim)
         pos = end
 
     if pos < len(text):
-        result.append(text[pos:], style=PALETTE.text_primary)
+        result.append(text[pos:], style=PALETTE.text)
 
     return result
 
@@ -140,7 +141,7 @@ def render_content(content: str) -> Text:
 
     # Fast-path: no markdown syntax detected
     if not _MD_SYNTAX_RE.search(content):
-        return Text(content, style=PALETTE.text_primary)
+        return Text(content, style=PALETTE.text)
 
     # Check cache
     key = _cache_key(content)
@@ -229,7 +230,7 @@ def _render_table(rows: list[str]) -> Text:
         out.append_text(_pad_inline(_cell(header, c), widths[c], bold=True))
     out.append("\n")
     # Rule
-    out.append("  ".join("─" * widths[c] for c in range(ncol)), style=f"dim {PALETTE.text_dim}")
+    out.append("  ".join("─" * widths[c] for c in range(ncol)), style=PALETTE.text_dim)
     # Body rows
     for r in body:
         out.append("\n")
@@ -244,7 +245,7 @@ def _pad_inline(cell: str, width: int, bold: bool = False) -> Text:
     """Inline-format a cell and right-pad to *width* display columns."""
     t = _inline_format(cell)
     if bold:
-        t.stylize(f"bold {PALETTE.text_bright}")
+        t.stylize(f"bold {PALETTE.bright}")
     pad = width - cell_len(t.plain)
     if pad > 0:
         t.append(" " * pad)
@@ -255,7 +256,7 @@ def _render_blockquote(line: str) -> Text:
     """Render a `> quoted` line with a dim vertical bar."""
     content = line.lstrip()[2:]
     t = Text()
-    t.append("│ ", style=f"dim {PALETTE.text_dim}")
+    t.append("│ ", style=PALETTE.text_dim)
     t.append_text(_inline_format(content))
     return t
 
@@ -272,15 +273,15 @@ class OverflowIndicator(Static):
     session's scroll-back history stays reachable in the live UI.
     """
 
-    DEFAULT_CSS = """
-    OverflowIndicator {
+    DEFAULT_CSS = f"""
+    OverflowIndicator {{
         width: 100%;
         height: 1;
         text-align: center;
-    }
-    OverflowIndicator:hover {
-        background: #161b22;
-    }
+    }}
+    OverflowIndicator:hover {{
+        background: {PALETTE.surface};
+    }}
     """
 
     class RestoreRequested(Message):
@@ -304,13 +305,13 @@ class ChatHistory(VerticalScroll):
     # How many trimmed messages a single banner click brings back.
     _RESTORE_PAGE = 50
 
-    DEFAULT_CSS = """
-    ChatHistory {
+    DEFAULT_CSS = f"""
+    ChatHistory {{
         height: 1fr;
         width: 100%;
-        padding: 1 2;
-        background: #0d1117;
-    }
+        padding: 1 0;
+        background: {PALETTE.bg};
+    }}
     """
 
     def __init__(self, max_widgets: int = 200, **kwargs) -> None:
@@ -333,7 +334,7 @@ class ChatHistory(VerticalScroll):
     def _overflow_label(count: int) -> Text:
         return Text(
             f"  ▲ {count} earlier messages · click to show  ",
-            style=f"dim {PALETTE.text_muted}",
+            style=PALETTE.faint,
         )
 
     async def trim_overflow(self) -> None:
@@ -346,7 +347,7 @@ class ChatHistory(VerticalScroll):
         indicator, actively-streaming message) are always the newest child,
         so trimming oldest-first never removes them.
         """
-        skip = {"ThinkingIndicator", "_ProseBody", "AutocompleteDropdown"}
+        skip = {"ThinkingIndicator", "_ProseBody", "AutocompleteDropdown", "WelcomeHeader"}
         content = [
             c for c in self.children
             if c is not self._overflow_indicator
@@ -424,16 +425,14 @@ class ChatHistory(VerticalScroll):
 
 
 class GutterSeparator(Static):
-    """Provider-accent left stroke marking each message (a colored ``\u258d``).
-
-    Color-codes every message by whose it is -- the single biggest "why it looks
-    better" move (kimchi) -- replacing the flat dim hairline.
-    """
+    """The shared, continuous transcript spine."""
 
     DEFAULT_CSS = """
     GutterSeparator {
-        width: 1;
-        height: auto;
+        width: 3;
+        min-width: 3;
+        max-width: 3;
+        height: 100%;
         padding: 0;
     }
     """
@@ -443,40 +442,76 @@ class GutterSeparator(Static):
         self._role = role
 
     def render(self) -> Text:
-        if self._role in ("you", "system", ""):
-            return Text("\u258d", style=f"dim {PALETTE.border_subtle}")
-        return Text("\u258d", style=get_accent(self._role))
+        rows = max(1, self.size.height)
+        return Text("\n".join(" \u2502 " for _ in range(rows)), style=PALETTE.rule)
 
 
 class MessageWidget(Widget):
     """A single message row: gutter label + separator + body content."""
 
-    DEFAULT_CSS = """
-    MessageWidget {
+    DEFAULT_CSS = f"""
+    MessageWidget {{
         height: auto;
         width: 100%;
-        padding: 0 0 1 0;
+        padding: 0;
         layout: horizontal;
-    }
-    MessageWidget.user-message {
-        background: #1b2130;
-        border-left: thick #5a9cf0;
-        margin-top: 1;
-    }
+    }}
+    MessageWidget.user-message {{
+        background: {PALETTE.bg};
+    }}
     """
 
-    def __init__(self, role: str, content: str, tokens: int = 0, **kwargs) -> None:
+    def __init__(
+        self,
+        role: str,
+        content: str,
+        tokens: int = 0,
+        *,
+        model: str = "",
+        wall_time: str = "",
+        route: str = "",
+        timestamp: str = "",
+        **kwargs,
+    ) -> None:
         super().__init__(**kwargs)
         self._role = role
         self._content = content
         self._tokens = tokens
+        self._model = model
+        self._wall_time = wall_time
+        self._route = route
+        self._timestamp = timestamp or (time.strftime("%H:%M") if role == "you" else "")
         if role == "you":
             self.add_class("user-message")
 
     def compose(self) -> ComposeResult:
         yield GutterLabel(self._role)
         yield GutterSeparator(self._role)
-        yield MessageBody(self._content)
+        yield MessageBody(self._content, role=self._role)
+        yield MessageMargin(
+            model=self._model,
+            tokens=self._tokens,
+            wall_time=self._wall_time,
+            route=self._route,
+            timestamp=self._timestamp,
+        )
+
+    def on_mount(self) -> None:
+        self._apply_grid()
+
+    def on_resize(self, event: events.Resize) -> None:
+        self._apply_grid(event.size.width)
+
+    def _apply_grid(self, width: int | None = None) -> None:
+        grid = fit(width or self.size.width or 80)
+        try:
+            self.query_one(GutterLabel).styles.width = grid.gutter
+            self.query_one(MessageBody).styles.width = grid.prose
+            margin = self.query_one(MessageMargin)
+            margin.styles.width = grid.margin
+            margin.display = grid.margin > 0
+        except Exception:
+            pass
 
 
 class GutterLabel(Static):
@@ -484,12 +519,12 @@ class GutterLabel(Static):
 
     DEFAULT_CSS = """
     GutterLabel {
-        width: 10;
-        min-width: 10;
-        max-width: 10;
+        width: 9;
+        min-width: 7;
+        max-width: 9;
         height: auto;
         text-align: right;
-        padding-right: 1;
+        padding-right: 0;
     }
     """
 
@@ -499,12 +534,10 @@ class GutterLabel(Static):
 
     def render(self) -> Text:
         if self._role == "you":
-            return Text(f"{'you':>8}", style=f"dim {PALETTE.text_dim}")
+            return Text(f"{'you':>9}", style=PALETTE.accent)
         if self._role == "system":
-            return Text(f"{'sys':>8}", style=f"dim {PALETTE.text_dim}")
-        accent = get_accent(self._role)
-        abbr = get_abbreviation(self._role)
-        return Text(f"{abbr:>8}", style=f"bold {accent}")
+            return Text(f"{'sys':>9}", style=PALETTE.text_dim)
+        return Text(f"{self._role:>9}"[-9:], style=get_provider_tint(self._role))
 
 
 class MessageBody(Static):
@@ -514,16 +547,83 @@ class MessageBody(Static):
     MessageBody {
         width: 1fr;
         height: auto;
-        padding-left: 1;
+        padding-left: 0;
     }
     """
 
-    def __init__(self, content: str, **kwargs) -> None:
+    def __init__(self, content: str, role: str = "", **kwargs) -> None:
         super().__init__(**kwargs)
         self._content = content
+        self._role = role
 
     def render(self) -> Text:
-        return render_content(self._content)
+        if self._role == "you":
+            rendered = Text(self._content, style=PALETTE.bright)
+        else:
+            rendered = render_content(self._content)
+        # The final blank ledger row belongs to the message block, allowing the
+        # sibling spine widget to remain continuous between turns.
+        rendered.append("\n")
+        return rendered
+
+
+class MessageMargin(Static):
+    """Right-aligned model, token, timing, and route metadata."""
+
+    DEFAULT_CSS = f"""
+    MessageMargin {{
+        width: 32;
+        min-width: 0;
+        height: auto;
+        text-align: right;
+        color: {PALETTE.faint};
+    }}
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str = "",
+        tokens: int = 0,
+        wall_time: str = "",
+        route: str = "",
+        timestamp: str = "",
+        **kwargs,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.set_values(
+            model=model,
+            tokens=tokens,
+            wall_time=wall_time,
+            route=route,
+            timestamp=timestamp,
+            refresh=False,
+        )
+
+    def set_values(
+        self,
+        *,
+        model: str = "",
+        tokens: int = 0,
+        wall_time: str = "",
+        route: str = "",
+        timestamp: str = "",
+        refresh: bool = True,
+    ) -> None:
+        token_label = (
+            f"{tokens / 1000:.1f}k out" if tokens >= 1000
+            else f"{tokens} out" if tokens else ""
+        )
+        self._values = [
+            value
+            for value in (timestamp or model, token_label, wall_time, route)
+            if value
+        ]
+        if refresh:
+            self.refresh(layout=True)
+
+    def render(self) -> Text:
+        return Text("\n".join(self._values), style=PALETTE.faint, justify="right")
 
 
 class ThinkingIndicator(Static):
@@ -539,7 +639,7 @@ class ThinkingIndicator(Static):
     }
     """
 
-    def __init__(self, provider: str = "gemini", label: str = "thinking...", **kwargs) -> None:
+    def __init__(self, provider: str = "kimi", label: str = "thinking...", **kwargs) -> None:
         super().__init__(**kwargs)
         self._provider = provider
         self._label = label
@@ -566,69 +666,17 @@ class ThinkingIndicator(Static):
 
     def render(self) -> Text:
         # Oscillate between accent and shimmer for smooth animation
-        color = get_accent(self._provider) if self._idx % 2 == 0 else get_shimmer(self._provider)
+        color = PALETTE.accent
         ch = self.SPINNER_FRAMES[self._idx]
         elapsed = max(0, int(time.monotonic() - self._started_at))
         t = Text()
         t.append(ch, style=f"bold {color}")
         label = self._label.strip()
         if elapsed > 0:
-            t.append(f" {label}  {elapsed}s", style=f"dim {PALETTE.text_dim}")
+            t.append(f" {label}  {elapsed}s", style=PALETTE.text_dim)
         else:
-            t.append(f" {label}", style=f"dim {PALETTE.text_dim}")
+            t.append(f" {label}", style=PALETTE.text_dim)
         return t
-
-
-class TurnIndicator(ThinkingIndicator):
-    """Turn status pinned just above the input frame for the whole turn.
-
-    ThinkingIndicator mounts inline in the transcript, so on a long turn it
-    scrolls off the top and stops being useful. This one lives in the screen's
-    flow between the transcript and the input frame -- the 1fr transcript keeps
-    it docked at the bottom -- so the spinner, activity text and elapsed clock
-    stay visible until the turn ends, then it collapses to nothing. Reuses the
-    parent's spinner rendering; start()/stop() own the spinner timer instead of
-    mount/unmount, because the widget outlives any single turn.
-    """
-
-    DEFAULT_CSS = """
-    TurnIndicator {
-        display: none;
-        height: 1;
-        width: 100%;
-        padding: 0 0 0 12;
-    }
-    TurnIndicator.active {
-        display: block;
-    }
-    """
-
-    def on_mount(self) -> None:
-        # Persistent: the parent auto-starts its spinner on mount, but this one
-        # must stay collapsed until a turn begins. start()/stop() drive it.
-        pass
-
-    def start(self, provider: str, label: str = "thinking...") -> None:
-        """Reveal the indicator for a new turn and run the spinner."""
-        self._provider = provider
-        self._label = label
-        self._idx = 0
-        self._started_at = time.monotonic()
-        self.add_class("active")
-        if self._timer is None:
-            self._timer = self.set_interval(0.1, self._tick)
-        self.refresh()
-
-    def stop(self) -> None:
-        """Collapse to nothing and halt the spinner."""
-        if self._timer is not None:
-            self._timer.stop()
-            self._timer = None
-        self.remove_class("active")
-
-    @property
-    def active(self) -> bool:
-        return self.has_class("active")
 
 
 def summarize_queued_prompt(prompt: str, width: int = 56) -> str:
@@ -684,15 +732,15 @@ class QueuePreview(Vertical):
 class QueuedPromptRow(Static):
     """A single queued prompt; click it to retract it before it runs."""
 
-    DEFAULT_CSS = """
-    QueuedPromptRow {
+    DEFAULT_CSS = f"""
+    QueuedPromptRow {{
         height: 1;
         width: 100%;
         padding: 0 0 0 12;
-    }
-    QueuedPromptRow:hover {
-        background: #161b22;
-    }
+    }}
+    QueuedPromptRow:hover {{
+        background: {PALETTE.surface};
+    }}
     """
 
     def __init__(self, index: int, prompt: str, **kwargs) -> None:
@@ -703,8 +751,8 @@ class QueuedPromptRow(Static):
     def render(self) -> Text:
         t = Text()
         t.append("× ", style=PALETTE.text_dim)  # retract affordance
-        t.append(summarize_queued_prompt(self._prompt), style=f"dim {PALETTE.text_dim}")
-        t.append("  queued", style=f"dim {PALETTE.text_muted}")
+        t.append(summarize_queued_prompt(self._prompt), style=PALETTE.text_dim)
+        t.append("  queued", style=PALETTE.faint)
         return t
 
     def on_click(self, event: events.Click) -> None:

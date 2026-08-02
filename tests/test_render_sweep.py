@@ -38,6 +38,7 @@ from typing import Callable
 import pytest
 from rich.console import Console
 from rich.errors import MissingStyle
+from rich.console import Group
 from rich.panel import Panel
 from rich.text import Text
 from textual.app import App, ComposeResult
@@ -57,24 +58,26 @@ from cascade.widgets.diff_block import DiffBlock, WriteBlock
 from cascade.widgets.header import ProviderGhostTable, WelcomeHeader
 from cascade.widgets.input_frame import (
     ChatTextArea,
+    ComposerRule,
     FramedInput,
     InputFrame,
-    ModeIndicator,
+    ModeSwitcher,
 )
 from cascade.widgets.message import (
     ChatHistory,
     GutterLabel,
     GutterSeparator,
     MessageBody,
+    MessageMargin,
     MessageWidget,
     OverflowIndicator,
     QueuePreview,
     QueuedPromptRow,
     ThinkingIndicator,
-    TurnIndicator,
 )
 from cascade.widgets.odometer import OdometerCounter
 from cascade.widgets.status_bar import StatusBar
+from cascade.widgets.run_panel import RunPanel
 from cascade.widgets.stream_message import StreamMessage, _ProseBody
 from cascade.widgets.tool_call import (
     ToolActivityLog,
@@ -82,6 +85,7 @@ from cascade.widgets.tool_call import (
     _ToolActivityRow,
     _ToolBody,
     _ToolGutter,
+    _ToolOverflow,
 )
 
 # -- screens (cascade/screens/) ------------------------------------------------
@@ -133,25 +137,27 @@ WIDGET_FACTORY: dict[str, Callable[[], Widget]] = {
     "ChatHistory": lambda: ChatHistory(max_widgets=10),
     "ChatTextArea": lambda: ChatTextArea(),
     "CodeBlock": lambda: CodeBlock("def f():\n    return 1\n", language="python", provider="openai"),
+    "ComposerRule": lambda: ComposerRule(),
     "CommandSuggestion": lambda: CommandSuggestion(_CMD, selected=True),
     "DiffBlock": lambda: DiffBlock(
         "src/main.py", [(1, " ", "ctx"), (2, "-", "old line"), (3, "+", "new line")], lines_changed=2,
     ),
-    "FramedInput": lambda: FramedInput("openai", context_label="ctx 5%"),
+    "FramedInput": lambda: FramedInput("openai"),
     "GutterLabel": lambda: GutterLabel("openai"),
     "GutterSeparator": lambda: GutterSeparator("claude"),
-    "InputFrame": lambda: InputFrame(active_provider="gemini", mode="design", context_label="ctx 12.4k . 7%"),
+    "InputFrame": lambda: InputFrame(active_provider="gemini", mode="design"),
     "MessageBody": lambda: MessageBody("a paragraph with `code` and **bold**"),
+    "MessageMargin": lambda: MessageMargin(model="gpt-5.6-terra", tokens=1200, wall_time="2.1s"),
     "MessageWidget": lambda: MessageWidget("claude", "hello **world** with `code`", tokens=12),
-    "ModeIndicator": lambda: ModeIndicator("build"),
-    "OdometerCounter": lambda: OdometerCounter(123456),
+    "ModeSwitcher": lambda: ModeSwitcher("build", providers={"openai": object()}),
+    "OdometerCounter": lambda: OdometerCounter(target_value=123456),
     "OverflowIndicator": lambda: OverflowIndicator(Text("3 earlier messages")),
     "ProviderGhostTable": lambda: ProviderGhostTable(providers={}, active_provider="claude"),
     "StatusBar": lambda: StatusBar(cwd="~/proj", branch="main", provider_tokens={"gemini": 1200, "claude": 800}),
     "StreamMessage": lambda: StreamMessage("openai"),
     "ThinkingIndicator": lambda: ThinkingIndicator(provider="gemini", label="thinking..."),
-    "TurnIndicator": lambda: TurnIndicator(provider="gemini", label="thinking..."),
     "QueuePreview": lambda: QueuePreview(),
+    "RunPanel": lambda: RunPanel(provider="openai", label="editing"),
     "QueuedPromptRow": lambda: QueuedPromptRow(0, "a queued prompt"),
     "ToolActivityLog": lambda: ToolActivityLog(),
     "_ToolActivityRow": lambda: _ToolActivityRow("read_file", {"path": "a.py"}, "ok"),
@@ -161,6 +167,7 @@ WIDGET_FACTORY: dict[str, Callable[[], Widget]] = {
     "_ProseBody": lambda: _ProseBody("prose line one\nprose line two"),
     "_ToolBody": lambda: _ToolBody("read_file", {"path": "a.py"}, "file contents here"),
     "_ToolGutter": lambda: _ToolGutter(),
+    "_ToolOverflow": lambda: _ToolOverflow(3),
 }
 
 SCREEN_FACTORY: dict[str, Callable[[], Screen]] = {
@@ -219,8 +226,8 @@ def _is_rich_renderable(widget: Widget) -> bool:
 # type turns that silent degradation back into a failure.
 RENDER_TYPE = {
     "CodeBlock": Panel,
-    "DiffBlock": Panel,
-    "WriteBlock": Panel,
+    "DiffBlock": Text,
+    "WriteBlock": Group,
 }
 
 

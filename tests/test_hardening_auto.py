@@ -176,7 +176,7 @@ def test_on_stream_done_credits_tokens_per_provider():
     state = SimpleNamespace(
         set_thinking=lambda *a, **k: None,
         add_message=lambda *a, **k: None,
-        update_tokens=lambda provider, i, o: calls.append((provider, i, o)),
+        update_tokens=lambda provider, i, o, **kw: calls.append((provider, i, o)),
         provider_tokens={},
     )
     fake = SimpleNamespace(
@@ -200,7 +200,7 @@ def test_on_stream_done_flat_credit_when_no_breakdown():
     state = SimpleNamespace(
         set_thinking=lambda *a, **k: None,
         add_message=lambda *a, **k: None,
-        update_tokens=lambda provider, i, o: calls.append((provider, i, o)),
+        update_tokens=lambda provider, i, o, **kw: calls.append((provider, i, o)),
         provider_tokens={},
     )
     fake = SimpleNamespace(

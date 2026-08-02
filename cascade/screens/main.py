@@ -4,10 +4,10 @@ Composes WelcomeHeader + ChatHistory + InputFrame + StatusBar.
 Bridges to synchronous provider.stream() via run_worker(thread=True).
 """
 
-import datetime
 import time
 from collections import deque
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Iterator
 
 from rich.text import Text
@@ -19,15 +19,17 @@ from textual.widgets import Static
 from ..episodes import generate_episode
 from ..providers.base import ToolEvent
 from ..providers.usage import Usage
-from ..widgets.header import WelcomeHeader, ProviderGhostTable
+from ..widgets.header import WelcomeHeader
 from ..widgets.message import (
-    ChatHistory, MessageWidget, TurnIndicator, QueuePreview,
+    ChatHistory, MessageWidget, QueuePreview,
 )
+from ..widgets.autocomplete import AutocompleteDropdown
 from ..widgets.input_frame import InputFrame, ChatTextArea
+from ..widgets.run_panel import RunPanel
 from ..widgets.status_bar import StatusBar
 from ..widgets.stream_message import StreamMessage
 from ..widgets.tool_call import append_tool_activity
-from ..theme import PALETTE, MODE_CYCLE, MODES, get_provider_theme
+from ..theme import PALETTE, MODE_CYCLE, MODES, get_default_mode
 from ..commands import CommandHandler
 from ..hooks import HookContext, HookEvent
 from ..keybindings import ChordManager, ChordState
@@ -74,7 +76,7 @@ class MainScreen(Screen):
 
     def __init__(
         self,
-        active_provider: str = "gemini",
+        active_provider: str = "kimi",
         mode: str = "design",
         providers: dict | None = None,
         **kwargs,
@@ -83,7 +85,7 @@ class MainScreen(Screen):
         self._providers = providers or {}
         if self._providers and active_provider not in self._providers:
             active_provider = next(iter(self._providers))
-            mode = get_provider_theme(active_provider).default_mode
+            mode = get_default_mode(active_provider)
         self._active_provider = active_provider
         self._mode = mode
         self._memory_policy = "summary"
@@ -92,7 +94,7 @@ class MainScreen(Screen):
         self._header_visible = True
         self._cmd_handler: CommandHandler | None = None
         # The persistent, bottom-anchored turn indicator (resolved on mount).
-        self._thinking: TurnIndicator | None = None
+        self._thinking: RunPanel | None = None
         self._exit_hook_fired = False
         self._activity_timer = None
         self._activity_provider = None
@@ -105,6 +107,7 @@ class MainScreen(Screen):
         # Type-ahead: prompts submitted while work is running wait here (FIFO)
         # and are dispatched, oldest first, when the work completes.
         self._queued_prompts: "deque[str]" = deque()
+        self._pending_mode: str | None = None
         self._chords = self._build_chord_manager()
 
     @staticmethod
@@ -118,6 +121,8 @@ class MainScreen(Screen):
 
     def on_key(self, event: events.Key) -> None:
         """Route keypresses through the chord manager first."""
+        if self._pending_mode is not None and event.key != "shift+tab":
+            self._commit_pending_mode()
         result = self._chords.feed(event.key)
         if result.state == ChordState.PENDING:
             event.stop()
@@ -252,22 +257,42 @@ class MainScreen(Screen):
         self._post_system_message(f"Hooks {state} ({runner.hook_count} registered).")
 
     def compose(self) -> ComposeResult:
-        yield WelcomeHeader(
-            active_provider=self._active_provider,
-            providers=self._providers,
-            id="welcome_header",
-        )
-        yield ChatHistory()
-        # Both sit in the flow between the 1fr transcript and the docked input
-        # frame, so they pin just above it and collapse to nothing when idle.
-        yield TurnIndicator(id="turn_indicator")
+        try:
+            project_sessions = self.app.db.list_sessions_for_cwd(
+                self.app.state.cwd,
+                limit=1000,
+            )
+        except Exception:
+            project_sessions = []
+        # The boot header is transcript content: inside the scrollable 1fr
+        # region it can never squeeze the composer off a short terminal -- it
+        # scrolls instead.
+        with ChatHistory():
+            yield WelcomeHeader(
+                active_provider=self._active_provider,
+                providers=self._providers,
+                sessions=project_sessions[:3],
+                session_total=len(project_sessions),
+                first_launch=getattr(self.app, "project_launch_count", 2) == 1,
+                cwd=getattr(self.app, "project_root", self.app.state.cwd),
+                id="welcome_header",
+            )
+        # Everything below the 1fr transcript stacks in plain document flow --
+        # nothing docks, so nothing can ever overlap or hide the composer.
+        # Idle widgets collapse to zero height; the transcript absorbs the rest.
+        yield RunPanel(id="run_panel")
         yield QueuePreview(id="queue_preview")
+        yield AutocompleteDropdown(id="autocomplete")
         yield InputFrame(
             active_provider=self._active_provider,
             mode=self._mode,
+            providers=self._providers,
         )
         yield StatusBar(
             provider_tokens=dict(self.app.state.provider_tokens),
+            mode=self._mode,
+            provider=self._active_provider,
+            model=self._current_model(),
         )
 
     def on_mount(self) -> None:
@@ -276,7 +301,7 @@ class MainScreen(Screen):
         except Exception:
             pass
         try:
-            self._thinking = self.query_one(TurnIndicator)
+            self._thinking = self.query_one(RunPanel)
         except Exception:
             pass
         self._cmd_handler = CommandHandler(self.app)
@@ -308,6 +333,13 @@ class MainScreen(Screen):
             inp.load_text("")
         prompt = raw.strip()
         if not prompt:
+            if self._header_visible and self._cmd_handler is not None:
+                try:
+                    sessions = self.query_one(WelcomeHeader).resumable_sessions
+                    if sessions:
+                        self._cmd_handler._resume_session_id(str(sessions[0]["id"]))
+                except Exception:
+                    pass
             return
 
         # Record in input history for up-arrow recall.
@@ -470,6 +502,12 @@ class MainScreen(Screen):
             ledger=getattr(self.app, "run_ledger", None),
         )
         self._active_run = run
+        if self._thinking is not None:
+            self._thinking.set_run(
+                workflow=run.workflow,
+                run_id=run.id,
+                model=run.model,
+            )
         self._start_activity_poll(self._providers.get(provider_name))
         def _worker() -> None:
             self._provider_worker(prompt, provider_name, run)
@@ -544,8 +582,9 @@ class MainScreen(Screen):
             model_id = getattr(getattr(prov, "config", None), "model", "") or ""
             # Filter to the chat tool-set so guidance never names a tool the chat
             # loop lacks (e.g. replace_in_file, which lives only in solve worktrees).
+            # The registry is a plain dict of name -> ToolDef.
             registry = getattr(cli_app, "tool_registry", None)
-            available = set(registry.tool_names()) if registry is not None else None
+            available = set(registry) if registry is not None else None
             guidance = worker_guidance_for(model_id, available_tools=available)
             if guidance:
                 pipeline = pipeline.add_layer("model_guidance", guidance, PRIORITY_MODE)
@@ -835,6 +874,13 @@ class MainScreen(Screen):
             provider=provider_name,
         )
         live_run.start(workflow=decision.workflow.value)
+        self._emit_for_run(
+            run,
+            self._on_run_route,
+            decision.workflow.value,
+            live_run.id,
+            getattr(live_run, "model", ""),
+        )
 
         def _progress(stage: str, detail: str) -> None:
             live_run.checkpoint()
@@ -914,6 +960,7 @@ class MainScreen(Screen):
                 # Per-provider breakdown so an escalation's tokens are credited to
                 # the model that incurred them, not lumped under the base provider.
                 result.tokens_by_provider,
+                result.cost_by_provider,
                 terminal=True,
             )
             cli_app.hook_runner.emit(
@@ -1011,6 +1058,13 @@ class MainScreen(Screen):
 
             self._emit_for_run(run, self.app.state.set_context_anchor, prov.last_round_usage)
             live_run.finish(RunOutcome.SUCCEEDED)
+            from ..context.pricing import estimate_cost
+
+            # A latency fallback ran this on a different, paid provider.
+            served = getattr(prov, "last_served_by", None)
+            billed_provider = served[0] if served else provider_name
+            billed_model = (served[1] if served else None) or prov.config.model
+            turn_cost = estimate_cost(billed_provider, billed_model, usage)
             self._emit_for_run(
                 run,
                 self._on_stream_done,
@@ -1018,6 +1072,9 @@ class MainScreen(Screen):
                 response_text,
                 usage.prompt_total,
                 usage.output,
+                (),
+                ((billed_provider, float(turn_cost or 0.0)),),
+                usage,
                 terminal=True,
             )
 
@@ -1170,7 +1227,8 @@ class MainScreen(Screen):
             self._emit_for_run(
                 run,
                 self._on_tool_done,
-                provider_name, response_text, usage.prompt_total, usage.output, tool_log,
+                provider_name, response_text, usage.prompt_total, usage.output,
+                tool_log, usage,
                 terminal=True,
             )
 
@@ -1274,7 +1332,7 @@ class MainScreen(Screen):
         try:
             chat = self.query_one(ChatHistory)
             note = Static(
-                Text(f"─── {text} ───", style=f"dim {PALETTE.text_dim}"),
+                Text(f"─── {text} ───", style=PALETTE.text_dim),
                 classes="bookmark",
             )
             chat.mount(note)
@@ -1303,13 +1361,11 @@ class MainScreen(Screen):
 
         try:
             bar = self.query_one(StatusBar)
-            frame = self.query_one(InputFrame)
         except Exception:
             return
 
         if anchor is None:
             bar.update_context(None, threshold, warn, state.compaction_count)
-            frame.context_label = "ctx ?" if state.compaction_count else ""
             return
 
         from ..conversation import unsent_tail_chars
@@ -1317,13 +1373,7 @@ class MainScreen(Screen):
 
         active = [m for m in state.messages if not m.metadata.get("compacted")]
         tokens = anchor.total + estimate_tokens_from_chars(unsent_tail_chars(active))
-        pct = min(tokens * 100 // threshold, 999) if threshold > 0 else 0
         bar.update_context(tokens, threshold, warn, state.compaction_count)
-        if tokens >= 1000:
-            tok_str = f"{tokens / 1000:.1f}k"
-        else:
-            tok_str = str(tokens)
-        frame.context_label = f"ctx {tok_str} · {pct}%"
 
     def _on_stream_chunk(self, chunk: str) -> None:
         """Called from worker thread via app.call_from_thread."""
@@ -1340,6 +1390,16 @@ class MainScreen(Screen):
             if len(activity) > 100:
                 activity = activity[:97] + "..."
             self._thinking.set_label(activity)
+            if "escalat" in activity.lower():
+                self._thinking.set_run(escalation=f"↑ {activity}")
+
+    def _on_run_route(self, workflow: str, run_id: str, model: str) -> None:
+        if self._thinking:
+            self._thinking.set_run(
+                workflow=workflow,
+                run_id=run_id,
+                model=model or self._current_model(),
+            )
 
     def _on_tool_event(self, event: ToolEvent) -> None:
         """Handle tool progress events on the main thread."""
@@ -1351,9 +1411,8 @@ class MainScreen(Screen):
                 self._thinking.set_label(f"{event.tool_name} done")
             chat = self.query_one(ChatHistory)
             follow = self._should_follow_chat(chat)
-            # Plain successes fold into a bounded, self-scrolling activity box
-            # so a 30-tool turn stays a small region; writes/edits/failures
-            # still mount as standalone always-visible blocks.
+            # Consecutive calls stay in a visible 12-row ledger table; rich
+            # writes/edits remain standalone and failures add one diagnostic.
             append_tool_activity(
                 chat, event.tool_name, event.tool_input, event.tool_output,
             )
@@ -1367,6 +1426,7 @@ class MainScreen(Screen):
         input_tokens: int,
         output_tokens: int,
         tool_log: list[dict],
+        usage: "Usage | None" = None,
     ) -> None:
         """Called when tool-calling loop completes."""
         self._stop_activity_poll()
@@ -1398,6 +1458,11 @@ class MainScreen(Screen):
                 answer = StreamMessage(provider)
                 chat.mount(answer)
                 answer.feed(full_text)
+                answer.set_metadata(
+                    # Name the model that actually answered, not the lane's.
+                    model=self._effective_provider(provider)[1],
+                    tokens=output_tokens,
+                )
                 answer.finish()
             self._scroll_chat_end(chat)
         except Exception:
@@ -1406,12 +1471,30 @@ class MainScreen(Screen):
         # Record in state + history DB
         total = input_tokens + output_tokens
         self.app.state.add_message(provider, full_text, tokens=total)
-        self.app.state.update_tokens(provider, input_tokens, output_tokens)
+        self.app.state.update_tokens(
+            provider, input_tokens, output_tokens,
+            cache_read=usage.cache_read if usage else 0,
+            cache_write=usage.cache_write if usage else 0,
+        )
+        if usage is not None:
+            from ..context.pricing import estimate_cost
+
+            # Credit the endpoint that actually served the turn: a latency
+            # fallback runs on a PAID provider, and crediting it to the free
+            # self-hosted lane would report $0.00 for real spend.
+            billed_provider, billed_model = self._effective_provider(provider)
+            turn_cost = estimate_cost(billed_provider, billed_model, usage)
+            if turn_cost:
+                self.app.state.update_cost(
+                    billed_provider, turn_cost, billed_model,
+                )
         self.app.record_message(provider, full_text, token_count=total)
 
         # Update status bar
         try:
-            self.query_one(StatusBar).update_tokens(self.app.state.provider_tokens)
+            bar = self.query_one(StatusBar)
+            bar.update_tokens(self.app.state.provider_tokens)
+            bar.update_cost(self.app.state.total_cost)
         except Exception:
             pass
 
@@ -1421,6 +1504,8 @@ class MainScreen(Screen):
     def _on_stream_done(
         self, provider: str, full_text: str, input_tokens: int, output_tokens: int,
         token_breakdown: "tuple[tuple[str, int, int], ...]" = (),
+        cost_breakdown: "tuple[tuple[str, float], ...]" = (),
+        usage: "Usage | None" = None,
     ) -> None:
         """Called when streaming is complete.
 
@@ -1440,6 +1525,14 @@ class MainScreen(Screen):
 
         # Finalize the stream message
         if hasattr(self, "_stream_msg"):
+            self._stream_msg.set_metadata(
+                model=self._current_model(),
+                tokens=output_tokens,
+                route=(
+                    str(getattr(self._last_route_decision, "reason", "") or "")
+                    if self._last_route_decision is not None else ""
+                ),
+            )
             self._stream_msg.finish()
             self._stream_msg = None
 
@@ -1457,12 +1550,21 @@ class MainScreen(Screen):
             for label, in_tokens, out_tokens in token_breakdown:
                 self.app.state.update_tokens(label, in_tokens, out_tokens)
         else:
-            self.app.state.update_tokens(provider, input_tokens, output_tokens)
+            self.app.state.update_tokens(
+                provider, input_tokens, output_tokens,
+                cache_read=usage.cache_read if usage else 0,
+                cache_write=usage.cache_write if usage else 0,
+            )
+        for label, cost in cost_breakdown:
+            model = self._current_model() if label == provider else ""
+            self.app.state.update_cost(label, cost, model)
         self.app.record_message(provider, full_text, token_count=total)
 
         # Update status bar
         try:
-            self.query_one(StatusBar).update_tokens(self.app.state.provider_tokens)
+            bar = self.query_one(StatusBar)
+            bar.update_tokens(self.app.state.provider_tokens)
+            bar.update_cost(self.app.state.total_cost)
         except Exception:
             pass
 
@@ -1492,29 +1594,88 @@ class MainScreen(Screen):
     # Mode cycling
     # ------------------------------------------------------------------
 
-    def action_cycle_mode(self) -> None:
-        previous_provider = self._active_provider
+    def _available_modes(self) -> tuple[str, ...]:
         cli_app = getattr(self.app, "cli_app", None)
         if cli_app is not None and hasattr(cli_app, "config"):
-            candidate_modes = cli_app.config.get_available_modes(self._providers.keys())
-            if isinstance(candidate_modes, tuple) and all(isinstance(mode, str) for mode in candidate_modes):
-                available_modes = tuple(mode for mode in candidate_modes if mode in MODES)
-            else:
-                from ..theme import get_available_modes
-                available_modes = get_available_modes(self._providers.keys())
-        else:
-            from ..theme import get_available_modes
-            available_modes = get_available_modes(self._providers.keys())
-        if not available_modes:
-            available_modes = MODE_CYCLE
-        if self._mode not in available_modes:
-            next_mode = available_modes[0]
-        elif len(available_modes) == 1:
+            candidates = cli_app.config.get_available_modes(self._providers.keys())
+            if isinstance(candidates, tuple):
+                available = tuple(mode for mode in candidates if mode in MODES)
+                if available:
+                    return available
+        from ..theme import get_available_modes
+
+        return get_available_modes(self._providers.keys()) or MODE_CYCLE
+
+    def _effective_provider(self, provider: str) -> tuple[str, str]:
+        """The (provider, model) that really served the last turn.
+
+        Normally the active provider itself. When its latency fallback fired,
+        the work ran somewhere else entirely -- and both the receipt and the
+        transcript margin must say so rather than naming a model that never
+        saw the request.
+        """
+        prov = self._providers.get(provider)
+        served_by = getattr(prov, "last_served_by", None)
+        if served_by:
+            return served_by[0], served_by[1] or self._current_model()
+        return provider, self._current_model()
+
+    def _current_model(self) -> str:
+        provider = self._providers.get(self._active_provider)
+        configured = getattr(getattr(provider, "config", None), "model", "")
+        return str(configured or MODES.get(self._mode, {}).get("model", ""))
+
+    def _mode_preview(self, mode: str) -> tuple[str, str]:
+        cli_app = getattr(self.app, "cli_app", None)
+        provider = MODES[mode]["provider"]
+        model = MODES[mode]["model"]
+        if cli_app is not None and hasattr(cli_app, "config"):
+            configured = cli_app.config.get_mode_provider(mode)
+            if isinstance(configured, str) and configured in self._providers:
+                provider = configured
+            resolved = cli_app.config.get_model_for(provider, mode, fast=False)
+            if isinstance(resolved, str) and resolved:
+                model = resolved
+        return provider, model
+
+    def action_cycle_mode(self) -> None:
+        """Open the strip first; further presses stage the next available mode."""
+        available = self._available_modes()
+        if not available:
             return
-        else:
-            current_idx = available_modes.index(self._mode)
-            next_idx = (current_idx + 1) % len(available_modes)
-            next_mode = available_modes[next_idx]
+        if self._pending_mode is None:
+            self._pending_mode = self._mode if self._mode in available else available[0]
+        elif len(available) > 1:
+            index = available.index(self._pending_mode)
+            self._pending_mode = available[(index + 1) % len(available)]
+        composer = self.query_one(InputFrame)
+        composer.show_mode_switcher(self._pending_mode)
+        provider, model = self._mode_preview(self._pending_mode)
+        composer.active_provider = provider
+        self.query_one(StatusBar).set_mode(self._pending_mode, provider, model)
+
+    def _commit_pending_mode(self) -> None:
+        next_mode = self._pending_mode
+        self._pending_mode = None
+        try:
+            self.query_one(InputFrame).hide_mode_switcher()
+        except Exception:
+            pass
+        if next_mode is not None and next_mode != self._mode:
+            self._apply_mode(next_mode)
+        elif next_mode is not None:
+            # A first press only opened the strip. Restore the committed view
+            # as it collapses, even if a custom binding changed underneath it.
+            composer = self.query_one(InputFrame)
+            composer.active_provider = self._active_provider
+            self.query_one(StatusBar).set_mode(
+                self._mode, self._active_provider, self._current_model()
+            )
+
+    def _apply_mode(self, next_mode: str) -> None:
+        """Commit one staged binding and refresh its live indicators."""
+        previous_provider = self._active_provider
+        cli_app = getattr(self.app, "cli_app", None)
         self._mode = next_mode
         if cli_app is not None and hasattr(cli_app, "config"):
             configured_provider = cli_app.config.get_mode_provider(self._mode)
@@ -1543,20 +1704,13 @@ class MainScreen(Screen):
             pass
 
         try:
-            self.query_one(ProviderGhostTable).set_active(self._active_provider)
+            self.query_one(StatusBar).set_mode(
+                self._mode,
+                self._active_provider,
+                self._current_model(),
+            )
         except Exception:
             pass
-
-        # Insert bookmark separator
-        chat = self.query_one(ChatHistory)
-        now = datetime.datetime.now().strftime("%I:%M %p")
-        sep_text = Text(
-            f"\u2500\u2500\u2500 {now} . switching to {self._mode} mode \u2500\u2500\u2500",
-            style=f"dim {PALETTE.text_dim}",
-        )
-        sep = Static(sep_text, classes="bookmark")
-        chat.mount(sep)
-        self._scroll_chat_end(chat, force=True)
 
         if previous_provider != self._active_provider:
             # Fire PROVIDER_SWITCH hook
@@ -1637,6 +1791,20 @@ class MainScreen(Screen):
         if composer is not None:
             composer._refresh_size()
 
+    def on_text_area_changed(self, event) -> None:
+        """Keep the transcript pinned while the autocomplete menu opens/closes.
+
+        The menu sits in the flow above the composer, so showing it shrinks the
+        1fr transcript. Pinnedness is sampled before the layout pass applies,
+        then re-asserted after it.
+        """
+        try:
+            chat = self.query_one(ChatHistory)
+        except Exception:
+            return
+        if self._should_follow_chat(chat):
+            self.call_after_refresh(chat.scroll_end, animate=False)
+
     def on_chat_text_area_resized(self, event: ChatTextArea.Resized) -> None:
         """Keep the transcript pinned to the bottom when the composer grows.
 
@@ -1705,12 +1873,52 @@ class MainScreen(Screen):
         seconds = int(elapsed) % 60
         uptime = f"{minutes:02d}:{seconds:02d}"
 
+        db_session = getattr(self.app, "_db_session", None)
+        ledger_session_id = (
+            db_session["id"] if isinstance(db_session, dict) else self.app.state.session_id
+        )
+        try:
+            runs = self.app.run_ledger.list_runs(
+                session_id=ledger_session_id,
+                limit=100,
+            )
+        except Exception:
+            runs = []
+        route_counts: dict[str, int] = {}
+        worktree = ""
+        apply_command = ""
+        for run in reversed(runs):
+            route = str(run.get("workflow") or "")
+            if route and route != "routing":
+                route_counts[route] = route_counts.get(route, 0) + 1
+            candidate = str(run.get("worktree_path") or "")
+            if candidate and Path(candidate).exists():
+                worktree = candidate
+                apply_command = f"/apply {str(run.get('id') or '')[:8]}"
+        routes = " · ".join(
+            f"{count} {name}" for name, count in route_counts.items()
+        )
+        receipt_usage = {
+            name: dict(values) for name, values in self.app.state.provider_usage.items()
+        }
+        for name, values in receipt_usage.items():
+            if values.get("model"):
+                continue
+            provider = self._providers.get(name)
+            values["model"] = str(
+                getattr(getattr(provider, "config", None), "model", "") or ""
+            )
+
         self.app.push_screen(ExitScreen(
             session_id=self.app.state.session_id,
             uptime=uptime,
             messages_sent=self.app.state.message_count,
             messages_received=self.app.state.response_count,
             tokens=dict(self.app.state.provider_tokens),
+            usage=receipt_usage,
+            routes=routes,
+            worktree=worktree,
+            apply_command=apply_command,
         ))
 
     def action_escape(self) -> None:

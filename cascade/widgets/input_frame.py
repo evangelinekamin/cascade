@@ -1,10 +1,4 @@
-"""Floating bordered input with provider accent border.
-
-Rounded border in accent color, provider name as border-title, context
-occupancy as border-subtitle. Interior: prompt char > + a multiline
-composer. Below: mode indicator with shift+tab hint. Autocomplete
-dropdown appears when typing slash commands.
-"""
+"""Borderless composer, staged mode switcher, and slash autocomplete."""
 
 from rich.text import Text
 from textual import events
@@ -16,8 +10,9 @@ from textual.app import ComposeResult
 from textual.widgets import Static, Label, TextArea
 from textual.reactive import reactive
 
-from ..theme import PALETTE, MODES, get_accent
+from ..theme import MODE_CYCLE, MODES, PALETTE, get_provider_tint
 from ..commands import get_matching_commands
+from ..ui.ledger import fields, section_rule, stack
 from .autocomplete import AutocompleteDropdown
 
 
@@ -167,6 +162,17 @@ class ChatTextArea(TextArea):
     async def _on_key(self, event: events.Key) -> None:
         key = event.key
 
+        # The mode strip commits on any key except a further shift+tab. The
+        # focused composer consumes most keys before they can bubble to the
+        # screen, so the commit MUST happen here -- synchronously, before the
+        # key does its normal work, so an Enter submit runs in the new mode.
+        if key != "shift+tab":
+            screen = self.screen
+            if getattr(screen, "_pending_mode", None) is not None:
+                commit = getattr(screen, "_commit_pending_mode", None)
+                if callable(commit):
+                    commit()
+
         # When the slash-command autocomplete is open, arrows/tab/escape drive
         # it -- handled HERE (the composer receives keys first, so relying on
         # the InputFrame ancestor lost the race to history recall).
@@ -232,40 +238,39 @@ class ChatTextArea(TextArea):
 
 
 class InputFrame(Widget):
-    """The bottom input region: framed composer + mode indicator."""
+    """The bottom input region: optional mode strip + two-row composer shell."""
 
-    DEFAULT_CSS = """
-    InputFrame {
+    DEFAULT_CSS = f"""
+    InputFrame {{
         height: auto;
         width: 100%;
-        dock: bottom;
-        padding: 0 2 1 2;
-    }
+        padding: 0;
+        background: {PALETTE.bg};
+    }}
     """
 
-    active_provider: reactive[str] = reactive("gemini")
+    active_provider: reactive[str] = reactive("kimi")
     mode: reactive[str] = reactive("design")
-    # Context-occupancy label for the border subtitle (e.g. "ctx 12.4k · 7%").
-    # Empty hides the subtitle. This is window fill, NOT cumulative spend --
-    # the session total lives on the exit screen.
-    context_label: reactive[str] = reactive("")
-
     def __init__(
         self,
-        active_provider: str = "gemini",
+        active_provider: str = "kimi",
         mode: str = "design",
-        context_label: str = "",
+        providers: dict | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self.active_provider = active_provider
         self.mode = mode
-        self.context_label = context_label
+        self._providers = providers or {}
 
     def compose(self) -> ComposeResult:
-        yield AutocompleteDropdown(id="autocomplete")
-        yield FramedInput(self.active_provider, self.context_label)
-        yield ModeIndicator(self.mode)
+        yield ModeSwitcher(
+            mode=self.mode,
+            providers=self._providers,
+            id="mode_switcher",
+        )
+        yield ComposerRule(id="composer_rule")
+        yield FramedInput(self.active_provider)
 
     def watch_active_provider(self, value: str) -> None:
         try:
@@ -275,20 +280,21 @@ class InputFrame(Widget):
 
     def watch_mode(self, value: str) -> None:
         try:
-            self.query_one(ModeIndicator).set_mode(value)
-        except Exception:
-            pass
-
-    def watch_context_label(self, value: str) -> None:
-        try:
-            self.query_one(FramedInput).set_context_label(value)
+            self.query_one(ModeSwitcher).set_mode(value)
         except Exception:
             pass
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
-        """Update autocomplete suggestions as the user types a slash command."""
+        """Update autocomplete suggestions as the user types a slash command.
+
+        The dropdown lives on the screen (in the flow directly above this
+        frame) so it can never be clipped by the frame's own height.
+        """
         value = event.text_area.text
-        dropdown = self.query_one(AutocompleteDropdown)
+        try:
+            dropdown = self.screen.query_one(AutocompleteDropdown)
+        except Exception:
+            return
         # Only a single-line command line triggers autocomplete.
         if value.startswith("/") and "\n" not in value:
             matches = get_matching_commands(value[1:])
@@ -303,103 +309,203 @@ class InputFrame(Widget):
     # itself (it receives keys first as the focused widget), so no ancestor
     # on_key is needed here.
 
+    def show_mode_switcher(self, selected: str) -> None:
+        switcher = self.query_one(ModeSwitcher)
+        switcher.set_selection(selected)
+        switcher.add_class("open")
 
-class FramedInput(Widget):
-    """The bordered container holding the prompt char and the composer."""
+    def hide_mode_switcher(self) -> None:
+        self.query_one(ModeSwitcher).remove_class("open")
+
+    @property
+    def mode_switcher_open(self) -> bool:
+        try:
+            return self.query_one(ModeSwitcher).has_class("open")
+        except Exception:
+            return False
+
+
+class ComposerRule(Static):
+    """Hairline that ties the composer back to the transcript gutter."""
 
     DEFAULT_CSS = """
-    FramedInput {
-        height: auto;
-        min-height: 3;
+    ComposerRule {
+        height: 1;
         width: 100%;
-        border: solid #b44dff;
-        background: #0d1117;
-        padding: 0 1;
-        layout: horizontal;
     }
-    FramedInput #main_input {
+    """
+
+    def render(self) -> Text:
+        width = max(1, self.size.width or 80)
+        accent = min(9, width)
+        out = Text("─" * accent, style=PALETTE.accent)
+        out.append("─" * max(0, width - accent), style=PALETTE.rule)
+        return out
+
+
+class FramedInput(Widget):
+    """Borderless ledger row holding tint, caret, composer, and key hints."""
+
+    DEFAULT_CSS = f"""
+    FramedInput {{
+        height: auto;
+        min-height: 1;
+        width: 100%;
+        border: none;
+        background: {PALETTE.bg};
+        padding: 0;
+        layout: horizontal;
+    }}
+    FramedInput #provider_tint {{
+        width: 2;
+        min-width: 2;
+        max-width: 2;
+        height: 1;
+    }}
+    FramedInput #prompt_char {{
+        width: 2;
+        min-width: 2;
+        max-width: 2;
+        height: 1;
+    }}
+    FramedInput #main_input {{
         /* Height belongs to ChatTextArea, which sizes itself to its content
            (see MAX_ROWS). A CSS height here cannot auto-grow and a CSS
            max-height would not reach this container's auto height. */
         width: 1fr;
-        background: #0d1117;
+        background: {PALETTE.bg};
         border: none;
         padding: 0;
-    }
-    FramedInput #main_input:focus {
+    }}
+    FramedInput #main_input:focus {{
         border: none;
-    }
+    }}
+    FramedInput #composer_hints {{
+        /* Exactly the hint text plus two cells of breathing room: a wider
+           field wraps when squeezed, spilling an orphan glyph past the edge. */
+        width: 22;
+        max-width: 22;
+        height: 1;
+        text-align: right;
+        color: {PALETTE.faint};
+    }}
     """
 
-    def __init__(self, provider: str, context_label: str = "", **kwargs) -> None:
+    def __init__(self, provider: str, **kwargs) -> None:
         super().__init__(**kwargs)
         self._provider = provider
-        self._context_label = context_label
 
     def compose(self) -> ComposeResult:
+        yield Label("▌", id="provider_tint")
         yield Label("❯", id="prompt_char", classes="prompt-char")
-        yield ChatTextArea(id="main_input", classes="main-input")
+        yield ChatTextArea(
+            id="main_input",
+            classes="main-input",
+            placeholder="ask, or / for commands",
+        )
+        yield Static("⇧⇥ mode   ⇧↵ newline", id="composer_hints")
 
     def on_mount(self) -> None:
         self._apply_accent()
+
+    def on_resize(self, event: events.Resize) -> None:
+        """Drop the keycap hints on narrow panes; they are never load-bearing."""
+        try:
+            self.query_one("#composer_hints").display = event.size.width >= 80
+        except Exception:
+            pass
 
     def set_provider(self, provider: str) -> None:
         self._provider = provider
         self._apply_accent()
 
-    def set_context_label(self, label: str) -> None:
-        self._context_label = label
-        self._apply_accent()
-
     def _apply_accent(self) -> None:
-        accent = get_accent(self._provider)
-        self.styles.border = ("solid", accent)
-
-        self.border_title = Text(f" {self._provider} ", style=f"bold {accent}")
-
-        if self._context_label:
-            self.border_subtitle = Text(
-                f" {self._context_label} ", style=f"dim {PALETTE.text_dim}",
-            )
-        else:
-            self.border_subtitle = None
-
+        accent = get_provider_tint(self._provider)
         try:
+            marker = self.query_one("#provider_tint")
+            marker.styles.color = accent
             prompt = self.query_one("#prompt_char")
-            prompt.styles.color = accent
+            prompt.styles.color = PALETTE.bright
             prompt.styles.text_style = "bold"
         except Exception:
             pass
 
 
-class ModeIndicator(Static):
-    """Single line below the input frame showing current mode."""
+class ModeSwitcher(Static):
+    """Transient mode/model ledger opened by Shift+Tab."""
 
-    DEFAULT_CSS = """
-    ModeIndicator {
-        height: 1;
+    DEFAULT_CSS = f"""
+    ModeSwitcher {{
+        display: none;
+        height: 4;
         width: 100%;
-        text-align: center;
-        padding: 0 0 0 2;
-    }
+        background: {PALETTE.bg};
+    }}
+    ModeSwitcher.open {{
+        display: block;
+    }}
     """
 
-    def __init__(self, mode: str = "design", **kwargs) -> None:
+    def __init__(
+        self,
+        mode: str = "design",
+        providers: dict | None = None,
+        **kwargs,
+    ) -> None:
         super().__init__(**kwargs)
         self._mode = mode
+        self._selected = mode
+        self._providers = providers or {}
 
     def set_mode(self, mode: str) -> None:
         self._mode = mode
+        if not self.has_class("open"):
+            self._selected = mode
+        self.refresh()
+
+    def set_selection(self, mode: str) -> None:
+        self._selected = mode
         self.refresh()
 
     def render(self) -> Text:
-        provider = MODES.get(self._mode, {"provider": "gemini"})["provider"]
-        accent = get_accent(provider)
-        t = Text()
-        # Frame the mode name in its own accent (the dashes were double-dimmed to
-        # near-black); the bold name still stands out against the plain-weight rule.
-        t.append("─── ", style=accent)
-        t.append(self._mode, style=f"bold {accent}")
-        t.append(" ─── ", style=accent)
-        t.append("shift+enter for newline · shift+tab mode", style=f"dim {PALETTE.text_dim}")
-        return t
+        width = max(1, self.size.width or 80)
+        columns = 4 if width >= 72 else 2
+        field_width = max(12, min(16, (width - 4) // columns))
+        available = set(self._providers) if self._providers else {
+            MODES[name]["provider"] for name in MODE_CYCLE
+        }
+
+        names: list[Text] = []
+        underlines: list[Text] = []
+        models: list[Text] = []
+        for name in MODE_CYCLE[:columns]:
+            binding = MODES[name]
+            provider = binding["provider"]
+            enabled = provider in available
+            selected = name == self._selected
+            name_style = (
+                f"bold {PALETTE.bright}" if selected and enabled
+                else PALETTE.text if enabled else PALETTE.faint
+            )
+            underline_style = PALETTE.accent if selected and enabled else PALETTE.ghost
+            names.append(Text(name, style=name_style))
+            underlines.append(Text("▔" * min(6, len(name) + 1), style=underline_style))
+            model = Text()
+            model.append("▌", style=get_provider_tint(provider) if enabled else PALETTE.ghost)
+            model.append(binding["model"], style=PALETTE.text_dim if enabled else PALETTE.faint)
+            models.append(model)
+
+        def row(items: list[Text]) -> Text:
+            values = [("", 4, None, "left")]
+            values.extend((item, field_width, None, "left") for item in items)
+            return fields(values, fill=width)
+
+        return stack([
+            section_rule(
+                "mode", width,
+                hint="⇧⇥ again to cycle · any key to commit",
+            ),
+            row(names),
+            row(underlines),
+            row(models),
+        ])

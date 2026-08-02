@@ -1,7 +1,9 @@
-"""Slash command autocomplete dropdown.
+"""Slash command autocomplete menu.
 
 Shows matching commands as the user types `/` followed by characters.
-Rendered as a floating overlay above the input frame.
+Mounted by the screen in the document flow directly above the input frame:
+opening it shrinks the 1fr transcript, so it can never be clipped by other
+chrome or hide beneath it.
 """
 
 from rich.text import Text
@@ -15,15 +17,15 @@ from ..commands import CommandDef
 class CommandSuggestion(Static):
     """A single suggestion row in the autocomplete dropdown."""
 
-    DEFAULT_CSS = """
-    CommandSuggestion {
+    DEFAULT_CSS = f"""
+    CommandSuggestion {{
         height: 1;
         width: 100%;
         padding: 0 1;
-    }
-    CommandSuggestion.selected {
-        background: #1c2128;
-    }
+    }}
+    CommandSuggestion.selected {{
+        background: {PALETTE.edge};
+    }}
     """
 
     def __init__(self, cmd: CommandDef, selected: bool = False, **kwargs) -> None:
@@ -35,33 +37,27 @@ class CommandSuggestion(Static):
     def render(self) -> Text:
         t = Text()
         if self.has_class("selected"):
-            t.append("\u258c", style=f"bold {PALETTE.cyan}")
+            t.append("\u258c", style=f"bold {PALETTE.accent}")
         else:
             t.append(" ")
-        t.append(f"/{self._cmd.name}", style=f"bold {PALETTE.text_bright}")
+        t.append(f"/{self._cmd.name}", style=f"bold {PALETTE.bright}")
         t.append("  ", style="")
-        t.append(self._cmd.description, style=f"dim {PALETTE.text_muted}")
+        t.append(self._cmd.description, style=PALETTE.faint)
         return t
 
 
 class AutocompleteDropdown(Widget):
-    """Floating dropdown that shows matching slash commands.
+    """Menu of matching slash commands, shown while a command is partial."""
 
-    Mount this inside the InputFrame. Call update_suggestions() on each
-    keystroke. Set visible via display property.
-    """
-
-    DEFAULT_CSS = """
-    AutocompleteDropdown {
+    DEFAULT_CSS = f"""
+    AutocompleteDropdown {{
         height: auto;
         max-height: 10;
         width: 100%;
-        background: #161b22;
-        border: solid #30363d;
+        background: {PALETTE.surface};
         padding: 0;
         display: none;
-        layer: overlay;
-    }
+    }}
     """
 
     def __init__(self, **kwargs) -> None:

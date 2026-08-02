@@ -14,7 +14,7 @@ from textual.binding import Binding
 from .history import BranchingSession, HistoryDB
 from .state import CascadeState, ProviderChanged, ThinkingChanged
 from .swarm.lifecycle import RunLedger
-from .theme import MODES, get_provider_theme
+from .theme import MODES, get_default_mode, theme_variables
 
 _TITLE_SPINNER_FRAMES = "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f"
 _OSC_TITLE = "\x1b]0;{title}\x07"
@@ -101,7 +101,8 @@ class CascadeTUI(App):
             if isinstance(configured_mode, str) and configured_mode in MODES:
                 self.state.mode = configured_mode
             else:
-                self.state.mode = get_provider_theme(default_provider).default_mode
+                self.state.mode = get_default_mode(default_provider)
+
             prov = cli_app.providers.get(default_provider)
             if prov is not None:
                 model = cli_app.config.get_model_for(default_provider, self.state.mode, fast=False)
@@ -116,14 +117,31 @@ class CascadeTUI(App):
         # Resolve cwd and branch
         import subprocess
         self.state.cwd = os.getcwd()
+        self.project_root = self.state.cwd
         try:
             branch = subprocess.run(
                 ["git", "branch", "--show-current"],
                 capture_output=True, text=True, timeout=2,
             ).stdout.strip()
             self.state.branch = branch or "main"
+            root = subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            ).stdout.strip()
+            if root:
+                self.project_root = root
         except Exception:
             self.state.branch = ""
+        try:
+            self.project_launch_count = self.db.increment_project_launch(self.project_root)
+        except Exception:
+            self.project_launch_count = 2
+
+    def get_css_variables(self) -> dict[str, str]:
+        """Expose the canonical palette to every Textual stylesheet."""
+        return {**super().get_css_variables(), **theme_variables()}
 
     def on_mount(self) -> None:
         self.state.bind(self)

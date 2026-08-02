@@ -86,7 +86,7 @@ def test_wizard_default_models_match_config_defaults():
     """Wizard default models must not drift back to stale values."""
     from cascade.setup_flow import _DEFAULT_MODELS
 
-    assert _DEFAULT_MODELS["claude"] == "claude-opus-4-8"
+    assert _DEFAULT_MODELS["claude"] == "claude-opus-5"
     assert _DEFAULT_MODELS["gemini"] == "gemini-3.1-pro-preview"
 
 

@@ -1,9 +1,12 @@
 """Split-flap odometer counter for the exit summary.
 
-10-digit zero-padded, right-to-left digit settling at ~30fps.
-Any keypress skips to the final value.
+10-digit zero-padded, easing to the session token total at ~24fps.
+Any keypress skips to the final value. Suppressed (static final value)
+under NO_COLOR, CASCADE_NO_MOTION, or a non-TTY.
 """
 
+import os
+import sys
 import time
 
 from rich.text import Text
@@ -32,10 +35,21 @@ class OdometerCounter(Static):
         self._started_at = 0.0
         self._duration = 1.3 if target_value < 100_000 else 1.7
 
+    @property
+    def animating(self) -> bool:
+        return self._animating and self._timer is not None
+
     def on_mount(self) -> None:
-        if self._target > 0:
-            self._started_at = time.monotonic()
-            self._timer = self.set_interval(1 / 24, self._step)
+        no_motion = bool(
+            os.environ.get("NO_COLOR")
+            or os.environ.get("CASCADE_NO_MOTION")
+            or not getattr(sys.stderr, "isatty", lambda: False)()
+        )
+        if self._target <= 0 or no_motion:
+            self.skip_animation()
+            return
+        self._started_at = time.monotonic()
+        self._timer = self.set_interval(1 / 24, self._step)
 
     def _step(self) -> None:
         if not self._animating:
@@ -60,12 +74,13 @@ class OdometerCounter(Static):
         self._animating = False
         if self._timer:
             self._timer.stop()
+            self._timer = None
         self.refresh()
 
     def render(self) -> Text:
         t = Text()
-        t.append("  total: ", style=f"dim {PALETTE.text_dim}")
+        t.append("total ", style=PALETTE.faint)
         for d in f"{self._display_value:010d}":
-            t.append(str(d), style=f"bold {PALETTE.text_bright}")
-        t.append(" tokens", style=f"dim {PALETTE.text_dim}")
+            t.append(d, style=f"bold {PALETTE.bright}")
+        t.append(" tokens", style=PALETTE.faint)
         return t

@@ -1,19 +1,20 @@
-"""Exit summary screen with odometer animation.
+"""A scannable, fixed-column session receipt."""
 
-Centered bordered card on cleared background.
-Shows session stats, per-provider token breakdown, odometer total.
-Any key dismisses and exits the application.
-"""
+from __future__ import annotations
+
+import os
+import sys
+import time
 
 from rich.text import Text
-from textual.screen import Screen
 from textual.app import ComposeResult
-from textual.containers import Center, Middle
-from textual.widgets import Static
 from textual.binding import Binding
+from textual.screen import Screen
+from textual.widgets import Static
 
+from ..theme import PALETTE, PROVIDER_ORDER, get_provider_tint
+from ..ui.ledger import fields, fitted, section_rule, stack
 from ..widgets.odometer import OdometerCounter
-from ..theme import PALETTE, get_accent
 
 
 def _fmt(n: int) -> str:
@@ -25,11 +26,9 @@ def _fmt(n: int) -> str:
 
 
 class ExitScreen(Screen):
-    """Session summary shown before exiting."""
+    """Session summary shown before the application closes."""
 
-    BINDINGS = [
-        Binding("any", "dismiss_exit", "Exit", show=False),
-    ]
+    BINDINGS = [Binding("any", "dismiss_exit", "Exit", show=False)]
 
     def __init__(
         self,
@@ -38,72 +37,58 @@ class ExitScreen(Screen):
         messages_sent: int,
         messages_received: int,
         tokens: dict[str, int],
+        *,
+        usage: dict[str, dict] | None = None,
+        routes: str = "",
+        worktree: str = "",
+        apply_command: str = "",
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
-        self._session_id = session_id
-        self._uptime = uptime
-        self._sent = messages_sent
-        self._received = messages_received
-        self._tokens = tokens
-        self._total = sum(tokens.values())
+        self._receipt_args = dict(
+            session_id=session_id,
+            uptime=uptime,
+            messages_sent=messages_sent,
+            messages_received=messages_received,
+            tokens=tokens,
+            usage=usage,
+            routes=routes,
+            worktree=worktree,
+            apply_command=apply_command,
+        )
 
     def compose(self) -> ComposeResult:
-        with Middle():
-            with Center():
-                yield SessionEndCard(
-                    session_id=self._session_id,
-                    uptime=self._uptime,
-                    messages_sent=self._sent,
-                    messages_received=self._received,
-                    tokens=self._tokens,
-                    total_tokens=self._total,
-                )
-        yield _ExitStatusBar()
+        yield SessionReceipt(**self._receipt_args)
+        # The split-flap send-off: the session's whole token count rolling up
+        # under the receipt.
+        yield OdometerCounter(
+            target_value=sum(self._receipt_args["tokens"].values()),
+        )
 
     def on_key(self, event) -> None:
-        # Skip animation on first key, exit on second
-        try:
-            odo = self.query_one(OdometerCounter)
-            if odo._animating:
-                odo.skip_animation()
-                return
-        except Exception:
-            pass
+        receipt = self.query_one(SessionReceipt)
+        odometer = self.query_one(OdometerCounter)
+        if receipt.animating or odometer.animating:
+            receipt.skip_animation()
+            odometer.skip_animation()
+            event.stop()
+            return
         self.app.exit()
 
     def action_dismiss_exit(self) -> None:
         self.app.exit()
 
 
-class _ExitStatusBar(Static):
-    """Status bar override for exit screen."""
+class SessionReceipt(Static):
+    """Fixed-column receipt with the total cost's only motion signature."""
 
-    DEFAULT_CSS = """
-    _ExitStatusBar {
-        dock: bottom;
-        height: 1;
+    DEFAULT_CSS = f"""
+    SessionReceipt {{
         width: 100%;
-        background: #121218;
-        padding: 0 2;
-    }
-    """
-
-    def render(self) -> Text:
-        return Text(" session closed", style=f"dim {PALETTE.text_dim}")
-
-
-class SessionEndCard(Static):
-    """Bordered card with session stats and odometer."""
-
-    DEFAULT_CSS = """
-    SessionEndCard {
-        width: 62;
         height: auto;
-        border: round #30363d;
-        background: #121218;
-        padding: 1 4;
-    }
+        padding: 2 0;
+        background: {PALETTE.bg};
+    }}
     """
 
     def __init__(
@@ -113,7 +98,10 @@ class SessionEndCard(Static):
         messages_sent: int,
         messages_received: int,
         tokens: dict[str, int],
-        total_tokens: int,
+        usage: dict[str, dict] | None = None,
+        routes: str = "",
+        worktree: str = "",
+        apply_command: str = "",
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -121,87 +109,199 @@ class SessionEndCard(Static):
         self._uptime = uptime
         self._sent = messages_sent
         self._received = messages_received
-        self._tokens = tokens
-        self._total = total_tokens
+        self._routes = routes or "session complete"
+        self._worktree = worktree
+        self._apply_command = apply_command
+        self._usage = usage or {
+            name: {"input": 0, "output": count, "cost": 0.0, "model": ""}
+            for name, count in tokens.items()
+            if count
+        }
+        self._target_cost = sum(float(row.get("cost") or 0.0) for row in self._usage.values())
+        self._display_cost = 0.0
+        self._animation_started = 0.0
+        self._timer = None
 
-    def compose(self) -> ComposeResult:
-        # Title
-        yield _CardRow("", "SESSION ENDED", bold=True, center=True)
-        yield Static("")
+    @property
+    def animating(self) -> bool:
+        return self._timer is not None
 
-        # Stats rows
-        yield _CardRow("SESSION", self._session_id)
-        yield _CardRow("UPTIME", self._uptime)
-        yield _CardRow("MESSAGES", f"{self._sent} sent . {self._received} received")
-        yield Static("")
+    def on_mount(self) -> None:
+        no_motion = bool(
+            os.environ.get("NO_COLOR")
+            or os.environ.get("CASCADE_NO_MOTION")
+            or not getattr(sys.stderr, "isatty", lambda: False)()
+        )
+        if self._target_cost <= 0 or no_motion:
+            self._display_cost = self._target_cost
+            return
+        self._animation_started = time.monotonic()
+        self._timer = self.set_interval(1 / 30, self._tick)
 
-        # Provider breakdown
-        yield ProviderSummaryLine(self._tokens)
-        yield Static("")
+    def _tick(self) -> None:
+        progress = min(1.0, (time.monotonic() - self._animation_started) / 0.4)
+        eased = 1 - (1 - progress) ** 3
+        self._display_cost = self._target_cost * eased
+        self.refresh()
+        if progress >= 1:
+            self.skip_animation()
 
-        # Odometer
-        yield _CardRow("TOTAL", "")
-        yield OdometerCounter(self._total)
-        yield Static("")
+    def skip_animation(self) -> None:
+        self._display_cost = self._target_cost
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None
+        self.refresh()
 
-        # Footer
-        yield _CardRow("", "press any key . session saved to history", dim=True, center=True)
+    def render(self) -> Text:
+        width = max(1, self.size.width or 100)
+        rows: list[Text] = [
+            section_rule("session ended", width),
+            Text(),
+            self._meta_row(width, "session", self._session_id, "saved to history"),
+            self._meta_row(
+                width,
+                "uptime",
+                self._uptime,
+                f"{self._sent} sent · {self._received} received",
+            ),
+            self._meta_row(width, "routes", self._routes, ""),
+            Text(),
+        ]
+        total_in = total_out = 0
+        for name in PROVIDER_ORDER:
+            usage = self._usage.get(name)
+            if not usage:
+                continue
+            input_tokens = int(usage.get("input") or 0)
+            output_tokens = int(usage.get("output") or 0)
+            total_in += input_tokens
+            total_out += output_tokens
+            rows.append(self._provider_row(
+                width,
+                name,
+                str(usage.get("model") or "—"),
+                input_tokens,
+                output_tokens,
+                float(usage.get("cost") or 0.0),
+            ))
+        rows.append(self._column_labels(width))
+        rows.append(self._total_rule(width))
+        rows.append(self._total_row(width, total_in, total_out))
+        cache_row = self._cache_row(width)
+        if cache_row is not None:
+            rows.append(cache_row)
+        if self._worktree:
+            rows.extend([
+                Text(),
+                self._meta_row(
+                    width,
+                    "worktree",
+                    self._worktree,
+                    self._apply_command or "green · reviewable",
+                    action=bool(self._apply_command),
+                ),
+            ])
+        rows.extend([Text(), fitted("    saved to history · any key to close", width, style=PALETTE.faint)])
+        return stack(rows)
 
-
-class _CardRow(Static):
-    """A single label: value row in the exit card."""
-
-    def __init__(
+    def _meta_row(
         self,
+        width: int,
         label: str,
         value: str,
-        bold: bool = False,
-        dim: bool = False,
-        center: bool = False,
-        **kwargs,
-    ) -> None:
-        super().__init__(**kwargs)
-        self._label = label
-        self._value = value
-        self._bold = bold
-        self._dim = dim
-        self._center = center
+        tail: str,
+        *,
+        action: bool = False,
+    ) -> Text:
+        return fields([
+            ("", min(4, width), None, "left"),
+            (label, min(16, max(0, width - 4)), PALETTE.text_dim, "left"),
+            (value, min(28, max(0, width - 20)), PALETTE.faint if label == "session" else PALETTE.text, "left"),
+            (tail, max(0, width - 48), PALETTE.accent if action else PALETTE.text_dim, "left"),
+        ], fill=width)
 
-    def render(self) -> Text:
-        t = Text()
-        if self._center:
-            style = f"bold {PALETTE.text_bright}" if self._bold else f"dim {PALETTE.text_dim}"
-            t.append(self._value, style=style)
-            return t
+    def _provider_row(
+        self,
+        width: int,
+        name: str,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        cost: float,
+    ) -> Text:
+        return fields([
+            ("", min(4, width), None, "left"),
+            ("▌", min(2, max(0, width - 4)), get_provider_tint(name), "left"),
+            (name, min(14, max(0, width - 6)), PALETTE.text, "left"),
+            (model, min(22, max(0, width - 20)), PALETTE.text, "left"),
+            (_fmt(input_tokens), min(14, max(0, width - 42)), PALETTE.text, "right"),
+            (_fmt(output_tokens), min(14, max(0, width - 56)), PALETTE.text, "right"),
+            (f"${cost:.2f}", min(14, max(0, width - 70)), PALETTE.text, "right"),
+            ("", max(0, width - 84), None, "left"),
+        ], fill=width)
 
-        if self._label:
-            t.append(f"{self._label:<12}", style=f"dim {PALETTE.text_dim}")
-        t.append(self._value, style=PALETTE.text_primary)
-        return t
+    def _column_labels(self, width: int) -> Text:
+        return fields([
+            ("", min(42, width), None, "left"),
+            ("in", min(14, max(0, width - 42)), PALETTE.faint, "right"),
+            ("out", min(14, max(0, width - 56)), PALETTE.faint, "right"),
+            ("cost", min(14, max(0, width - 70)), PALETTE.faint, "right"),
+            ("", max(0, width - 84), None, "left"),
+        ], fill=width)
 
+    def _cache_row(self, width: int) -> Text | None:
+        """What caching actually saved -- the line that explains a big number.
 
-class ProviderSummaryLine(Static):
-    """Colored per-provider token summary."""
+        A session can read millions of prompt tokens and cost very little,
+        because a cache read bills at a fraction of a fresh one. Without this
+        row the token total reads as alarming and means nothing.
+        """
+        from ..context.pricing import format_cost, full_price_cost
+        from ..providers.usage import Usage
 
-    def __init__(self, tokens: dict[str, int], **kwargs) -> None:
-        super().__init__(**kwargs)
-        self._tokens = tokens
+        cached = sum(int(u.get("cache_read") or 0) for u in self._usage.values())
+        if cached <= 0:
+            return None
+        prompt_total = sum(int(u.get("input") or 0) for u in self._usage.values())
+        if prompt_total <= 0:
+            return None
 
-    def render(self) -> Text:
-        t = Text()
-        t.append(f"{'PROVIDERS':<12}", style=f"dim {PALETTE.text_dim}")
-        parts = []
-        for name, count in self._tokens.items():
-            if count > 0:
-                accent = get_accent(name)
-                part = Text()
-                part.append(name, style=f"bold {accent}")
-                part.append(f" {_fmt(count)}", style=f"dim {PALETTE.text_dim}")
-                parts.append(part)
+        uncached_total = 0.0
+        priced = False
+        for name, values in self._usage.items():
+            usage = Usage(
+                input=max(int(values.get("input") or 0) - int(values.get("cache_read") or 0)
+                          - int(values.get("cache_write") or 0), 0),
+                output=int(values.get("output") or 0),
+                cache_read=int(values.get("cache_read") or 0),
+                cache_write=int(values.get("cache_write") or 0),
+            )
+            full = full_price_cost(name, str(values.get("model") or ""), usage)
+            if full is not None:
+                uncached_total += full
+                priced = True
 
-        for i, part in enumerate(parts):
-            t.append_text(part)
-            if i < len(parts) - 1:
-                t.append(" . ", style=f"dim {PALETTE.text_dim}")
+        pct = round(cached * 100 / prompt_total)
+        detail = f"{pct}% of prompt served from cache"
+        if priced and uncached_total > self._target_cost:
+            saved = uncached_total - self._target_cost
+            detail = f"{detail} · saved {format_cost(saved)}"
+        return fields([
+            ("", min(4, width), None, "left"),
+            ("cache", min(38, max(0, width - 4)), PALETTE.text_dim, "left"),
+            (detail, max(0, width - 42), PALETTE.ok, "left"),
+        ], fill=width)
 
-        return t
+    def _total_rule(self, width: int) -> Text:
+        return fitted(" " * min(20, width) + "─" * max(0, min(64, width - 20)), width, style=PALETTE.rule)
+
+    def _total_row(self, width: int, input_tokens: int, output_tokens: int) -> Text:
+        return fields([
+            ("", min(4, width), None, "left"),
+            ("total", min(38, max(0, width - 4)), f"bold {PALETTE.bright}", "left"),
+            (_fmt(input_tokens), min(14, max(0, width - 42)), f"bold {PALETTE.bright}", "right"),
+            (_fmt(output_tokens), min(14, max(0, width - 56)), f"bold {PALETTE.bright}", "right"),
+            (f"${self._display_cost:.2f}", min(14, max(0, width - 70)), f"bold {PALETTE.accent}", "right"),
+            ("", max(0, width - 84), None, "left"),
+        ], fill=width)

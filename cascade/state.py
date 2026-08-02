@@ -98,14 +98,23 @@ class CascadeState:
     are posted to the app's message bus.
     """
 
+    # Per-provider accounting row. cache_read/cache_write are the cached
+    # portions within `input`, kept separate so spend can be priced honestly.
+    _EMPTY_USAGE: Dict[str, float | int | str] = {
+        "input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
+        "cost": 0.0, "model": "",
+    }
+
     def __init__(self) -> None:
         self.session_id: str = generate_word_id()
         self.start_time: float = time.monotonic()
-        self.active_provider: str = "gemini"
+        self.active_provider: str = "kimi"
         self.mode: str = "design"
         self.messages: List[ChatMessage] = []
         self.total_tokens: int = 0
+        self.total_cost: float = 0.0
         self.provider_tokens: Dict[str, int] = self._default_provider_totals()
+        self.provider_usage: Dict[str, Dict[str, float | int | str]] = {}
         self.cwd: str = "."
         self.branch: str = "main"
         self.episodes: List[Episode] = []
@@ -123,6 +132,7 @@ class CascadeState:
     @staticmethod
     def _default_provider_totals() -> Dict[str, int]:
         return {
+            "kimi": 0,
             "gemini": 0,
             "claude": 0,
             "openai": 0,
@@ -157,8 +167,10 @@ class CascadeState:
             self.session_id = session_id
         self.messages = []
         self.total_tokens = 0
+        self.total_cost = 0.0
         current_keys = tuple(self.provider_tokens.keys())
         self.provider_tokens = self._default_provider_totals()
+        self.provider_usage = {}
         for key in current_keys:
             self.provider_tokens.setdefault(key, 0)
         self.episodes = []
@@ -185,11 +197,42 @@ class CascadeState:
         self._post(NewMessage(msg))
         return msg
 
-    def update_tokens(self, provider: str, input_tokens: int, output_tokens: int) -> None:
+    def update_tokens(
+        self,
+        provider: str,
+        input_tokens: int,
+        output_tokens: int,
+        *,
+        cache_read: int = 0,
+        cache_write: int = 0,
+    ) -> None:
+        """Record a turn's tokens, keeping the cache split intact.
+
+        ``input_tokens`` is the whole prompt side; ``cache_read`` and
+        ``cache_write`` are the cached portions WITHIN it. Keeping them
+        separate is what lets the receipt price a session honestly -- a
+        cache read costs a tenth of a fresh token.
+        """
         total = input_tokens + output_tokens
         self.provider_tokens[provider] = self.provider_tokens.get(provider, 0) + total
         self.total_tokens += total
+        usage = self.provider_usage.setdefault(
+            provider, dict(self._EMPTY_USAGE),
+        )
+        usage["input"] = int(usage["input"]) + input_tokens
+        usage["output"] = int(usage["output"]) + output_tokens
+        usage["cache_read"] = int(usage.get("cache_read", 0)) + cache_read
+        usage["cache_write"] = int(usage.get("cache_write", 0)) + cache_write
         self._post(TokensUpdated(provider, input_tokens, output_tokens))
+
+    def update_cost(self, provider: str, cost: float, model: str = "") -> None:
+        usage = self.provider_usage.setdefault(
+            provider, dict(self._EMPTY_USAGE),
+        )
+        usage["cost"] = float(usage["cost"]) + max(0.0, float(cost))
+        self.total_cost += max(0.0, float(cost))
+        if model:
+            usage["model"] = model
 
     def set_thinking(self, provider: str, thinking: bool, thought: str = "") -> None:
         self.is_thinking = thinking
