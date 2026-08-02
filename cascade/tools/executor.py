@@ -100,12 +100,19 @@ class ToolExecutor:
 
                 raise PermissionAbort(verdict.reason)
             if verdict.decision != "allow":
+                # Tell the model what IS permitted, not just that it was
+                # refused -- otherwise it retries variants of the same blocked
+                # shape until the denial limit aborts the turn.
+                from .permissions import remedy_for_rule
+
+                message = f"Tool '{tool_name}' not permitted: {verdict.reason}"
+                remedy = remedy_for_rule(verdict.rule)
+                if remedy:
+                    message = f"{message}. {remedy}"
                 return self._apply_result_hook(
                     tool_name,
                     arguments,
-                    json.dumps({
-                        "error": f"Tool '{tool_name}' not permitted: {verdict.reason}",
-                    }),
+                    json.dumps({"error": message}),
                 )
 
         # Fire tool_call hook (can block or transform arguments)

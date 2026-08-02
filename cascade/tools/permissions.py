@@ -209,6 +209,31 @@ _RULE_RE = re.compile(r"^\s*([A-Za-z_][\w-]*)\s*(?:\((.*)\))?\s*$")
 MAX_CONSECUTIVE_DENIALS = 3
 MAX_TOTAL_DENIALS = 20
 
+# What to do INSTEAD, per blocking rule. A denial that only says "no" invites
+# the model to retry variations of the same blocked shape until it burns the
+# consecutive-denial budget (three tries) and the whole turn aborts. Naming the
+# permitted alternative turns a dead end into a redirect.
+_REMEDIES: dict[str, str] = {
+    "opaque-shell": (
+        "Inline interpreter code cannot be reviewed before it runs. Write the "
+        "code to a file with write_file and then run that file "
+        "(e.g. `python3 script.py`)."
+    ),
+    "workspace": (
+        "Keep writes inside the working directory; use a relative path under "
+        "it rather than an absolute path outside it."
+    ),
+    "never-auto": (
+        "This action is blocked outright. Take a different approach -- do not "
+        "retry a variation of the same command."
+    ),
+}
+
+
+def remedy_for_rule(rule: str) -> str:
+    """The permitted alternative to a blocked action, or '' when there is none."""
+    return _REMEDIES.get(rule, "")
+
 
 @dataclass(frozen=True)
 class _Rule:

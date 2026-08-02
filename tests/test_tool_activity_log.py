@@ -1,9 +1,4 @@
-"""Codex-style tool-activity compaction.
-
-A run of consecutive tool calls collapses into one bounded, self-scrolling
-box (ToolActivityLog) with short rows, instead of pages of stacked full-width
-rows. File writes/edits and failed calls break out and stay standalone/visible.
-"""
+"""Ledger-native tool table behavior."""
 
 import io
 
@@ -17,6 +12,7 @@ from cascade.widgets.tool_call import (
     ToolActivityLog,
     ToolCallWidget,
     _ToolActivityRow,
+    _ToolOverflow,
     append_tool_activity,
 )
 
@@ -51,7 +47,7 @@ async def test_consecutive_plain_tools_fold_into_one_log():
 
 
 @pytest.mark.asyncio
-async def test_log_is_bounded_and_scrolls_within_itself():
+async def test_log_caps_at_twelve_without_nested_scrolling():
     app = _Harness()
     async with app.run_test() as pilot:
         chat = app.query_one(ChatHistory)
@@ -60,10 +56,9 @@ async def test_log_is_bounded_and_scrolls_within_itself():
             append_tool_activity(chat, "list_files", {"path": f"d{i}"}, "ok")
             await pilot.pause()
         log = _content(chat)[0]
-        # Bounded: the box does not grow past its max-height (10 cells)...
-        assert log.size.height <= 10
-        # ...and 20 rows overflow it, so it scrolls WITHIN itself.
-        assert log.max_scroll_y > 0
+        assert len(_rows(log)) == 12
+        assert log.query_one(_ToolOverflow)._count == 8
+        assert str(log.styles.overflow_y) == "hidden"
 
 
 @pytest.mark.asyncio
@@ -89,7 +84,7 @@ async def test_write_file_breaks_out_and_starts_new_log():
 
 
 @pytest.mark.asyncio
-async def test_failed_call_stays_visible_standalone():
+async def test_failed_call_stays_visible_with_diagnostic_line():
     app = _Harness()
     async with app.run_test() as pilot:
         chat = app.query_one(ChatHistory)
@@ -99,11 +94,10 @@ async def test_failed_call_stays_visible_standalone():
         append_tool_activity(chat, "read_file", {"path": "bad.py"}, "Error: permission denied")
         await pilot.pause()
         content = _content(chat)
-        # The error is NOT folded into the log -- it is a standalone, visible row.
-        assert [type(c).__name__ for c in content] == ["ToolActivityLog", "ToolCallWidget"]
-        err = content[1]
+        assert [type(c).__name__ for c in content] == ["ToolActivityLog"]
+        err = _rows(content[0])[-1]
         console = Console(width=80, file=io.StringIO())
-        console.print(err.query_one("_ToolBody").render())
+        console.print(err.render())
         assert "permission denied" in console.file.getvalue()
 
 
@@ -113,9 +107,9 @@ def test_row_render_is_compact_no_result_blob():
     console = Console(width=80, file=io.StringIO())
     console.print(row.render())
     out = console.file.getvalue()
-    assert "read_file" in out
+    assert "read" in out
     assert "src/module.py" in out
-    assert "ok" in out
+    assert "2 lines" in out
     # The full raw result must NOT be dumped inline -- that is the screen flood.
     assert "xxxx" not in out
     assert "LINE_ONE_MARKER" not in out
@@ -126,7 +120,7 @@ def test_row_render_surfaces_error():
     console = Console(width=120, file=io.StringIO())
     console.print(row.render())
     out = console.file.getvalue()
-    assert "run_command" in out
+    assert "bash" in out
     assert "pytest" in out
     assert "3 failed" in out
 
