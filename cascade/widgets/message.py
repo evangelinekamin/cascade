@@ -537,7 +537,10 @@ class GutterLabel(Static):
             return Text(f"{'you':>9}", style=PALETTE.accent)
         if self._role == "system":
             return Text(f"{'sys':>9}", style=PALETTE.text_dim)
-        return Text(f"{self._role:>9}"[-9:], style=get_provider_tint(self._role))
+        # Clip from the END, not the start: `[-9:]` on "openrouter" rendered
+        # the gutter as "penrouter", which reads as a typo rather than a name.
+        label = self._role if len(self._role) <= 9 else self._role[:8] + "…"
+        return Text(f"{label:>9}", style=get_provider_tint(self._role))
 
 
 class MessageBody(Static):

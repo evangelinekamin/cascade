@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from cascade.auth import DetectedCredential
 from cascade.config import ConfigManager
+from cascade.models import ROUTER_MODEL
 
 
 def _fake_cred(provider: str, token: str) -> DetectedCredential:
@@ -396,11 +397,15 @@ def test_permission_config_defaults_to_popup_free_auto():
         cfg = manager.get_permissions_config()
 
         assert cfg["posture"] == "auto"
+        # The reviewer is pinned to a fast, always-reachable model. Left
+        # empty it resolved through whatever provider the user was running,
+        # and when that was unreachable the auto posture's whole middle tier
+        # collapsed into "deny everything ambiguous".
         assert cfg["reviewer"] == {
             "enabled": True,
-            "provider": "",
-            "model": "",
-            "timeout": 10.0,
+            "provider": "openrouter",
+            "model": ROUTER_MODEL,
+            "timeout": 6.0,
         }
 
 

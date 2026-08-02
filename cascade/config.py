@@ -195,10 +195,15 @@ class ConfigManager:
                 "ask": [],
                 "reviewer": {
                     "enabled": True,
-                    # Empty values reuse the orchestration/default direct API.
-                    "provider": "",
-                    "model": "",
-                    "timeout": 10.0,
+                    # Pin the reviewer to a fast, always-reachable model.
+                    # Leaving this empty resolved through the default provider,
+                    # and when THAT was unreachable the reviewer silently went
+                    # with it -- collapsing the auto posture's middle tier into
+                    # "deny everything ambiguous". The safety tier must not
+                    # depend on whichever model the user happens to be running.
+                    "provider": "openrouter",
+                    "model": ROUTER_MODEL,
+                    "timeout": 6.0,
                 },
             },
             "tools": {

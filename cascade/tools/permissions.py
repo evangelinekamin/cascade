@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import tempfile
 import threading
 from collections import deque
 from dataclasses import dataclass
@@ -226,6 +227,11 @@ _REMEDIES: dict[str, str] = {
     "never-auto": (
         "This action is blocked outright. Take a different approach -- do not "
         "retry a variation of the same command."
+    ),
+    "network": (
+        "This host is not pre-approved for fetching. Use web_search to find "
+        "the information instead, or work from a source already on disk -- "
+        "re-fetching the same host will be refused again."
     ),
 }
 
@@ -776,12 +782,21 @@ class PermissionEngine:
         return not (tool is not None and tool.is_read_only)
 
     def _in_workspace(self, path: str) -> bool:
+        """True when *path* is somewhere an agent may freely write.
+
+        The working directory, plus the system temp directory: scratch files
+        are exactly what /tmp is for, nothing there is precious, and refusing
+        them only teaches the model to write scratch data into the repo.
+        """
         try:
             resolved = Path(path).expanduser().resolve()
         except (OSError, ValueError):
             return False
         root = self._workspace_root
-        return resolved == root or root in resolved.parents
+        if resolved == root or root in resolved.parents:
+            return True
+        scratch = Path(tempfile.gettempdir()).resolve()
+        return scratch in resolved.parents
 
     # -- resolution (background review, escalation, audit) ---------------
 
@@ -865,16 +880,28 @@ class PermissionEngine:
         with self._lock:
             self.consecutive_denials += 1
             self.total_denials += 1
-            escalated = (
-                self.consecutive_denials >= MAX_CONSECUTIVE_DENIALS
-                or self.total_denials >= MAX_TOTAL_DENIALS
-            )
-        if escalated:
+            escalated = self.consecutive_denials >= MAX_CONSECUTIVE_DENIALS
+            runaway = self.total_denials >= MAX_TOTAL_DENIALS
+        if runaway:
+            # Far backstop: a model still hammering blocked actions after
+            # MAX_TOTAL_DENIALS is looping, not working. Abort the turn.
             return Verdict(
                 "deny",
                 f"{verdict.reason} — denial limit reached, stop and report "
                 "instead of retrying",
                 "escalation",
+            )
+        if escalated:
+            # A short streak denies the ACTION, never the turn. Aborting here
+            # threw away every completed tool call and the model's whole
+            # context because it asked for a scratch file three times: the
+            # user re-prompts from scratch and nothing was made safer.
+            return Verdict(
+                "deny",
+                f"{verdict.reason}. You have been refused this repeatedly — "
+                "do not try it again. Continue with what you already have and "
+                "report what you could not do.",
+                verdict.rule,
             )
         return Verdict("deny", reason, verdict.rule)
 
