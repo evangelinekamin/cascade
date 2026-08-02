@@ -169,6 +169,29 @@ def _elided_read_ids(before: list[dict], after: list[dict]) -> set[str]:
     return ids
 
 
+def _prefix_cache_control() -> dict:
+    """cache_control for the STABLE prefix breakpoints (tools, system).
+
+    Defaults to the 1-hour TTL: agent sessions routinely idle past the 5-minute
+    window (a test run, a review, a meeting), and one cold miss on the full
+    prefix costs far more than the 2x write premium. Set
+    ``CASCADE_CACHE_RETENTION=short`` to restore the 5-minute default.
+
+    The rolling history breakpoint stays 5-minute: Anthropic requires 1h
+    entries to precede 5m ones, and tools/system render before messages, so
+    the order is valid by construction.
+    """
+    if _long_cache_retention():
+        return {"type": "ephemeral", "ttl": "1h"}
+    return {"type": "ephemeral"}
+
+
+def _long_cache_retention() -> bool:
+    return os.getenv("CASCADE_CACHE_RETENTION", "long").lower() not in (
+        "short", "5m", "off", "0",
+    )
+
+
 def _cache_last_message(api_messages: list[dict]) -> list[dict]:
     """Return a copy of *api_messages* with an ephemeral cache breakpoint on the
     last message's final content block.
@@ -232,11 +255,14 @@ class ClaudeProvider(BaseProvider):
         return None
 
     def _headers(self) -> dict:
-        return {
+        headers = {
             "x-api-key": self.config.api_key,
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         }
+        if _long_cache_retention():
+            headers["anthropic-beta"] = "extended-cache-ttl-2025-04-11"
+        return headers
 
     def _stream_via_cli(
         self,
@@ -357,7 +383,7 @@ class ClaudeProvider(BaseProvider):
                 # accepts system as a string or a content-block list.
                 payload["system"] = [
                     {"type": "text", "text": system,
-                     "cache_control": {"type": "ephemeral"}},
+                     "cache_control": _prefix_cache_control()},
                 ]
 
             with self.client.stream(
@@ -438,9 +464,9 @@ class ClaudeProvider(BaseProvider):
         # last tool and one on the system block cache the whole stable prefix;
         # only the growing message tail pays full price each round.
         if tool_defs:
-            tool_defs[-1] = {**tool_defs[-1], "cache_control": {"type": "ephemeral"}}
+            tool_defs[-1] = {**tool_defs[-1], "cache_control": _prefix_cache_control()}
         system_blocks = (
-            [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+            [{"type": "text", "text": system, "cache_control": _prefix_cache_control()}]
             if system
             else None
         )

@@ -179,12 +179,14 @@ def test_claude_caching_marks_last_tool_and_system_block():
         out, _log = prov.ask_with_tools(_msgs("hi"), tools, system="SYS")
 
     payload = post.call_args.kwargs["json"]
-    # One breakpoint on the last tool only.
-    assert payload["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+    # One breakpoint on the last tool only; stable-prefix breakpoints carry
+    # the 1-hour retention by default (CASCADE_CACHE_RETENTION=short opts out).
+    prefix_cc = {"type": "ephemeral", "ttl": "1h"}
+    assert payload["tools"][-1]["cache_control"] == prefix_cc
     assert "cache_control" not in payload["tools"][0]
     # System is promoted to a cached text block.
     assert payload["system"] == [
-        {"type": "text", "text": "SYS", "cache_control": {"type": "ephemeral"}}
+        {"type": "text", "text": "SYS", "cache_control": prefix_cc}
     ]
     assert out == "done"
 
