@@ -435,7 +435,7 @@ def test_model_command_rejects_unconfigured_provider():
     app.notify.assert_called_once_with(
         "Provider 'openai' is not configured. Available: claude"
     )
-    assert app.state.active_provider == "gemini"
+    assert app.state.active_provider == "kimi"
 
 
 def test_mode_command_rejects_mode_for_missing_provider():
@@ -450,7 +450,7 @@ def test_mode_command_rejects_mode_for_missing_provider():
     handler._cmd_mode(["build"])
 
     app.notify.assert_called_once_with(
-        "Mode 'build' is unavailable because provider 'openai' is not configured. "
+        "Mode 'build' is unavailable because provider 'openrouter' is not configured. "
         "Available modes: plan"
     )
     assert app.state.mode == "design"
@@ -588,7 +588,7 @@ def test_ultrafast_command_reports_when_openrouter_missing():
     app.notify.assert_called_once_with(
         "Provider 'openrouter' is not configured. Available: claude"
     )
-    assert app.state.active_provider == "gemini"
+    assert app.state.active_provider == "kimi"
     assert app.state.fast_mode is False
 
 
@@ -604,24 +604,26 @@ def test_cycle_mode_skips_unconfigured_providers():
     app.get_branching_session.return_value = MagicMock()
 
     input_frame = MagicMock()
-    ghost = MagicMock()
-    chat = MagicMock()
+    status = MagicMock()
     screen.query_one = MagicMock(side_effect=lambda selector: {
         InputFrame: input_frame,
-        ProviderGhostTable: ghost,
-        ChatHistory: chat,
+        StatusBar: status,
     }[selector])
 
     token = active_app.set(app)
     try:
         screen.action_cycle_mode()
+        screen.action_cycle_mode()
+        screen._commit_pending_mode()
     finally:
         active_app.reset(token)
 
+    # With claude + openrouter configured the cycle is plan -> build (design's
+    # kimi is skipped); the second press stages build, the commit applies it.
     assert screen._active_provider == "openrouter"
-    assert screen._mode == "test"
+    assert screen._mode == "build"
     assert app.state.active_provider == "openrouter"
-    assert app.state.mode == "test"
+    assert app.state.mode == "build"
     app.get_branching_session.return_value.create_branch.assert_called_once_with(
         label="claude->openrouter",
         provider="openrouter",

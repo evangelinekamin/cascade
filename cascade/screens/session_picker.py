@@ -16,7 +16,7 @@ from textual.screen import ModalScreen
 from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
-from ..theme import PALETTE, get_accent
+from ..theme import PALETTE, get_provider_tint
 
 
 def _relative_time(iso: str, now: datetime) -> str:
@@ -55,16 +55,19 @@ def _format_row(session: dict, now: datetime) -> Text:
     count = int(session.get("message_count") or 0)
     provider = str(session.get("provider") or "")
     label = str(session.get("model") or "") or provider
-    accent = get_accent(provider) if provider else PALETTE.text_dim
+    accent = get_provider_tint(provider) if provider else PALETTE.text_dim
 
     text = Text()
-    text.append(title, style=f"bold {PALETTE.text_bright}")
+    text.append(title, style=f"bold {PALETTE.bright}")
     text.append("\n")
     text.append(_relative_time(session.get("updated_at", ""), now), style=PALETTE.text_dim)
-    text.append("  ·  ", style=PALETTE.text_muted)
-    text.append(f"{count} msg{'' if count == 1 else 's'}", style=PALETTE.text_dim)
+    # Foreign (Claude Code / Codex) rows have no counted messages until they
+    # are imported; the source label alone identifies them.
+    if count or not session.get("source"):
+        text.append("  ·  ", style=PALETTE.faint)
+        text.append(f"{count} msg{'' if count == 1 else 's'}", style=PALETTE.text_dim)
     if label:
-        text.append("  ·  ", style=PALETTE.text_muted)
+        text.append("  ·  ", style=PALETTE.faint)
         text.append(label, style=accent)
     return text
 
@@ -81,32 +84,32 @@ class _SessionList(OptionList):
 class SessionPickerScreen(ModalScreen[str | None]):
     """Modal listing recent sessions; dismisses the chosen id or None."""
 
-    DEFAULT_CSS = """
-    SessionPickerScreen {
+    DEFAULT_CSS = f"""
+    SessionPickerScreen {{
         align: center middle;
-    }
-    SessionPickerScreen > Vertical {
+    }}
+    SessionPickerScreen > Vertical {{
         width: 80;
         max-width: 90%;
         height: auto;
         max-height: 80%;
         padding: 1 2;
-        border: solid #00d4e5;
-        background: #0d1117;
-    }
-    SessionPickerScreen .picker-header {
+        border: solid {PALETTE.accent};
+        background: {PALETTE.bg};
+    }}
+    SessionPickerScreen .picker-header {{
         padding: 0 0 1 0;
-    }
-    SessionPickerScreen .picker-hint {
+    }}
+    SessionPickerScreen .picker-hint {{
         padding: 1 0 0 0;
-    }
-    SessionPickerScreen OptionList {
+    }}
+    SessionPickerScreen OptionList {{
         height: auto;
         max-height: 20;
-        background: #0d1117;
+        background: {PALETTE.bg};
         border: none;
         padding: 0;
-    }
+    }}
     """
 
     BINDINGS = [
@@ -120,7 +123,7 @@ class SessionPickerScreen(ModalScreen[str | None]):
 
     def compose(self) -> ComposeResult:
         header = Text()
-        header.append("resume ", style=f"bold {PALETTE.cyan}")
+        header.append("resume ", style=f"bold {PALETTE.accent}")
         header.append("· recent chats in this directory", style=PALETTE.text_dim)
 
         options = [
@@ -128,7 +131,7 @@ class SessionPickerScreen(ModalScreen[str | None]):
         ]
         hint = Text(
             "↑/↓ or j/k · enter resume · esc cancel",
-            style=f"dim {PALETTE.text_dim}",
+            style=PALETTE.text_dim,
         )
 
         with Vertical():

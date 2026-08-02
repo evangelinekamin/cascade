@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .theme import MODES, PALETTE, PROVIDERS
+from .theme import MODES, PALETTE, PROVIDER_TINT
 
 if TYPE_CHECKING:
     from .swarm.scoring import Leaderboard
@@ -72,7 +72,7 @@ class CommandDef:
 class ProgressHandle:
     """Command progress indicator plus its title-spinner source.
 
-    ``docked`` marks the shared bottom-anchored TurnIndicator, which is
+    ``docked`` marks the shared bottom-anchored RunPanel, which is
     start()/stop()ed rather than mounted/removed, so a long /solve spinner
     stays pinned above the input instead of scrolling off the transcript.
     """
@@ -345,7 +345,7 @@ class CommandHandler:
                 starter(title_source, provider, label)
             except Exception:
                 title_source = None
-        # Prefer the shared bottom-anchored TurnIndicator so the spinner does
+        # Prefer the shared bottom-anchored RunPanel so progress does
         # not scroll off during a long command; fall back to an inline row.
         docked = self._docked_indicator()
         if docked is not None:
@@ -373,7 +373,7 @@ class CommandHandler:
             return ProgressHandle(indicator=None, title_source=title_source, provider=provider)
 
     def _docked_indicator(self):
-        """The screen's persistent TurnIndicator, if one is mounted."""
+        """The screen's persistent RunPanel, if one is mounted."""
         indicator = getattr(getattr(self.app, "screen", None), "_thinking", None)
         if indicator is not None and hasattr(indicator, "start") and hasattr(indicator, "stop"):
             return indicator
@@ -412,7 +412,7 @@ class CommandHandler:
         try:
             indicator = getattr(handle, "indicator", None)
             if getattr(handle, "docked", False):
-                # The docked TurnIndicator is persistent: collapse it, do not
+                # The docked RunPanel is persistent: collapse it, do not
                 # unmount it.
                 stop = getattr(indicator, "stop", None)
                 if callable(stop):
@@ -544,9 +544,9 @@ class CommandHandler:
         """Return the configured provider for a mode."""
         if cli_app is not None and hasattr(cli_app, "config"):
             provider_name = cli_app.config.get_mode_provider(mode_name)
-            if isinstance(provider_name, str) and provider_name in PROVIDERS:
+            if isinstance(provider_name, str) and provider_name in PROVIDER_TINT:
                 return provider_name
-        return MODES.get(mode_name, {}).get("provider", "gemini")
+        return MODES.get(mode_name, {}).get("provider", "kimi")
 
     @classmethod
     def _available_modes(cls, cli_app) -> tuple[str, ...]:
@@ -896,8 +896,8 @@ class CommandHandler:
                     f"Provider '{name}' is not configured. Available: {', '.join(configured)}"
                 )
                 return
-        elif name not in PROVIDERS:
-            self.app.notify(f"Provider '{name}' not found. Available: {', '.join(PROVIDERS)}")
+        elif name not in PROVIDER_TINT:
+            self.app.notify(f"Provider '{name}' not found. Available: {', '.join(PROVIDER_TINT)}")
             return
         mode_name = self._mode_for_provider(cli_app, name)
         self._set_active_mode_and_provider(name, mode_name, fast=False)
@@ -956,8 +956,10 @@ class CommandHandler:
         if mode_name not in MODES:
             self.app.notify(f"Mode '{mode_name}' not found. Available: {', '.join(MODES)}")
             return
-        if provider_name not in PROVIDERS:
-            self.app.notify(f"Provider '{provider_name}' not found. Available: {', '.join(PROVIDERS)}")
+        if provider_name not in PROVIDER_TINT:
+            self.app.notify(
+                f"Provider '{provider_name}' not found. Available: {', '.join(PROVIDER_TINT)}"
+            )
             return
 
         cli_app = getattr(self.app, "cli_app", None)
@@ -1826,18 +1828,87 @@ class CommandHandler:
                 flagged += 1
 
     def _open_resume_picker(self) -> None:
-        """Open the recent-sessions picker for this directory (no id needed)."""
-        sessions = self.app.db.list_sessions_for_cwd(self._current_cwd(), limit=20)
-        if not sessions:
+        """Open the recent-chats picker: Cascade, Claude Code, and Codex.
+
+        Foreign sessions are discovered lazily here (never at boot) and only
+        for the current directory. Ones already imported are hidden -- their
+        Cascade twin is in the list instead.
+        """
+        cwd = self._current_cwd()
+        sessions = self.app.db.list_sessions_for_cwd(cwd, limit=20)
+        try:
+            from .history.foreign import discover_foreign_sessions
+
+            foreign = [
+                row for row in discover_foreign_sessions(cwd)
+                if self.app.db.get_session(self._foreign_import_id(row["id"])) is None
+            ]
+        except Exception:
+            foreign = []
+        merged = sorted(
+            sessions + foreign,
+            key=lambda s: str(s.get("updated_at") or ""),
+            reverse=True,
+        )[:20]
+        if not merged:
             self._post_system("No sessions to resume in this directory.")
             return
         from .screens.session_picker import SessionPickerScreen
 
         def _on_pick(session_id: "str | None") -> None:
-            if session_id:
+            if not session_id:
+                return
+            if session_id.startswith(("claude:", "codex:")):
+                self._resume_foreign_session(session_id)
+            else:
                 self._resume_session_id(session_id)
 
-        self.app.push_screen(SessionPickerScreen(sessions), _on_pick)
+        self.app.push_screen(SessionPickerScreen(merged), _on_pick)
+
+    @staticmethod
+    def _foreign_import_id(picker_id: str) -> str:
+        """Deterministic Cascade session id for a foreign session.
+
+        Hashing the source path makes re-importing the same chat resume its
+        existing Cascade twin instead of creating a duplicate.
+        """
+        from hashlib import sha1
+
+        source, _, path = picker_id.partition(":")
+        digest = sha1(path.encode(), usedforsecurity=False).hexdigest()[:10]
+        return f"{source}-{digest}"
+
+    def _resume_foreign_session(self, picker_id: str) -> None:
+        """Import a Claude Code / Codex chat as a Cascade session and resume it."""
+        from .history.foreign import load_foreign_messages
+
+        source, _, path = picker_id.partition(":")
+        import_id = self._foreign_import_id(picker_id)
+        if self.app.db.get_session(import_id) is not None:
+            self._resume_session_id(import_id)
+            return
+
+        messages = load_foreign_messages(source, path)
+        if not messages:
+            self._post_system(f"Could not read any messages from that {source} session.")
+            return
+
+        first_user = next((t for r, t in messages if r == "user"), messages[0][1])
+        title = " ".join(first_user.split())[:76]
+        self.app.db.create_session(
+            provider="claude" if source == "claude" else "openai",
+            model="claude code" if source == "claude" else "codex",
+            title=f"[{source}] {title}",
+            session_id=import_id,
+            metadata={"source": source, "path": str(path)},
+        )
+        for role, text in messages:
+            self.app.db.add_message(
+                import_id,
+                "user" if role == "user" else "assistant",
+                text,
+            )
+        self._resume_session_id(import_id)
 
     def _cmd_resume(self, args: list[str]) -> None:
         """Resume a session: /resume opens a picker, /resume <id> jumps directly."""
@@ -2087,7 +2158,7 @@ class CommandHandler:
 
             chat = self.app.screen.query_one(ChatHistory)
             sep = Static(
-                Text(f"\u2500\u2500\u2500 {label} \u2500\u2500\u2500", style=f"dim {PALETTE.text_dim}"),
+                Text(f"\u2500\u2500\u2500 {label} \u2500\u2500\u2500", style=PALETTE.text_dim),
                 classes="bookmark",
             )
             chat.mount(sep)

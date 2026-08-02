@@ -20,7 +20,7 @@ from ..episodes import Episode
 _DEFAULT_DB_PATH = "~/.config/cascade/history.db"
 
 # Bumped when _migrate() gains a new step. Guarded by PRAGMA user_version.
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 
 
 class HistoryDB:
@@ -116,6 +116,17 @@ class HistoryDB:
             self._conn.execute(
                 "ALTER TABLE sessions ADD COLUMN cwd TEXT NOT NULL DEFAULT ''"
             )
+            self._conn.execute("PRAGMA user_version = 3")
+            self._conn.commit()
+            version = 3
+        if version < 4:
+            self._conn.executescript("""
+                CREATE TABLE IF NOT EXISTS project_launches (
+                    project_root TEXT PRIMARY KEY,
+                    launch_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at   TEXT NOT NULL
+                );
+            """)
             self._conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
             self._conn.commit()
 
@@ -132,6 +143,26 @@ class HistoryDB:
         return f"{generate_word_id()}-{uuid.uuid4().hex[:4]}"
 
     # -- sessions --
+
+    def increment_project_launch(self, project_root: str) -> int:
+        """Atomically increment and return this project's launch count."""
+        now = datetime.now(timezone.utc).isoformat()
+        self._conn.execute(
+            """
+            INSERT INTO project_launches (project_root, launch_count, updated_at)
+            VALUES (?, 1, ?)
+            ON CONFLICT(project_root) DO UPDATE SET
+                launch_count = launch_count + 1,
+                updated_at = excluded.updated_at
+            """,
+            (str(Path(project_root).resolve()), now),
+        )
+        row = self._conn.execute(
+            "SELECT launch_count FROM project_launches WHERE project_root = ?",
+            (str(Path(project_root).resolve()),),
+        ).fetchone()
+        self._conn.commit()
+        return int(row[0])
 
     def create_session(
         self,
