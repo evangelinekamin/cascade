@@ -12,6 +12,7 @@ from ._openai_tools import (
     _CHARS_PER_TOKEN,
     _CONTEXT_BUDGET_FRACTION,
     _KEEP_RECENT_MESSAGES,
+    _TRUNCATION_ABORT,
     _invalidates_read,
     _read_dedup_key,
 )
@@ -490,6 +491,8 @@ class ClaudeProvider(BaseProvider):
         seen_reads: dict[tuple[str, str], str] = {}
 
         text_parts = []
+        truncation_streak = 0
+        truncation_streak = 0
         for round_num in range(max_rounds):
             self.raise_if_cancelled()
             _before = api_messages
@@ -557,6 +560,40 @@ class ClaudeProvider(BaseProvider):
             # error"). Only a genuinely tool-less round ends the turn.
             if not tool_uses:
                 return "".join(text_parts), tool_log
+
+            # ...with one exception: on the REAL Anthropic API, stop_reason
+            # "max_tokens" is authoritative and means the response was cut off,
+            # so a tool_use in it may carry truncated input -- a write that
+            # silently lands short. Refuse the round and make the model
+            # re-issue. Scoped to api.anthropic.com precisely because the
+            # compat endpoints above mislabel a COMPLETE response this way;
+            # refusing theirs would resurrect the "no changes, no error" bug.
+            if data.get("stop_reason") == "max_tokens" and self._trusts_stop_reason():
+                truncation_streak += 1
+                if truncation_streak >= _TRUNCATION_ABORT:
+                    return (
+                        "".join(text_parts).rstrip()
+                        + f"\n\n[stalled: the response hit its token limit "
+                          f"{truncation_streak}x mid-tool-call -- handing off. "
+                          f"max_tokens may be too small for this work.]"
+                    ).strip(), tool_log
+                api_messages.append({"role": "assistant", "content": data["content"]})
+                api_messages.append({"role": "user", "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": use["id"],
+                        "content": (
+                            "[tool-call error] the response hit its output token "
+                            "limit, so these arguments are truncated and were NOT "
+                            "executed. Re-issue with complete arguments; split a "
+                            "large payload into smaller writes."
+                        ),
+                        "is_error": True,
+                    }
+                    for use in tool_uses
+                ]})
+                continue
+            truncation_streak = 0
 
             # What the model said on its way to calling these tools. `text_parts`
             # is rebuilt every round, so without this the prose from every round
@@ -717,8 +754,28 @@ class ClaudeProvider(BaseProvider):
 
             api_messages.append({"role": "user", "content": tool_results})
 
-        # Exhausted rounds, return whatever text we have
-        return "".join(text_parts) if text_parts else "", tool_log
+        # Round budget exhausted. Returning bare text here meant an empty
+        # bubble and no explanation -- text_parts is rebuilt each round and the
+        # last round ended in tool calls, so it is almost always "". Say so,
+        # the way the OpenAI loop does.
+        tail = "".join(text_parts).strip()
+        note = (
+            f"[Paused after {max_rounds} tool steps -- send another message to "
+            f"keep going, or /solve if you want it done in an isolated, "
+            f"test-verified worktree.]"
+        )
+        return (f"{tail}\n\n{note}" if tail else note), tool_log
+
+    def _trusts_stop_reason(self) -> bool:
+        """Whether this endpoint's stop_reason can be believed.
+
+        Only Anthropic's own API. The Anthropic-compatible cheap endpoints
+        (z.ai/GLM, Moonshot/Kimi) report "max_tokens" alongside a COMPLETE
+        tool_use, so treating their stop_reason as authoritative would drop
+        real work -- the "no changes, no error" failure this loop already
+        guards against elsewhere.
+        """
+        return "api.anthropic.com" in (self.base_url or "")
 
     def compare(self, prompt: str, system: Optional[str] = None) -> dict:
         """Generate comparison data."""

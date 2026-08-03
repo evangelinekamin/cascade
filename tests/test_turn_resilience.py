@@ -230,3 +230,66 @@ def test_a_complete_tool_call_still_runs():
     text, tool_log = _call(client)
     assert [entry["tool"] for entry in tool_log] == ["write_file"]
     assert text == "done"
+
+
+# -- the Anthropic lane ----------------------------------------------------
+
+
+def _claude_provider(base_url=None):
+    from cascade.providers.claude import ClaudeProvider
+    from cascade.providers.base import ProviderConfig
+
+    return ClaudeProvider(ProviderConfig(
+        api_key="k", model="claude-opus-5", base_url=base_url,
+    ))
+
+
+def _anthropic_round(text, stop_reason, tool_use=True):
+    content = [{"type": "text", "text": text}]
+    if tool_use:
+        content.append({
+            "type": "tool_use", "id": "t1", "name": "write_file",
+            "input": {"path": "a.py", "content": "half"},
+        })
+    return {"content": content, "stop_reason": stop_reason, "usage": {}}
+
+
+def test_real_anthropic_refuses_a_truncated_tool_use(monkeypatch):
+    prov = _claude_provider()
+    client = _Client([
+        _anthropic_round("writing", "max_tokens"),
+        {"content": [{"type": "text", "text": "re-issued"}],
+         "stop_reason": "end_turn", "usage": {}},
+    ])
+    monkeypatch.setattr(prov, "client", client)
+    text, tool_log = prov.ask_with_tools(
+        [{"role": "user", "content": "go"}], _tools(), max_rounds=6,
+    )
+    assert tool_log == []
+    assert text == "re-issued"
+
+
+def test_a_compat_endpoint_still_runs_its_tool_use(monkeypatch):
+    """z.ai/GLM and Moonshot mislabel a COMPLETE response as max_tokens."""
+    prov = _claude_provider(base_url="https://api.z.ai/api/anthropic/v1")
+    client = _Client([
+        _anthropic_round("writing", "max_tokens"),
+        {"content": [{"type": "text", "text": "done"}],
+         "stop_reason": "end_turn", "usage": {}},
+    ])
+    monkeypatch.setattr(prov, "client", client)
+    _text, tool_log = prov.ask_with_tools(
+        [{"role": "user", "content": "go"}], _tools(), max_rounds=6,
+    )
+    assert [e["tool"] for e in tool_log] == ["write_file"]
+
+
+def test_the_anthropic_loop_no_longer_ends_silently(monkeypatch):
+    """Exhaustion used to return "" -- an empty bubble with no explanation."""
+    prov = _claude_provider()
+    client = _Client([_anthropic_round("working", "tool_use") for _ in range(4)])
+    monkeypatch.setattr(prov, "client", client)
+    text, _ = prov.ask_with_tools(
+        [{"role": "user", "content": "go"}], _tools(), max_rounds=3,
+    )
+    assert "Paused after 3 tool steps" in text
