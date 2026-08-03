@@ -1953,11 +1953,18 @@ class CommandHandler:
                 pass
 
         # Load messages into state
+        from .transcript import to_context
+
         for msg in messages:
             role = self._state_role_for_history_message(msg, session_provider)
             token_count = int(msg.get("token_count", 0))
+            # State is the model's view of the conversation, so a turn that
+            # ran tools is replayed as prose PLUS what it ran. Restoring the
+            # prose alone is what let a resumed session re-read files the
+            # model had already read earlier in the same session.
+            content = to_context(msg["parts"]) if msg.get("parts") else msg["content"]
             self.app.state.add_message(
-                role, msg["content"], tokens=token_count,
+                role, content, tokens=token_count,
                 # Preserve the original send time so the restored session's
                 # timeline is faithful instead of collapsed to the resume moment.
                 timestamp=_parse_iso_timestamp(msg.get("timestamp")),

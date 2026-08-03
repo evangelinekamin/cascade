@@ -79,6 +79,68 @@ def narration(parts: Iterable[dict]) -> str:
     return "\n\n".join(body for body in bodies if body)
 
 
+# One line per tool in the model-facing projection, so a long turn costs
+# tokens in proportion to what it did rather than to what its tools returned.
+_CONTEXT_OUTCOME_CHARS = 120
+MAX_CONTEXT_TOOL_LINES = 60
+
+
+def _outcome(output: str) -> str:
+    """A one-line gist of a tool result."""
+    first = (output or "").strip().splitlines()
+    if not first:
+        return "ok"
+    line = first[0].strip()
+    if len(line) > _CONTEXT_OUTCOME_CHARS:
+        line = line[:_CONTEXT_OUTCOME_CHARS] + "..."
+    return line or "ok"
+
+
+def _call_signature(part: dict) -> str:
+    """``read_file(formats.py)`` -- the tool and its most identifying argument."""
+    tool = str(part.get("tool", "")) or "tool"
+    args = part.get("input") if isinstance(part.get("input"), dict) else {}
+    for key in ("path", "file_path", "file", "filename", "command", "query", "url"):
+        value = args.get(key)
+        if isinstance(value, str) and value:
+            head = value if len(value) <= 60 else value[:57] + "..."
+            return f"{tool}({head})"
+    return f"{tool}()"
+
+
+def to_context(parts: Iterable[dict]) -> str:
+    """The model-facing projection of a turn: its prose and what it ran.
+
+    Narration alone is not enough to resume on. A model handed back only its
+    own words will re-read files it already read and redo edits it already
+    made, because nothing in its context says otherwise. Tool calls are
+    therefore replayed as one compact line each -- enough to know the work
+    happened and where, without re-sending the results themselves.
+
+    Scrollback replays the same parts as widgets; this is the other
+    projection of the one stored list.
+    """
+    lines: list[str] = []
+    tool_lines = 0
+    dropped = 0
+    for part in parts:
+        if part.get("kind") == PART_TEXT:
+            body = str(part.get("text", "")).strip()
+            if body:
+                lines.append(body)
+        elif part.get("kind") == PART_TOOL:
+            if tool_lines >= MAX_CONTEXT_TOOL_LINES:
+                dropped += 1
+                continue
+            tool_lines += 1
+            lines.append(
+                f"[ran {_call_signature(part)} -> {_outcome(part.get('output', ''))}]"
+            )
+    if dropped:
+        lines.append(f"[... and {dropped} further tool calls]")
+    return "\n\n".join(lines)
+
+
 def bound(parts: Iterable[dict]) -> tuple[dict, ...]:
     """Cap a part list to :data:`MAX_PARTS`, eliding the middle.
 

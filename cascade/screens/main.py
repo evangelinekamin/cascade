@@ -17,7 +17,7 @@ from textual.app import ComposeResult
 from textual.widgets import Static
 
 from ..episodes import generate_episode
-from ..transcript import bound, narration, text_part, tool_part
+from ..transcript import bound, narration, text_part, to_context, tool_part
 from ..providers.base import ToolEvent
 from ..providers.usage import Usage
 from ..widgets.header import WelcomeHeader
@@ -1539,7 +1539,12 @@ class MainScreen(Screen):
         # back on resume, and what makes a long working turn legible later.
         total = input_tokens + output_tokens
         prose = narration(parts) if parts else full_text
-        self.app.state.add_message(provider, prose, tokens=total)
+        # State feeds the model on the next turn, so it gets the projection
+        # that includes what was RUN -- prose alone invites the model to redo
+        # reads and edits it already performed.
+        self.app.state.add_message(
+            provider, to_context(parts) if parts else full_text, tokens=total,
+        )
         self.app.state.update_tokens(
             provider, input_tokens, output_tokens,
             cache_read=usage.cache_read if usage else 0,
@@ -1580,12 +1585,17 @@ class MainScreen(Screen):
         """
         if not parts:
             return
-        prose = narration(parts)
         note = f"[turn {reason}]"
-        content = f"{prose}\n\n{note}" if prose else note
+        prose = narration(parts)
         try:
-            self.app.state.add_message(provider, content)
-            self.app.record_message(provider, content, parts=list(parts))
+            self.app.state.add_message(
+                provider, f"{to_context(parts)}\n\n{note}".strip(),
+            )
+            self.app.record_message(
+                provider,
+                f"{prose}\n\n{note}" if prose else note,
+                parts=list(parts),
+            )
         except Exception:
             pass
 

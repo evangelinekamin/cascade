@@ -98,3 +98,53 @@ def test_malformed_storage_degrades_to_no_parts():
     assert from_json("") == ()
     assert from_json('{"kind": "text"}') == ()  # object, not a list
     assert from_json('[{"no": "kind"}, 7]') == ()
+
+
+# -- the model-facing projection -------------------------------------------
+
+
+def test_context_projection_names_the_tools_that_ran():
+    from cascade.transcript import to_context
+
+    parts = [
+        text_part("Reading the parser."),
+        tool_part("read_file", {"path": "donate/formats.py"}, "def parse(): ..."),
+        tool_part("run_command", {"command": "npm test"}, "42 passing\n2 skipped"),
+        text_part("Done."),
+    ]
+    rendered = to_context(parts)
+    assert "Reading the parser." in rendered
+    assert "[ran read_file(donate/formats.py) -> def parse(): ...]" in rendered
+    assert "[ran run_command(npm test) -> 42 passing]" in rendered
+    assert "Done." in rendered
+
+
+def test_context_projection_keeps_prose_when_there_are_no_tools():
+    from cascade.transcript import to_context
+
+    assert to_context([text_part("just an answer")]) == "just an answer"
+
+
+def test_context_projection_caps_the_tool_lines():
+    from cascade.transcript import MAX_CONTEXT_TOOL_LINES, to_context
+
+    parts = [tool_part("read_file", {"path": f"f{i}.py"}, "ok") for i in range(200)]
+    rendered = to_context(parts)
+    assert rendered.count("[ran ") == MAX_CONTEXT_TOOL_LINES
+    assert f"and {200 - MAX_CONTEXT_TOOL_LINES} further tool calls" in rendered
+
+
+def test_context_projection_summarizes_a_huge_result_to_one_line():
+    from cascade.transcript import to_context
+
+    huge = "\n".join(f"line {i}" for i in range(5000))
+    rendered = to_context([tool_part("read_file", {"path": "big.py"}, huge)])
+    assert rendered == "[ran read_file(big.py) -> line 0]"
+
+
+def test_context_projection_falls_back_when_no_identifying_argument():
+    from cascade.transcript import to_context
+
+    assert to_context([tool_part("list_dir", {}, "3 entries")]) == (
+        "[ran list_dir() -> 3 entries]"
+    )

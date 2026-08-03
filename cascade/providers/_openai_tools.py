@@ -470,10 +470,15 @@ def openai_ask_with_tools(
         if check_cancelled is not None:
             check_cancelled()
 
-    def _emit_text(text: str, round_num: int) -> None:
-        """Publish interstitial narration on the turn's ordered event stream."""
+    def _emit_text(text: str, round_num: int) -> bool:
+        """Publish interstitial narration on the turn's ordered event stream.
+
+        Returns whether it was published. A caller with no event stream
+        (the headless CLI, agent runners) gets False and must therefore
+        still carry the text out through the return value.
+        """
         if on_tool_event is None or not text.strip():
-            return
+            return False
         on_tool_event(ToolEvent(
             kind="assistant_text",
             tool_name="",
@@ -481,6 +486,7 @@ def openai_ask_with_tools(
             max_rounds=max_rounds,
             text=text,
         ))
+        return True
 
     for round_num in range(max_rounds):
         _checkpoint()
@@ -597,7 +603,12 @@ def openai_ask_with_tools(
         # the calls so the ordered stream reads narration -> tools -> narration,
         # and so this round's prose survives the turn: `content` is rebound on
         # every round, so only the final round's text reaches the return value.
-        _emit_text(content, round_num)
+        #
+        # Every early return below (a stall, a permission abort) happens AFTER
+        # this point, so returning `content` again would render and store the
+        # same paragraph twice. `carry` is the text still owed to the caller:
+        # empty once published, the content itself when there is no listener.
+        carry = "" if _emit_text(content, round_num) else content
 
         # Tool calls present -> execute them REGARDLESS of finish_reason. The old
         # `finish_reason != "tool_calls"` gate silently dropped calls from compat
@@ -629,7 +640,7 @@ def openai_ask_with_tools(
                             f"[stalled: edit-run cycle on {stuck_file} without "
                             f"progress -- handing off.]"
                         )
-                        return (content if content.strip() else note), tool_log
+                        return (carry if carry.strip() else note), tool_log
                 if on_tool_event:
                     on_tool_event(ToolEvent(
                         kind="tool_start",
@@ -645,7 +656,7 @@ def openai_ask_with_tools(
             except PermissionAbort as exc:
                 _finalize_usage()
                 note = f"\n\n[stopped: {exc}]"
-                return (content + note).strip(), tool_log
+                return (carry + note).strip(), tool_log
 
             for record, result in zip(parallel_records, batch_results):
                 tool_call, tool_name, tool_args, dedup_key, _signature = record
@@ -707,7 +718,7 @@ def openai_ask_with_tools(
                             f"[stalled: {tool_name} arguments were truncated "
                             f"{doom_streak + 1}x with no progress -- handing off.]"
                         )
-                        return (content if content.strip() else note), tool_log
+                        return (carry if carry.strip() else note), tool_log
                     # Never fall back to {}: running a tool with empty arguments
                     # looks like a successful no-op. Report the malformed call so
                     # the model re-issues it (common when a large write_file payload
@@ -736,7 +747,7 @@ def openai_ask_with_tools(
                     f"[stalled: called {tool_name} with identical arguments "
                     f"{doom_streak + 1}x with no progress -- handing off.]"
                 )
-                return (content if content.strip() else note), tool_log
+                return (carry if carry.strip() else note), tool_log
 
             # Edit-run cycle guard: the doom guard above only catches back-to-back
             # identical calls, so a model thrashing edit -> run -> edit slips past
@@ -755,7 +766,7 @@ def openai_ask_with_tools(
                         f"[stalled: edit-run cycle on {stuck_file} without "
                         f"progress -- handing off.]"
                     )
-                    return (content if content.strip() else note), tool_log
+                    return (carry if carry.strip() else note), tool_log
 
             if on_tool_event:
                 on_tool_event(ToolEvent(
@@ -785,7 +796,7 @@ def openai_ask_with_tools(
                     except PermissionAbort as exc:
                         _finalize_usage()
                         note = f"\n\n[stopped: {exc}]"
-                        return (content + note).strip(), tool_log
+                        return (carry + note).strip(), tool_log
                     if dedup_key is not None:
                         seen_reads[dedup_key] = tc["id"]
                     else:

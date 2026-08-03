@@ -427,3 +427,50 @@ def test_worker_records_partial_work_when_the_turn_fails():
     assert "Rewriting the module." in content
     assert "502" in content  # the reason is on the record
     assert [p["tool"] for p in kwargs["parts"] if p["kind"] == "tool"] == ["write_file"]
+
+
+def _stalling_rounds():
+    """Four identical calls -- enough to trip the doom-loop guard."""
+    return [
+        _round(f"Attempt {i}: rewriting the module.", f"c{i}", "read_file",
+               {"path": "a.py"})
+        for i in range(4)
+    ]
+
+
+def test_narration_is_not_both_emitted_and_returned_on_an_early_exit():
+    """A published paragraph must not come back as the final answer too.
+
+    Every early exit (a stall, a permission abort) happens after the round's
+    prose is emitted, so returning it again would render and store the same
+    paragraph twice.
+    """
+    from cascade.providers._openai_tools import openai_ask_with_tools
+
+    events: list[ToolEvent] = []
+    content, _ = openai_ask_with_tools(
+        client=_FakeClient(_stalling_rounds()), url="http://x/v1/chat/completions",
+        headers={}, model="deepseek", temperature=0.0, max_tokens=None,
+        messages=[{"role": "user", "content": "go"}],
+        tools=_read_file_tool(), system="SYS", max_rounds=8,
+        on_tool_event=events.append,
+    )
+
+    published = [e.text for e in events if e.kind == "assistant_text"]
+    assert published[-1] == "Attempt 3: rewriting the module."
+    # The stall note stands alone -- the prose already went out as a part.
+    assert "rewriting the module" not in content
+    assert "stalled" in content
+
+
+def test_a_caller_without_an_event_stream_still_gets_the_narration():
+    """The headless CLI and agent runners have no listener to publish to."""
+    from cascade.providers._openai_tools import openai_ask_with_tools
+
+    content, _ = openai_ask_with_tools(
+        client=_FakeClient(_stalling_rounds()), url="http://x/v1/chat/completions",
+        headers={}, model="deepseek", temperature=0.0, max_tokens=None,
+        messages=[{"role": "user", "content": "go"}],
+        tools=_read_file_tool(), system="SYS", max_rounds=8,
+    )
+    assert "Attempt 3: rewriting the module." in content
