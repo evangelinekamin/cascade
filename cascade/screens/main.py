@@ -57,7 +57,13 @@ class MainScreen(Screen):
     # /solve". A high ceiling here is a runaway backstop, not a productivity
     # limit -- the doom-loop guard catches genuine loops. /solve stays distinct
     # by being verified + worktree-isolated, not by round budget.
-    _CHAT_TOOL_MAX_ROUNDS = 50
+    # A runaway backstop, NOT a work budget. At 50 a genuine port stopped
+    # mid-file and had to be nursed along with "continue" every few minutes,
+    # which costs a full context re-send per resume -- strictly worse than
+    # letting the turn finish. Real loops are caught by the doom-loop guard
+    # (consecutive-identical calls) and the denial limit, both of which fire
+    # on behaviour rather than on a step count.
+    _CHAT_TOOL_MAX_ROUNDS = 400
     # Ctrl+C on an empty input arms exit; a second press within this window
     # confirms it, so a stray Ctrl+C never quits mid-session.
     _EXIT_HINT = "press ctrl+c again to exit"
