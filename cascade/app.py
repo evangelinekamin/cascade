@@ -423,6 +423,32 @@ class CascadeTUI(App):
         except Exception:
             pass
 
+    def begin_turn(self, role: str) -> str:
+        """Open a turn row before any work happens. Returns its message id.
+
+        Everything the turn produces is appended to this row as it happens, so
+        a process killed mid-turn leaves the work on disk rather than losing
+        it. The row stays 'running' until finish_turn, which is how a resumed
+        session can tell an interrupted turn from a finished one.
+        """
+        self.ensure_session()  # a turn row needs a session to belong to
+        provider = "" if role in {"user", "system", "assistant"} else role
+        return self.get_branching_session().add_message(
+            role=role, content="", provider=provider, status="running",
+        )
+
+    def record_turn_part(self, message_id: str, seq: int, part: dict) -> None:
+        """Append one part of an in-flight turn, committed immediately."""
+        if message_id and part:
+            self.db.append_message_part(message_id, seq, part)
+
+    def finish_turn(
+        self, message_id: str, content: str, token_count: int = 0,
+    ) -> None:
+        """Close a turn row: store its prose and mark it done."""
+        if message_id:
+            self.db.complete_message(message_id, content, token_count)
+
     def record_message(
         self,
         role: str,

@@ -121,6 +121,7 @@ def test_schema_upgrade_adds_parts_to_an_existing_database(tmp_path):
     sess = first.create_session(title="old", provider="claude")
     first.add_message(sess["id"], "you", "pre-existing")
     first._conn.execute("DROP TABLE message_parts")
+    first._conn.execute("ALTER TABLE messages DROP COLUMN status")
     first._conn.execute("PRAGMA user_version = 4")
     first._conn.commit()
     first._conn.close()
@@ -370,6 +371,15 @@ def _drive_tool_worker(rounds, on_record, raise_after=None):
 
     app = MagicMock()
     app.record_message = on_record
+    # Emulate the real lifecycle: a row is opened up front, parts land as they
+    # happen, and finish_turn closes it.
+    app.begin_turn = lambda role: "turn-1"
+    app.record_turn_part = lambda mid, seq, part: on_record(
+        "part", mid, seq=seq, part=part,
+    )
+    app.finish_turn = lambda mid, content, token_count=0: on_record(
+        "finish", content, token_count=token_count,
+    )
     app.state = MagicMock()
     object.__setattr__(screen, "_MainScreen__app_override", None)
     type(screen).app = property(lambda self: app)
@@ -398,16 +408,25 @@ def test_worker_records_the_whole_turn_not_just_the_final_answer():
         lambda *a, **k: records.append((a, k)),
     )
 
-    assert len(records) == 1
-    (provider, content), kwargs = records[0]
-    assert provider == "openrouter"
-    # Every round's prose, not only the closing sentence.
+    # Parts are committed AS THEY HAPPEN, before the turn ends -- that is what
+    # makes a killed turn survivable.
+    streamed = [r for r in records if r[0][0] == "part"]
+    assert [r[1]["part"]["kind"] for r in streamed] == [
+        "text", "tool", "text", "tool", "text",
+    ]
+    assert [r[1]["seq"] for r in streamed] == [0, 1, 2, 3, 4]
+    tools = [
+        r[1]["part"]["tool"] for r in streamed if r[1]["part"]["kind"] == "tool"
+    ]
+    assert tools == ["read_file", "write_file"]
+
+    # ...and the row is closed once, with every round's prose.
+    finishes = [r for r in records if r[0][0] == "finish"]
+    assert len(finishes) == 1
+    content = finishes[0][0][1]
     assert "Reading the Python parser." in content
     assert "Now the rewritten" in content
     assert "Finished the port." in content
-    # ...and the tool calls behind it.
-    tools = [p for p in kwargs["parts"] if p["kind"] == "tool"]
-    assert [t["tool"] for t in tools] == ["read_file", "write_file"]
 
 
 def test_worker_records_partial_work_when_the_turn_fails():
@@ -422,11 +441,15 @@ def test_worker_records_partial_work_when_the_turn_fails():
         raise_after="upstream returned 502",
     )
 
-    assert len(records) == 1
-    (provider, content), kwargs = records[0]
+    # The work done before the failure was already committed part by part.
+    streamed = [r for r in records if r[0][0] == "part"]
+    assert [r[1]["part"]["kind"] for r in streamed] == ["text", "tool"]
+
+    finishes = [r for r in records if r[0][0] == "finish"]
+    assert len(finishes) == 1
+    content = finishes[0][0][1]
     assert "Rewriting the module." in content
     assert "502" in content  # the reason is on the record
-    assert [p["tool"] for p in kwargs["parts"] if p["kind"] == "tool"] == ["write_file"]
 
 
 def _stalling_rounds():
@@ -474,3 +497,61 @@ def test_a_caller_without_an_event_stream_still_gets_the_narration():
         tools=_read_file_tool(), system="SYS", max_rounds=8,
     )
     assert "Attempt 3: rewriting the module." in content
+
+
+# -- surviving a kill ------------------------------------------------------
+
+
+def test_parts_are_readable_before_the_turn_finishes(db, session):
+    """The whole point: a turn killed mid-flight leaves its work on disk."""
+    msg = db.add_message(session["id"], "openrouter", "", status="running")
+    for seq, part in enumerate(_working_turn()[:4]):
+        db.append_message_part(msg["id"], seq, part)
+
+    # Nothing called complete_message -- simulate the process dying here.
+    reopened = HistoryDB(db.path)
+    stored = [
+        m for m in reopened.get_session_messages(session["id"])
+        if m["id"] == msg["id"]
+    ][0]
+    assert stored["status"] == "running"
+    assert len(stored["parts"]) == 4
+    assert stored["parts"][0]["text"].startswith("Let me read")
+    reopened.close()
+
+
+def test_a_running_turn_is_marked_interrupted_on_resume(db, session):
+    msg = db.add_message(session["id"], "openrouter", "", status="running")
+    db.append_message_part(msg["id"], 0, text_part("half done"))
+
+    assert db.abandon_running_messages(session["id"]) == 1
+    stored = db.get_session_messages(session["id"])[0]
+    assert stored["status"] == "interrupted"
+    assert stored["parts"][0]["text"] == "half done"
+    # Idempotent: a second resume must not re-flag anything.
+    assert db.abandon_running_messages(session["id"]) == 0
+
+
+def test_completing_a_turn_clears_the_running_status(db, session):
+    msg = db.add_message(session["id"], "openrouter", "", status="running")
+    db.append_message_part(msg["id"], 0, text_part("working"))
+    db.complete_message(msg["id"], "working\n\nall done", token_count=42)
+
+    stored = db.get_session_messages(session["id"])[0]
+    assert stored["status"] == "done"
+    assert stored["content"] == "working\n\nall done"
+    assert stored["token_count"] == 42
+    assert db.abandon_running_messages(session["id"]) == 0
+
+
+def test_a_replayed_part_does_not_duplicate(db, session):
+    """INSERT OR REPLACE keeps a retried seq idempotent."""
+    msg = db.add_message(session["id"], "openrouter", "", status="running")
+    db.append_message_part(msg["id"], 0, text_part("first try"))
+    db.append_message_part(msg["id"], 0, text_part("retried"))
+    assert db.get_message_parts(msg["id"]) == [text_part("retried")]
+
+
+def test_default_status_is_done_for_ordinary_messages(db, session):
+    db.add_message(session["id"], "you", "hello")
+    assert db.get_session_messages(session["id"])[0]["status"] == "done"

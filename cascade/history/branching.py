@@ -135,6 +135,7 @@ class BranchingSession:
         content: str,
         provider: str = "",
         token_count: int = 0,
+        status: str = "done",
     ) -> str:
         """Add a message as a child of the current leaf. Returns message id."""
         msg = self._db.add_message(
@@ -143,6 +144,7 @@ class BranchingSession:
             content=content,
             token_count=token_count,
             metadata={"parent_id": self._leaf_id, "provider": provider},
+            status=status,
         )
         self._leaf_id = msg["id"]
         if self._current_branch_id and self._current_branch_id in self._branches:

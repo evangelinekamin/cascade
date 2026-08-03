@@ -1190,6 +1190,23 @@ class MainScreen(Screen):
         # reconstructed at the end -- so a turn that errors, is cancelled, or
         # is aborted by the permission engine still records what it did.
         parts: list[dict] = []
+        # The row is opened BEFORE any work so each part can be committed the
+        # moment it happens. A turn killed by SIGKILL or an OOM then leaves its
+        # work on disk as an interrupted turn, instead of vanishing entirely
+        # while its edits stay in the working tree.
+        turn_id = ""
+        try:
+            turn_id = self.app.begin_turn(provider_name)
+        except Exception:
+            turn_id = ""
+
+        def _persist(part: dict) -> None:
+            if not turn_id:
+                return
+            try:
+                self.app.record_turn_part(turn_id, len(parts) - 1, part)
+            except Exception:
+                pass  # a history hiccup must never abort live work
 
         def on_tool_event(event: ToolEvent) -> None:
             live_run.checkpoint()
@@ -1197,10 +1214,11 @@ class MainScreen(Screen):
                 part = text_part(event.text)
                 if part:
                     parts.append(part)
+                    _persist(part)
             elif event.kind == "tool_done":
-                parts.append(
-                    tool_part(event.tool_name, event.tool_input, event.tool_output)
-                )
+                part = tool_part(event.tool_name, event.tool_input, event.tool_output)
+                parts.append(part)
+                _persist(part)
             self._emit_for_run(run, self._on_tool_event, event)
 
         try:
@@ -1219,6 +1237,7 @@ class MainScreen(Screen):
             final = text_part(response_text)
             if final:
                 parts.append(final)
+                _persist(final)
 
             if hasattr(cli_app, "record_turn"):
                 cli_app.record_turn(provider_name, prompt, response_text)
@@ -1251,7 +1270,7 @@ class MainScreen(Screen):
                 run,
                 self._on_tool_done,
                 provider_name, response_text, usage.prompt_total, usage.output,
-                tool_log, usage, bound(parts),
+                tool_log, usage, bound(parts), turn_id,
                 terminal=True,
             )
 
@@ -1273,7 +1292,7 @@ class MainScreen(Screen):
             live_run.finish(RunOutcome.CANCELLED, error=str(exc))
             self._emit_for_run(
                 run, self._record_partial_turn,
-                provider_name, bound(parts), "cancelled",
+                provider_name, bound(parts), "cancelled", turn_id,
             )
         except Exception as e:
             usage = prov.last_usage or Usage()
@@ -1286,7 +1305,7 @@ class MainScreen(Screen):
             # resuming into a session where the turn never occurred.
             self._emit_for_run(
                 run, self._record_partial_turn,
-                provider_name, bound(parts), f"failed: {e}",
+                provider_name, bound(parts), f"failed: {e}", turn_id,
             )
             cli_app.hook_runner.emit(
                 HookEvent.ON_ERROR,
@@ -1502,6 +1521,7 @@ class MainScreen(Screen):
         tool_log: list[dict],
         usage: "Usage | None" = None,
         parts: "tuple[dict, ...]" = (),
+        turn_id: str = "",
     ) -> None:
         """Called when tool-calling loop completes.
 
@@ -1577,7 +1597,13 @@ class MainScreen(Screen):
                 self.app.state.update_cost(
                     billed_provider, turn_cost, billed_model,
                 )
-        self.app.record_message(provider, prose, token_count=total, parts=list(parts))
+        if turn_id:
+            # The row and its parts are already on disk; just close it out.
+            self.app.finish_turn(turn_id, prose, token_count=total)
+        else:
+            self.app.record_message(
+                provider, prose, token_count=total, parts=list(parts),
+            )
 
         # Update status bar
         try:
@@ -1591,6 +1617,7 @@ class MainScreen(Screen):
 
     def _record_partial_turn(
         self, provider: str, parts: "tuple[dict, ...]", reason: str,
+        turn_id: str = "",
     ) -> None:
         """Persist the work of a turn that ended without a final answer.
 
@@ -1602,15 +1629,15 @@ class MainScreen(Screen):
             return
         note = f"[turn {reason}]"
         prose = narration(parts)
+        content = f"{prose}\n\n{note}" if prose else note
         try:
             self.app.state.add_message(
                 provider, f"{to_context(parts)}\n\n{note}".strip(),
             )
-            self.app.record_message(
-                provider,
-                f"{prose}\n\n{note}" if prose else note,
-                parts=list(parts),
-            )
+            if turn_id:
+                self.app.finish_turn(turn_id, content)
+            else:
+                self.app.record_message(provider, content, parts=list(parts))
         except Exception:
             pass
 

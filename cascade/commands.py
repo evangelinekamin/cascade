@@ -1924,6 +1924,13 @@ class CommandHandler:
             self._post_system(f"Session '{session_id}' not found.")
             return
 
+        # A row still marked 'running' belongs to a process that died mid-turn.
+        # Its work is on disk (parts are committed as they happen); only the
+        # claim that the turn finished is wrong.
+        try:
+            self.app.db.abandon_running_messages(session_id)
+        except Exception:
+            pass
         messages = self.app.db.get_session_messages(session_id)
         if not messages:
             self._post_system(f"Session '{session_id}' has no messages.")
@@ -2034,13 +2041,19 @@ class CommandHandler:
                         else content
                     )
                     chat.mount(MessageWidget("you", display))
-                elif msg.get("parts"):
+                elif msg.get("parts") or msg.get("status") == "interrupted":
                     # Replay the turn as it happened -- narration, then the
                     # tools it ran, then more narration -- instead of only its
                     # closing sentence. This is the whole point of storing
                     # parts: a resumed session shows the work, not just a
                     # summary of it.
-                    self._replay_turn(chat, role, msg["parts"])
+                    self._replay_turn(chat, role, msg.get("parts") or [])
+                    if msg.get("status") == "interrupted":
+                        chat.mount(MessageWidget(
+                            "system",
+                            "[turn interrupted -- Cascade exited before it "
+                            "finished; the work above did happen]",
+                        ))
                 else:
                     chat.mount(MessageWidget(role, msg["content"]))
             chat.scroll_end(animate=False)
@@ -2133,6 +2146,13 @@ class CommandHandler:
             self._post_system(f"Session '{session_id}' not found.")
             return
 
+        # A row still marked 'running' belongs to a process that died mid-turn.
+        # Its work is on disk (parts are committed as they happen); only the
+        # claim that the turn finished is wrong.
+        try:
+            self.app.db.abandon_running_messages(session_id)
+        except Exception:
+            pass
         messages = self.app.db.get_session_messages(session_id)
         if not messages:
             self._post_system(f"No messages found for session {session_id}.")

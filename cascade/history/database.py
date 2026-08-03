@@ -21,7 +21,21 @@ from ..transcript import PART_TEXT
 _DEFAULT_DB_PATH = "~/.config/cascade/history.db"
 
 # Bumped when _migrate() gains a new step. Guarded by PRAGMA user_version.
-_SCHEMA_VERSION = 5
+_SCHEMA_VERSION = 6
+
+
+def _part_columns(message_id: str, seq: int, part: dict) -> tuple:
+    """The stored column tuple for one transcript part."""
+    return (
+        message_id,
+        seq,
+        str(part.get("kind", "")),
+        str(part.get("text", "") or part.get("tool", "")),
+        json.dumps(
+            {"input": part.get("input", {}), "output": part.get("output", "")},
+            default=str,
+        ),
+    )
 
 
 def _part_from_row(kind: str, body: str, payload: str) -> dict:
@@ -165,6 +179,19 @@ class HistoryDB:
                     PRIMARY KEY (message_id, seq)
                 );
             """)
+            self._conn.execute("PRAGMA user_version = 5")
+            self._conn.commit()
+            version = 5
+        if version < 6:
+            # A turn is now written as it happens, so a row can exist while its
+            # turn is still running. Without a status, a process killed mid-turn
+            # left a half-written row indistinguishable from a finished one --
+            # and the alternative (writing only at the end) loses the turn
+            # entirely. 'done' as the default backfills every existing row,
+            # which is correct: they were all written on completion.
+            self._conn.execute(
+                "ALTER TABLE messages ADD COLUMN status TEXT NOT NULL DEFAULT 'done'"
+            )
             self._conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
             self._conn.commit()
 
@@ -338,6 +365,7 @@ class HistoryDB:
         content: str,
         token_count: int = 0,
         metadata: Optional[dict] = None,
+        status: str = "done",
     ) -> dict:
         """Add a message to a session. Returns the message dict."""
         now = datetime.now(timezone.utc).isoformat()
@@ -350,10 +378,11 @@ class HistoryDB:
             "timestamp": now,
             "token_count": token_count,
             "metadata": json.dumps(metadata or {}),
+            "status": status,
         }
         self._conn.execute(
-            "INSERT INTO messages (id, session_id, role, content, timestamp, token_count, metadata) "
-            "VALUES (:id, :session_id, :role, :content, :timestamp, :token_count, :metadata)",
+            "INSERT INTO messages (id, session_id, role, content, timestamp, token_count, metadata, status) "
+            "VALUES (:id, :session_id, :role, :content, :timestamp, :token_count, :metadata, :status)",
             row,
         )
         # Touch the session's updated_at
@@ -394,6 +423,48 @@ class HistoryDB:
             message["parts"] = parts.get(message["id"], [])
         return messages
 
+    def append_message_part(self, message_id: str, seq: int, part: dict) -> None:
+        """Append ONE part, committed immediately.
+
+        The point of a per-part write is that the work survives a kill, so this
+        commits rather than batching. INSERT OR REPLACE keeps a retried seq
+        idempotent instead of raising on the primary key.
+        """
+        if not part.get("kind"):
+            return
+        self._conn.execute(
+            "INSERT OR REPLACE INTO message_parts "
+            "(message_id, seq, kind, body, payload) VALUES (?, ?, ?, ?, ?)",
+            _part_columns(message_id, seq, part),
+        )
+        self._conn.commit()
+
+    def complete_message(
+        self, message_id: str, content: str, token_count: int = 0,
+    ) -> None:
+        """Finish a running turn: store its prose and mark it done."""
+        self._conn.execute(
+            "UPDATE messages SET content = ?, token_count = ?, status = 'done' "
+            "WHERE id = ?",
+            (content, token_count, message_id),
+        )
+        self._conn.commit()
+
+    def abandon_running_messages(self, session_id: str) -> int:
+        """Mark any turn left 'running' by a dead process as interrupted.
+
+        Called on resume. The row and its parts stay -- that is the work the
+        incremental writes exist to save -- but the status stops claiming the
+        turn finished.
+        """
+        cursor = self._conn.execute(
+            "UPDATE messages SET status = 'interrupted' "
+            "WHERE session_id = ? AND status = 'running'",
+            (session_id,),
+        )
+        self._conn.commit()
+        return cursor.rowcount
+
     def add_message_parts(self, message_id: str, parts: list[dict]) -> None:
         """Store a turn's ordered parts. Replaces any parts already stored."""
         self._conn.execute(
@@ -403,19 +474,7 @@ class HistoryDB:
             "INSERT INTO message_parts (message_id, seq, kind, body, payload) "
             "VALUES (?, ?, ?, ?, ?)",
             [
-                (
-                    message_id,
-                    seq,
-                    str(part.get("kind", "")),
-                    str(part.get("text", "") or part.get("tool", "")),
-                    json.dumps(
-                        {
-                            "input": part.get("input", {}),
-                            "output": part.get("output", ""),
-                        },
-                        default=str,
-                    ),
-                )
+                _part_columns(message_id, seq, part)
                 for seq, part in enumerate(parts)
                 if part.get("kind")
             ],
