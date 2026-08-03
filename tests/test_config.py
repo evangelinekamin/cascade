@@ -284,19 +284,20 @@ def test_default_template_leaves_big_api_providers_at_default_window():
             assert "context_window" not in manager.data["providers"][name]
 
 
-def test_default_template_openrouter_pins_good_quant_hosts():
+def test_default_template_leaves_host_order_to_live_metadata():
     """The openrouter template pins good-quant fast upstream hosts."""
     with tempfile.TemporaryDirectory() as tmpdir:
         config_path = Path(tmpdir) / "config.yaml"
         manager = ConfigManager(str(config_path))
 
         prefs = manager.data["providers"]["openrouter"]["provider_preferences"]
-        # Named hosts are a routing choice that changes with the model; assert
-        # the SHAPE that keeps OpenRouter off bad-quant and tool-blind hosts,
-        # not the current roster.
         assert prefs["allow_fallbacks"] is True
         assert prefs["require_parameters"] is True
-        assert prefs["order"] and all(isinstance(h, str) for h in prefs["order"])
+        # No static host order: it is computed per request from live endpoint
+        # metadata, because one order is only right for one model and this
+        # lane runs several. A baked-in list goes stale and, worse, goes inert
+        # for every model its hosts do not serve.
+        assert "order" not in prefs
 
 
 def test_get_provider_config_reads_provider_preferences():

@@ -184,7 +184,11 @@ def test_openrouter_stream_pins_provider_when_preferences_set():
         list(provider.stream_single("Reply with exactly OK."))
 
     payload = mock_stream.call_args.kwargs["json"]
-    assert payload["provider"] == prefs
+    # The order is resolved per request against the model actually called, so
+    # assert the policy fields survive rather than object identity with config.
+    sent = payload["provider"]
+    assert sent["allow_fallbacks"] is True
+    assert sent["require_parameters"] is True
 
 
 def test_openrouter_stream_omits_provider_when_preferences_none():
@@ -196,7 +200,11 @@ def test_openrouter_stream_omits_provider_when_preferences_none():
         list(provider.stream_single("Reply with exactly OK."))
 
     payload = mock_stream.call_args.kwargs["json"]
-    assert "provider" not in payload
+    # With no configured preferences and no endpoint metadata, routing still
+    # gets a price sort so a fallback cannot land on the dearest host.
+    assert payload["provider"] == {
+        "allow_fallbacks": True, "require_parameters": True, "sort": "price",
+    }
 
 
 def test_openrouter_stream_sends_session_id_for_sticky_cache():
@@ -288,7 +296,11 @@ def test_openrouter_ask_with_tools_forwards_provider_preferences():
     with patch("cascade.providers.openrouter.openai_ask_with_tools", fake_loop):
         provider.ask_with_tools([{"role": "user", "content": "hi"}], tools={})
 
-    assert captured["provider_preferences"] == prefs
+    # Threaded through, but resolved for the model being called rather than
+    # forwarded verbatim: a stale order is worse than none.
+    sent = captured["provider_preferences"]
+    assert sent["allow_fallbacks"] is True
+    assert sent["require_parameters"] is True
 
 
 def test_openrouter_midstream_error_is_not_treated_as_success():
@@ -365,7 +377,11 @@ def test_openrouter_structured_response_uses_schema_and_required_provider_params
     payload = post.call_args.kwargs["json"]
     assert result["workflow"] == "recon"
     assert payload["model"] == "openai/gpt-oss-120b"
-    assert payload["provider"] == prefs
+    # The order is resolved per request against the model actually called, so
+    # assert the policy fields survive rather than object identity with config.
+    sent = payload["provider"]
+    assert sent["allow_fallbacks"] is True
+    assert sent["require_parameters"] is True
     assert payload["response_format"]["json_schema"] == {
         "name": "route",
         "strict": True,

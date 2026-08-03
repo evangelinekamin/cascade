@@ -96,16 +96,15 @@ class ConfigManager:
                     # cache-heavy traffic instead of cold-prefilling every turn.
                     "fast_model": FAST_MODELS["openrouter"],
                     "temperature": 0.7,
-                    # Pin good-quant fast upstream hosts. Throughput-sorted
-                    # routing silently truncates completions, so prefer known
-                    # solid-quant providers and still allow fallbacks.
-                    # require_parameters keeps OpenRouter off hosts that don't
-                    # honor tool_choice/tools -- a common silent cause of a model
-                    # that "can't" tool-call on some endpoints but works on others.
-                    # CoreWeave leads for GLM 5.2: same price as the rest of the
-                    # field at roughly 133 tok/s.
+                    # No static host order: it is computed per request from
+                    # OpenRouter's endpoint metadata (cache-read price
+                    # dominant, then quantization and throughput), because one
+                    # order is only ever right for one model and this lane runs
+                    # several. require_parameters keeps OpenRouter off hosts
+                    # that don't honor tool_choice/tools -- a common silent
+                    # cause of a model that "can't" tool-call on some endpoints
+                    # but works on others.
                     "provider_preferences": {
-                        "order": ["CoreWeave", "Fireworks", "Baidu"],
                         "allow_fallbacks": True,
                         "require_parameters": True,
                     },

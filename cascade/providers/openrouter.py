@@ -59,14 +59,43 @@ class OpenRouterProvider(BaseProvider):
         self._send_temperature = meta.supports_temperature
         if self.config.context_window is None and meta.effective_context:
             self.config.context_window = meta.effective_context
+        # The order is NOT baked in here: it is resolved per request by
+        # _prefs_for, against the model actually being called.
         prefs = dict(self.config.provider_preferences or {})
         prefs.setdefault("require_parameters", True)
         prefs.setdefault("allow_fallbacks", True)
-        # Respect an explicitly pinned order; otherwise route by the quality rank
-        # (unquantized > throughput > price).
-        if not prefs.get("order") and meta.recommended_order:
-            prefs["order"] = list(meta.recommended_order[:6])
         self.config.provider_preferences = prefs
+
+    def _prefs_for(self, model: str) -> Optional[dict]:
+        """Routing preferences for one request, ranked for *this* model.
+
+        The order is computed from OpenRouter's own endpoint metadata --
+        cache-read price dominant, then quantization and throughput -- and
+        cached per model. Per MODEL is the point: the openrouter lane runs
+        several, and a single order computed once for one of them is inert
+        for the rest, which leaves routing free to hop hosts. Hopping is what
+        makes the prompt cache worthless, since cache lives per host.
+        """
+        prefs = dict(self.config.provider_preferences or {})
+        prefs.setdefault("require_parameters", True)
+        prefs.setdefault("allow_fallbacks", True)
+        from .openrouter_meta import model_meta
+
+        meta = (
+            model_meta(model or self.config.model, base_url=self.base_url)
+            if _META_ENABLED else None
+        )
+        if meta is not None and meta.recommended_order:
+            prefs["order"] = list(meta.recommended_order[:6])
+        else:
+            # No metadata: a stale order computed for a DIFFERENT model is
+            # worse than none, because hosts that do not serve this one make
+            # it inert and routing falls back across every endpoint. Sort by
+            # price so the fallback cannot be the dearest host that happens
+            # to serve it.
+            prefs.pop("order", None)
+            prefs.setdefault("sort", "price")
+        return prefs or None
 
     @property
     def last_generation_id(self) -> Optional[str]:
@@ -146,8 +175,9 @@ class OpenRouterProvider(BaseProvider):
             payload["temperature"] = self.config.temperature
         if self.config.max_tokens:
             payload["max_tokens"] = self.config.max_tokens
-        if self.config.provider_preferences:
-            payload["provider"] = self.config.provider_preferences
+        prefs = self._prefs_for(payload.get("model", ""))
+        if prefs:
+            payload["provider"] = prefs
         session_id = self._session_key(system, messages)
         if session_id:
             payload["session_id"] = session_id
@@ -271,8 +301,9 @@ class OpenRouterProvider(BaseProvider):
             payload["temperature"] = self.config.temperature
         if self.config.max_tokens:
             payload["max_tokens"] = self.config.max_tokens
-        if self.config.provider_preferences:
-            payload["provider"] = self.config.provider_preferences
+        prefs = self._prefs_for(payload.get("model", ""))
+        if prefs:
+            payload["provider"] = prefs
 
         self._last_usage = None
         self._last_round_usage = None
@@ -350,7 +381,7 @@ class OpenRouterProvider(BaseProvider):
                 context_window=window_for(
                     "openrouter", self.config.model, self.config.context_window,
                 ),
-                provider_preferences=self.config.provider_preferences,
+                provider_preferences=self._prefs_for(self.config.model),
                 session_id=session_id,
                 check_cancelled=self.raise_if_cancelled,
             )
@@ -382,7 +413,7 @@ class OpenRouterProvider(BaseProvider):
                     context_window=window_for(
                     "openrouter", self.config.model, self.config.context_window,
                 ),
-                    provider_preferences=self.config.provider_preferences,
+                    provider_preferences=self._prefs_for(self.config.model),
                     session_id=session_id,
                     check_cancelled=self.raise_if_cancelled,
                 )

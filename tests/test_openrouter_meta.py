@@ -154,15 +154,20 @@ def test_model_meta_is_best_effort_on_failure_and_caches_success():
     assert "deepseek/y" in orm._cache
 
 
-def test_apply_meta_sets_window_and_order_when_unset():
+def test_apply_meta_sets_window_and_leaves_order_to_the_request():
     prov = OpenRouterProvider(ProviderConfig(api_key="k", model="deepseek/x"))
     fake = ModelMeta(128000, ("StreamLake",), ())
     with patch("cascade.providers.openrouter_meta.model_meta", return_value=fake):
         prov._apply_meta()
     assert prov.config.context_window == 128000
     prefs = prov.config.provider_preferences
-    assert prefs["order"] == ["StreamLake"]
     assert prefs["require_parameters"] is True
+    # The order is deliberately NOT baked into the config here: one order
+    # computed for one model is inert for every other model the lane runs.
+    assert "order" not in prefs
+    # It is resolved per request instead, against the model being called.
+    with patch("cascade.providers.openrouter_meta.model_meta", return_value=fake):
+        assert prov._prefs_for("deepseek/x")["order"] == ["StreamLake"]
 
 
 def test_apply_meta_respects_explicit_config():
