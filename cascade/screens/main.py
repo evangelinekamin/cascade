@@ -1444,6 +1444,21 @@ class MainScreen(Screen):
             # scrollback in true order: what it planned, what it ran, what it
             # found -- instead of every tool row followed by a wall of prose.
             self._mount_narration(event.text)
+        elif event.kind == "notice":
+            # Transient status -- a retry wait, a cache break. Shown, never
+            # persisted: it describes the run, not the conversation. An
+            # unexplained wait is indistinguishable from a hang, which is the
+            # whole reason it is surfaced at all.
+            if self._thinking:
+                self._thinking.set_label(event.text)
+            try:
+                chat = self.query_one(ChatHistory)
+                follow = self._should_follow_chat(chat)
+                chat.mount(MessageWidget("system", event.text))
+                if follow:
+                    self._scroll_chat_end(chat, force=True)
+            except Exception:
+                pass
         elif event.kind == "tool_start":
             if self._thinking:
                 self._thinking.set_label(f"calling {event.tool_name}...")

@@ -20,6 +20,7 @@ from ._openai_tools import (
 from .registry import register_provider
 from .usage import Usage
 from ..context.budget import window_for
+from ..context.cache_probe import CacheProbe
 from ..swarm.lifecycle import RunCancelled
 
 if TYPE_CHECKING:
@@ -291,6 +292,9 @@ class ClaudeProvider(BaseProvider):
     def __init__(self, config: ProviderConfig):
         super().__init__(config)
         self.base_url = config.base_url or "https://api.anthropic.com/v1"
+        # Spans turns on purpose: the classic break is a tool description
+        # or system-prompt edit BETWEEN turns, invisible within one.
+        self._cache_probe = CacheProbe()
         self.client = httpx.Client(timeout=60.0)
         self._use_oauth_cli = config.api_key.startswith("sk-ant-oat01")
         self._claude_bin = shutil.which("claude")
@@ -596,6 +600,14 @@ class ClaudeProvider(BaseProvider):
             # Capture token usage: accumulate for spend, keep the final
             # round separately as the context anchor.
             round_usage = Usage.from_anthropic(data.get("usage", {}))
+            # Attribute a collapsed cache read to whatever actually changed.
+            # Silent by design when nothing did: an expired TTL is not a bug.
+            broke = self._cache_probe.observe(payload, round_usage.cache_read)
+            if broke and on_tool_event:
+                on_tool_event(ToolEvent(
+                    kind="notice", tool_name="", round_num=round_num,
+                    max_rounds=max_rounds, text=broke,
+                ))
             if round_usage.total:
                 prev = self._last_usage or Usage()
                 self._last_usage = prev.add(round_usage)
