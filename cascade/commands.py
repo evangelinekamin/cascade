@@ -86,6 +86,7 @@ class ProgressHandle:
 # Canonical list of available commands (used by autocomplete and /help)
 COMMANDS: tuple[CommandDef, ...] = (
     CommandDef("exit", "/exit", "Exit cascade"),
+    CommandDef("rewind", "/rewind [turn]", "List pre-turn snapshots, or restore one"),
     CommandDef("quit", "/quit", "Exit cascade"),
     CommandDef("fast", "/fast", "Toggle fast model for current provider"),
     CommandDef("ultrafast", "/ultrafast", "Switch to the ultrafast model (step-3.7-flash via openrouter)"),
@@ -292,6 +293,7 @@ class CommandHandler:
             "permissions": self._cmd_permissions,
             "hooks": self._cmd_hooks,
             "history": self._cmd_history,
+            "rewind": self._cmd_rewind,
             "resume": self._cmd_resume,
             "export": self._cmd_export,
             "solve": self._cmd_solve,
@@ -2118,6 +2120,78 @@ class CommandHandler:
                     )
             except Exception:
                 continue
+
+    def _cmd_rewind(self, args: list[str]) -> None:
+        """/rewind lists pre-turn snapshots; /rewind <turn> restores one.
+
+        Restoring writes the snapshot's version of changed files back over the
+        current ones. It never resets and never deletes: files created since
+        are reported so you can remove the ones you do not want, because an
+        unwanted new file is a nuisance and a deleted one is a catastrophe.
+        """
+        import os as _os
+
+        from .history.checkpoint import (
+            capture, changed_since, created_since, list_checkpoints, restore,
+        )
+
+        cwd = str(getattr(self.app.state, "cwd", "") or _os.getcwd())
+        session_id = str(getattr(self.app.state, "session_id", "") or "")
+        points = list_checkpoints(cwd, session_id)
+        if not points:
+            self._post_system(
+                "No snapshots for this session yet -- one is taken before each "
+                "turn, in a git repository."
+            )
+            return
+
+        if not args:
+            lines = ["Pre-turn snapshots (newest first):"]
+            for point in points:
+                changed = changed_since(cwd, point)
+                summary = f"{len(changed)} file(s) changed since" if changed else "no changes since"
+                lines.append(f"  turn {point.turn:<4} {point.sha[:10]}  {summary}")
+            lines.append("")
+            lines.append("/rewind <turn> restores that snapshot's files.")
+            self._post_system("\n".join(lines))
+            return
+
+        try:
+            wanted = int(args[0])
+        except ValueError:
+            self._post_system(f"'{args[0]}' is not a turn number. Try /rewind.")
+            return
+        target = next((p for p in points if p.turn == wanted), None)
+        if target is None:
+            self._post_system(
+                f"No snapshot for turn {wanted}. Available: "
+                + ", ".join(str(p.turn) for p in points)
+            )
+            return
+
+        # Snapshot the CURRENT state first: rewinding is itself a change worth
+        # being able to undo.
+        capture(cwd, session_id, max(p.turn for p in points) + 1)
+        pending = created_since(cwd, target)
+        restored, created = restore(cwd, target)
+        if not restored and not created:
+            self._post_system(f"Turn {wanted} snapshot already matches the tree.")
+            return
+        lines = [f"Restored {len(restored)} file(s) from before turn {wanted}:"]
+        lines += [f"  {path}" for path in restored[:20]]
+        if len(restored) > 20:
+            lines.append(f"  ... and {len(restored) - 20} more")
+        if created or pending:
+            names = sorted(set(created) | set(pending))
+            lines.append("")
+            lines.append(
+                f"{len(names)} file(s) created since then were left in place "
+                f"(delete them yourself if unwanted):"
+            )
+            lines += [f"  {path}" for path in names[:20]]
+        lines.append("")
+        lines.append("The state before this rewind was snapshotted too.")
+        self._post_system("\n".join(lines))
 
     def _cmd_export(self, args: list[str]) -> None:
         """Export transcript plus durable run/task receipts."""

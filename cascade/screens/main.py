@@ -4,6 +4,7 @@ Composes WelcomeHeader + ChatHistory + InputFrame + StatusBar.
 Bridges to synchronous provider.stream() via run_worker(thread=True).
 """
 
+import os
 import time
 from collections import deque
 from contextlib import nullcontext
@@ -1199,6 +1200,13 @@ class MainScreen(Screen):
             turn_id = self.app.begin_turn(provider_name)
         except Exception:
             turn_id = ""
+        # Snapshot the worktree before the model touches anything, so a turn
+        # that goes wrong is recoverable. Best-effort by design: no checkpoint
+        # is a worse turn, a raised exception here would be no turn at all.
+        try:
+            self._capture_checkpoint()
+        except Exception:
+            pass
 
         def _persist(part: dict) -> None:
             if not turn_id:
@@ -1493,6 +1501,20 @@ class MainScreen(Screen):
             )
             if follow:
                 self._scroll_chat_end(chat, force=True)
+
+    def _capture_checkpoint(self) -> None:
+        """Pin the pre-turn worktree under Cascade's private ref namespace."""
+        from ..history.checkpoint import capture, prune
+
+        session_id = str(getattr(self.app.state, "session_id", "") or "")
+        if not session_id:
+            return
+        turn = sum(1 for m in self.app.state.messages if m.role == "you")
+        cwd = str(getattr(self.app.state, "cwd", "") or os.getcwd())
+        if capture(cwd, session_id, turn) is not None:
+            # Each pinned object is held against gc, so an unbounded history
+            # is a slow repo leak.
+            prune(cwd, session_id, keep=100)
 
     def _mount_narration(self, text: str, provider: str = "") -> None:
         """Render one round's prose at the bottom of the scrollback."""
