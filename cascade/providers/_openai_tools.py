@@ -470,6 +470,18 @@ def openai_ask_with_tools(
         if check_cancelled is not None:
             check_cancelled()
 
+    def _emit_text(text: str, round_num: int) -> None:
+        """Publish interstitial narration on the turn's ordered event stream."""
+        if on_tool_event is None or not text.strip():
+            return
+        on_tool_event(ToolEvent(
+            kind="assistant_text",
+            tool_name="",
+            round_num=round_num,
+            max_rounds=max_rounds,
+            text=text,
+        ))
+
     for round_num in range(max_rounds):
         _checkpoint()
         # Land a prompt the user queued mid-turn at this round boundary
@@ -568,6 +580,7 @@ def openai_ask_with_tools(
                 narration_streak += 1
                 if content.strip():
                     api_messages.append({"role": "assistant", "content": content})
+                    _emit_text(content, round_num)
                 api_messages.append({"role": "user", "content": _NARRATION_NUDGE})
                 continue
             _finalize_usage()
@@ -579,6 +592,12 @@ def openai_ask_with_tools(
             return content, tool_log
 
         narration_streak = 0
+
+        # What the model said on its way to calling these tools. Emitted before
+        # the calls so the ordered stream reads narration -> tools -> narration,
+        # and so this round's prose survives the turn: `content` is rebound on
+        # every round, so only the final round's text reaches the return value.
+        _emit_text(content, round_num)
 
         # Tool calls present -> execute them REGARDLESS of finish_reason. The old
         # `finish_reason != "tool_calls"` gate silently dropped calls from compat

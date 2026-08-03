@@ -26,12 +26,18 @@ class Message(TypedDict, total=False):
 class ToolEvent:
     """Progress event emitted during tool-calling rounds."""
 
-    kind: str  # "tool_start" | "tool_done"
+    # "assistant_text" carries narration the model produced on a round that
+    # then went on to call tools. It is a turn event rather than a separate
+    # channel so consumers receive one ordered stream: the UI can interleave
+    # prose with tool rows in true order, and history can persist the whole
+    # turn instead of only its final sentence.
+    kind: str  # "tool_start" | "tool_done" | "assistant_text"
     tool_name: str
     round_num: int
     max_rounds: int
     tool_input: dict = field(default_factory=dict)
     tool_output: str = ""
+    text: str = ""
 
 
 ToolEventCallback = Optional[Callable[[ToolEvent], None]]

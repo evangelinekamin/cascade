@@ -15,12 +15,29 @@ from typing import Optional
 
 from .wordid import generate_word_id
 from ..episodes import Episode
+from ..transcript import PART_TEXT
 
 
 _DEFAULT_DB_PATH = "~/.config/cascade/history.db"
 
 # Bumped when _migrate() gains a new step. Guarded by PRAGMA user_version.
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
+
+
+def _part_from_row(kind: str, body: str, payload: str) -> dict:
+    """Rebuild a transcript part from its stored columns."""
+    if kind == PART_TEXT:
+        return {"kind": PART_TEXT, "text": body}
+    try:
+        data = json.loads(payload or "{}")
+    except (TypeError, ValueError):
+        data = {}
+    return {
+        "kind": kind,
+        "tool": body,
+        "input": data.get("input", {}),
+        "output": data.get("output", ""),
+    }
 
 
 class HistoryDB:
@@ -125,6 +142,27 @@ class HistoryDB:
                     project_root TEXT PRIMARY KEY,
                     launch_count INTEGER NOT NULL DEFAULT 0,
                     updated_at   TEXT NOT NULL
+                );
+            """)
+            self._conn.execute("PRAGMA user_version = 4")
+            self._conn.commit()
+            version = 4
+        if version < 5:
+            # A tool-calling turn is an ordered sequence of narration and tool
+            # calls, not a single string. Storing only messages.content kept
+            # the last round's sentence and discarded every step that produced
+            # it, so a resumed session showed the user's prompts and nothing
+            # the assistant actually did. Parts are additive: messages.content
+            # stays the turn's prose, and the ordered detail lives here.
+            self._conn.executescript("""
+                CREATE TABLE IF NOT EXISTS message_parts (
+                    message_id TEXT NOT NULL
+                               REFERENCES messages(id) ON DELETE CASCADE,
+                    seq        INTEGER NOT NULL,
+                    kind       TEXT NOT NULL,
+                    body       TEXT NOT NULL DEFAULT '',
+                    payload    TEXT NOT NULL DEFAULT '{}',
+                    PRIMARY KEY (message_id, seq)
                 );
             """)
             self._conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
@@ -326,12 +364,74 @@ class HistoryDB:
         return {**row, "metadata": metadata or {}}
 
     def get_session_messages(self, session_id: str) -> list[dict]:
-        """Get all messages for a session in chronological order."""
+        """Get all messages for a session in chronological order.
+
+        Each message carries its ordered ``parts`` (empty for a plain turn and
+        for every message recorded before the parts table existed).
+        """
         rows = self._conn.execute(
             "SELECT * FROM messages WHERE session_id = ? ORDER BY timestamp ASC",
             (session_id,),
         ).fetchall()
-        return [self._row_to_message(r) for r in rows]
+        messages = [self._row_to_message(r) for r in rows]
+        if not messages:
+            return messages
+        # One query for the whole session: a turn can hold hundreds of parts
+        # and a session hundreds of turns, so per-message reads would make
+        # resume O(turns) round-trips for no benefit.
+        parts: dict[str, list[dict]] = {}
+        placeholders = ",".join("?" * len(messages))
+        part_rows = self._conn.execute(
+            f"SELECT message_id, kind, body, payload FROM message_parts "
+            f"WHERE message_id IN ({placeholders}) ORDER BY message_id, seq ASC",
+            [m["id"] for m in messages],
+        ).fetchall()
+        for row in part_rows:
+            parts.setdefault(row["message_id"], []).append(
+                _part_from_row(row["kind"], row["body"], row["payload"])
+            )
+        for message in messages:
+            message["parts"] = parts.get(message["id"], [])
+        return messages
+
+    def add_message_parts(self, message_id: str, parts: list[dict]) -> None:
+        """Store a turn's ordered parts. Replaces any parts already stored."""
+        self._conn.execute(
+            "DELETE FROM message_parts WHERE message_id = ?", (message_id,)
+        )
+        self._conn.executemany(
+            "INSERT INTO message_parts (message_id, seq, kind, body, payload) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [
+                (
+                    message_id,
+                    seq,
+                    str(part.get("kind", "")),
+                    str(part.get("text", "") or part.get("tool", "")),
+                    json.dumps(
+                        {
+                            "input": part.get("input", {}),
+                            "output": part.get("output", ""),
+                        },
+                        default=str,
+                    ),
+                )
+                for seq, part in enumerate(parts)
+                if part.get("kind")
+            ],
+        )
+        self._conn.commit()
+
+    def get_message_parts(self, message_id: str) -> list[dict]:
+        """A single turn's ordered parts."""
+        rows = self._conn.execute(
+            "SELECT kind, body, payload FROM message_parts "
+            "WHERE message_id = ? ORDER BY seq ASC",
+            (message_id,),
+        ).fetchall()
+        return [
+            _part_from_row(r["kind"], r["body"], r["payload"]) for r in rows
+        ]
 
     # -- context carry-over (episodes + compaction summary) --
 

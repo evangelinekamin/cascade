@@ -2027,6 +2027,13 @@ class CommandHandler:
                         else content
                     )
                     chat.mount(MessageWidget("you", display))
+                elif msg.get("parts"):
+                    # Replay the turn as it happened -- narration, then the
+                    # tools it ran, then more narration -- instead of only its
+                    # closing sentence. This is the whole point of storing
+                    # parts: a resumed session shows the work, not just a
+                    # summary of it.
+                    self._replay_turn(chat, role, msg["parts"])
                 else:
                     chat.mount(MessageWidget(role, msg["content"]))
             chat.scroll_end(animate=False)
@@ -2066,6 +2073,31 @@ class CommandHandler:
             f"Resumed session: {title} ({len(messages)} messages)\n"
             + self._provider_list_text("Models:")
         )
+
+    def _replay_turn(self, chat, role: str, parts: list[dict]) -> None:
+        """Re-mount a stored turn's ordered narration and tool calls."""
+        from .transcript import PART_TEXT
+        from .widgets.message import MessageWidget
+        from .widgets.tool_call import append_tool_activity
+
+        for part in parts:
+            # Per-part isolation: one unrenderable row (a tool whose widget
+            # has since changed shape, a malformed stored payload) must not
+            # abort the replay and leave the rest of the turn invisible.
+            try:
+                if part.get("kind") == PART_TEXT:
+                    text = str(part.get("text", "")).strip()
+                    if text:
+                        chat.mount(MessageWidget(role, text))
+                else:
+                    append_tool_activity(
+                        chat,
+                        str(part.get("tool", "")),
+                        part.get("input", {}),
+                        str(part.get("output", "")),
+                    )
+            except Exception:
+                continue
 
     def _cmd_export(self, args: list[str]) -> None:
         """Export transcript plus durable run/task receipts."""

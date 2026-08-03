@@ -17,6 +17,7 @@ from textual.app import ComposeResult
 from textual.widgets import Static
 
 from ..episodes import generate_episode
+from ..transcript import bound, narration, text_part, tool_part
 from ..providers.base import ToolEvent
 from ..providers.usage import Usage
 from ..widgets.header import WelcomeHeader
@@ -1185,8 +1186,21 @@ class MainScreen(Screen):
         )
         live_run.start(workflow="chat", model=prov.config.model)
 
+        # The turn's ordered parts, accumulated as they happen rather than
+        # reconstructed at the end -- so a turn that errors, is cancelled, or
+        # is aborted by the permission engine still records what it did.
+        parts: list[dict] = []
+
         def on_tool_event(event: ToolEvent) -> None:
             live_run.checkpoint()
+            if event.kind == "assistant_text":
+                part = text_part(event.text)
+                if part:
+                    parts.append(part)
+            elif event.kind == "tool_done":
+                parts.append(
+                    tool_part(event.tool_name, event.tool_input, event.tool_output)
+                )
             self._emit_for_run(run, self._on_tool_event, event)
 
         try:
@@ -1202,6 +1216,9 @@ class MainScreen(Screen):
                     on_pending_message=self._pull_queued_prompt,
                 )
             live_run.checkpoint()
+            final = text_part(response_text)
+            if final:
+                parts.append(final)
 
             if hasattr(cli_app, "record_turn"):
                 cli_app.record_turn(provider_name, prompt, response_text)
@@ -1234,7 +1251,7 @@ class MainScreen(Screen):
                 run,
                 self._on_tool_done,
                 provider_name, response_text, usage.prompt_total, usage.output,
-                tool_log, usage,
+                tool_log, usage, bound(parts),
                 terminal=True,
             )
 
@@ -1254,11 +1271,23 @@ class MainScreen(Screen):
             live_run.add_tokens(usage.prompt_total, usage.output)
             live_run.add_cost(usage.cost or 0.0)
             live_run.finish(RunOutcome.CANCELLED, error=str(exc))
+            self._emit_for_run(
+                run, self._record_partial_turn,
+                provider_name, bound(parts), "cancelled",
+            )
         except Exception as e:
             usage = prov.last_usage or Usage()
             live_run.add_tokens(usage.prompt_total, usage.output)
             live_run.add_cost(usage.cost or 0.0)
             live_run.finish(RunOutcome.FAILED, error=str(e))
+            # An interrupted turn still did real work -- reads, edits, commands
+            # that already touched the filesystem. Recording it keeps history
+            # honest about what happened before the failure, instead of
+            # resuming into a session where the turn never occurred.
+            self._emit_for_run(
+                run, self._record_partial_turn,
+                provider_name, bound(parts), f"failed: {e}",
+            )
             cli_app.hook_runner.emit(
                 HookEvent.ON_ERROR,
                 HookContext(
@@ -1409,7 +1438,13 @@ class MainScreen(Screen):
 
     def _on_tool_event(self, event: ToolEvent) -> None:
         """Handle tool progress events on the main thread."""
-        if event.kind == "tool_start":
+        if event.kind == "assistant_text":
+            # Narration from a round that then called tools. Rendering it here
+            # (rather than folding it into the final answer) keeps the
+            # scrollback in true order: what it planned, what it ran, what it
+            # found -- instead of every tool row followed by a wall of prose.
+            self._mount_narration(event.text)
+        elif event.kind == "tool_start":
             if self._thinking:
                 self._thinking.set_label(f"calling {event.tool_name}...")
         elif event.kind == "tool_done":
@@ -1425,6 +1460,24 @@ class MainScreen(Screen):
             if follow:
                 self._scroll_chat_end(chat, force=True)
 
+    def _mount_narration(self, text: str, provider: str = "") -> None:
+        """Render one round's prose at the bottom of the scrollback."""
+        if not text or not text.strip():
+            return
+        try:
+            chat = self.query_one(ChatHistory)
+            follow = self._should_follow_chat(chat)
+            # A StreamMessage (not a plain MessageWidget) so fenced code and
+            # tables in mid-turn narration render the same as in a final answer.
+            body = StreamMessage(provider or self._active_provider)
+            chat.mount(body)
+            body.feed(text)
+            body.finish()
+            if follow:
+                self._scroll_chat_end(chat, force=True)
+        except Exception:
+            pass
+
     def _on_tool_done(
         self,
         provider: str,
@@ -1433,8 +1486,15 @@ class MainScreen(Screen):
         output_tokens: int,
         tool_log: list[dict],
         usage: "Usage | None" = None,
+        parts: "tuple[dict, ...]" = (),
     ) -> None:
-        """Called when tool-calling loop completes."""
+        """Called when tool-calling loop completes.
+
+        ``full_text`` is the turn's FINAL answer -- the only piece not already
+        rendered, since interstitial narration arrived live as parts. ``parts``
+        is the whole ordered turn, and it is what gets persisted: recording
+        only ``full_text`` is what reduced hours of work to one sentence.
+        """
         self._stop_activity_poll()
 
         # Remove thinking indicator
@@ -1474,9 +1534,12 @@ class MainScreen(Screen):
         except Exception:
             pass
 
-        # Record in state + history DB
+        # Record in state + history DB. The recorded prose is the turn's WHOLE
+        # narration, not just its closing answer -- that is what the model gets
+        # back on resume, and what makes a long working turn legible later.
         total = input_tokens + output_tokens
-        self.app.state.add_message(provider, full_text, tokens=total)
+        prose = narration(parts) if parts else full_text
+        self.app.state.add_message(provider, prose, tokens=total)
         self.app.state.update_tokens(
             provider, input_tokens, output_tokens,
             cache_read=usage.cache_read if usage else 0,
@@ -1494,7 +1557,7 @@ class MainScreen(Screen):
                 self.app.state.update_cost(
                     billed_provider, turn_cost, billed_model,
                 )
-        self.app.record_message(provider, full_text, token_count=total)
+        self.app.record_message(provider, prose, token_count=total, parts=list(parts))
 
         # Update status bar
         try:
@@ -1506,6 +1569,25 @@ class MainScreen(Screen):
 
         self._refresh_context_display()
 
+    def _record_partial_turn(
+        self, provider: str, parts: "tuple[dict, ...]", reason: str,
+    ) -> None:
+        """Persist the work of a turn that ended without a final answer.
+
+        A cancel, a provider error, or a permission abort leaves real changes
+        on disk. Without this the turn vanishes from history entirely and the
+        next resume contradicts the working tree.
+        """
+        if not parts:
+            return
+        prose = narration(parts)
+        note = f"[turn {reason}]"
+        content = f"{prose}\n\n{note}" if prose else note
+        try:
+            self.app.state.add_message(provider, content)
+            self.app.record_message(provider, content, parts=list(parts))
+        except Exception:
+            pass
 
     def _on_stream_done(
         self, provider: str, full_text: str, input_tokens: int, output_tokens: int,

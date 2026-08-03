@@ -558,6 +558,20 @@ class ClaudeProvider(BaseProvider):
             if not tool_uses:
                 return "".join(text_parts), tool_log
 
+            # What the model said on its way to calling these tools. `text_parts`
+            # is rebuilt every round, so without this the prose from every round
+            # but the last is discarded -- publish it on the ordered event stream
+            # so the UI can interleave it and history can keep it.
+            round_text = "".join(text_parts)
+            if on_tool_event and round_text.strip():
+                on_tool_event(ToolEvent(
+                    kind="assistant_text",
+                    tool_name="",
+                    round_num=round_num,
+                    max_rounds=max_rounds,
+                    text=round_text,
+                ))
+
             # Append the assistant message with all content blocks
             api_messages.append({"role": "assistant", "content": data["content"]})
 
