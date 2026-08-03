@@ -70,6 +70,8 @@ class StreamMessage(Widget):
         self._flushed_lines = 0
         self._prose_widget: _ProseBody | None = None
         self._body_column: Vertical | None = None
+        # Segments produced before the DOM exists; flushed by on_mount.
+        self._pending_mounts: list = []
         self._started_at = time.monotonic()
 
     def compose(self) -> ComposeResult:
@@ -81,11 +83,43 @@ class StreamMessage(Widget):
         yield MessageMargin()
 
     def on_mount(self) -> None:
-        try:
-            self._body_column = self.query_one(".stream-body", Vertical)
-        except Exception:
-            self._body_column = None
+        self._body_column = self._resolve_body()
+        # Anything produced before the DOM existed waited for this moment.
+        pending, self._pending_mounts = self._pending_mounts, []
+        if self._body_column is not None:
+            for widget in pending:
+                try:
+                    self._body_column.mount(widget)
+                except Exception:
+                    pass
         self._apply_grid()
+
+    def _resolve_body(self) -> "Vertical | None":
+        try:
+            return self.query_one(".stream-body", Vertical)
+        except Exception:
+            return None
+
+    def _mount_in_body(self, widget) -> None:
+        """Mount a segment into the prose column, never onto the message.
+
+        The message itself is a horizontal grid (gutter | rule | body |
+        margin). Mounting a segment onto it adds a stray cell: the code block
+        takes the full message width and its `1fr` prose sibling is squeezed
+        to a single column, so a 376-character line wrapped to 371 rows of
+        near-empty space. That happened whenever a fence closed before
+        on_mount had run -- i.e. any time a caller mounts and feeds in the
+        same tick, which is exactly what rendering a finished answer does.
+        """
+        if self._body_column is None:
+            self._body_column = self._resolve_body()
+        if self._body_column is None:
+            self._pending_mounts.append(widget)
+            return
+        try:
+            self._body_column.mount(widget)
+        except Exception:
+            pass
 
     def on_resize(self, event) -> None:
         self._apply_grid(event.size.width)
@@ -213,20 +247,12 @@ class StreamMessage(Widget):
         if not code.strip():
             return
         block = CodeBlock(code, language=language or "text", provider=self._provider)
-        try:
-            target = self._body_column or self
-            target.mount(block)
-        except Exception:
-            pass
+        self._mount_in_body(block)
         # Start a new prose widget after the code block
         self._prose_lines = []
         self._flushed_lines = 0
         self._prose_widget = _ProseBody("")
-        try:
-            target = self._body_column or self
-            target.mount(self._prose_widget)
-        except Exception:
-            pass
+        self._mount_in_body(self._prose_widget)
         self._refresh_layout()
 
     def _refresh_layout(self) -> None:
