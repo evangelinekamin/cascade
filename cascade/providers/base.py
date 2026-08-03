@@ -31,7 +31,8 @@ class ToolEvent:
     # channel so consumers receive one ordered stream: the UI can interleave
     # prose with tool rows in true order, and history can persist the whole
     # turn instead of only its final sentence.
-    kind: str  # "tool_start" | "tool_done" | "assistant_text"
+    # "notice" is transient status (a retry, a wait) -- shown, never persisted.
+    kind: str  # "tool_start" | "tool_done" | "assistant_text" | "notice"
     tool_name: str
     round_num: int
     max_rounds: int

@@ -6,6 +6,7 @@ the same chat completions API format for tool calling.
 
 import json
 import re
+import time
 from typing import Callable, Optional, TYPE_CHECKING
 
 import httpx
@@ -14,6 +15,7 @@ from .base import ToolEvent, ToolEventCallback
 from .model_settings import settings_for
 from .usage import Usage
 from ..tools.permissions import PermissionAbort
+from ..swarm.lifecycle import RunCancelled
 
 if TYPE_CHECKING:
     from .base import Message
@@ -50,6 +52,11 @@ _EDIT_RUN_THRESHOLD = 6
 # turn describing an edit instead of calling the tool. A text-only round is
 # bounced back up to this many times before the text is accepted as final.
 _NARRATION_LIMIT = 2
+
+# Output-limit guard: a model whose response is cut off mid-tool-call gets its
+# batch refused and re-issued, but a model whose max_tokens is simply too small
+# for the work would do that forever -- so bail after this many in a row.
+_TRUNCATION_ABORT = 3
 _NARRATION_NUDGE = (
     "You ended your turn without calling a tool, so no files were changed and "
     "nothing ran -- describing an edit in text does not apply it. If the task is "
@@ -245,6 +252,88 @@ def _repair_json(raw: str) -> Optional[dict]:
     except json.JSONDecodeError:
         return None
     return value if isinstance(value, dict) else None
+
+
+# Transient upstream conditions worth waiting out. A 400 is never retried: a
+# context-overflow or a malformed payload returns the same way every time.
+#
+# 429/502/503 are deliberately ABSENT. OpenRouter already answers those by
+# switching to the fallback model (openrouter.py `_RETRYABLE_FALLBACK_STATUS_CODES`),
+# which is a strictly better remedy than sleeping -- and two mechanisms racing
+# for the same status is worse than either alone. This set is what fallback
+# does not cover, plus every transport-level failure below.
+_RETRY_STATUSES = frozenset({408, 409, 425, 500, 504})
+_RETRY_ATTEMPTS = 3
+_RETRY_BASE_DELAY = 1.0
+_RETRY_MAX_DELAY = 30.0
+
+
+def _retry_after_seconds(response) -> Optional[float]:
+    """The server's own backoff instruction, if it gave one."""
+    headers = getattr(response, "headers", None) or {}
+    raw_ms = headers.get("retry-after-ms")
+    if raw_ms:
+        try:
+            return max(0.0, float(raw_ms) / 1000.0)
+        except (TypeError, ValueError):
+            pass
+    raw = headers.get("retry-after")
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            # The HTTP-date form. Rare from these hosts, and guessing a clock
+            # skew is worse than falling back to our own backoff.
+            return None
+    return None
+
+
+def _sleep_cancellably(seconds: float, check_cancelled) -> None:
+    """Wait, staying responsive to Ctrl-C -- a 30s backoff must remain abortable."""
+    deadline = time.monotonic() + seconds
+    while True:
+        if check_cancelled is not None:
+            check_cancelled()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.25, remaining))
+
+
+def _post_with_retry(client, url, payload, headers, check_cancelled, on_retry):
+    """POST one round, retrying transient upstream failures.
+
+    Without this a single 429 or 502 ended a turn that might be 200 rounds deep
+    -- the most expensive possible moment to fail -- and surfaced as a raw httpx
+    string. Retries are bounded and honour the server's own ``Retry-After``.
+    """
+    last_exc = None
+    for attempt in range(_RETRY_ATTEMPTS):
+        if check_cancelled is not None:
+            check_cancelled()
+        try:
+            response = client.post(url, json=payload, headers=headers)
+            response.raise_for_status()
+            return response.json()
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status not in _RETRY_STATUSES or attempt == _RETRY_ATTEMPTS - 1:
+                raise
+            delay = _retry_after_seconds(exc.response)
+            last_exc = exc
+            reason = f"HTTP {status}"
+        except httpx.RequestError as exc:
+            if attempt == _RETRY_ATTEMPTS - 1:
+                raise
+            delay, last_exc = None, exc
+            reason = type(exc).__name__
+        if delay is None:
+            delay = _RETRY_BASE_DELAY * (2 ** attempt)
+        delay = min(delay, _RETRY_MAX_DELAY)
+        if on_retry is not None:
+            on_retry(attempt + 2, delay, reason)
+        _sleep_cancellably(delay, check_cancelled)
+    raise last_exc  # unreachable: the last attempt re-raises
 
 
 def _parallel_call_records(tool_calls, executor, seen_reads, doom_sig):
@@ -444,6 +533,10 @@ def openai_ask_with_tools(
     edit_counts: dict[str, int] = {}
     run_counts: dict[str, int] = {}
     narration_streak = 0
+    truncation_streak = 0
+    # Text this round owes the caller; rebound per round once the round's
+    # narration is either published to the event stream or kept for the return.
+    carry = ""
 
     # Per-model tuning: cheap coders want near-0 sampling and narration bounces.
     settings = settings_for(model)
@@ -487,6 +580,21 @@ def openai_ask_with_tools(
             text=text,
         ))
         return True
+
+    def _on_retry(attempt: int, delay: float, reason: str) -> None:
+        """Make a retry visible. An invisible wait is indistinguishable from a hang."""
+        if on_tool_event is None:
+            return
+        on_tool_event(ToolEvent(
+            kind="notice",
+            tool_name="",
+            round_num=0,
+            max_rounds=max_rounds,
+            text=(
+                f"{reason} -- retrying in {delay:.0f}s "
+                f"(attempt {attempt}/{_RETRY_ATTEMPTS})"
+            ),
+        ))
 
     for round_num in range(max_rounds):
         _checkpoint()
@@ -537,14 +645,16 @@ def openai_ask_with_tools(
             payload["session_id"] = session_id
 
         try:
-            response = client.post(url, json=payload, headers=headers)
-            response.raise_for_status()
-            data = response.json()
+            data = _post_with_retry(
+                client, url, payload, headers, check_cancelled, _on_retry,
+            )
             _capture_usage(data)
         except httpx.HTTPStatusError as exc:
             raise RuntimeError(_http_error_text(exc)) from exc
         except httpx.RequestError as exc:
             raise RuntimeError(str(exc)) from exc
+        except RunCancelled:
+            raise
         except Exception as exc:
             raise RuntimeError(str(exc)) from exc
 
@@ -571,6 +681,38 @@ def openai_ask_with_tools(
         message = choices[0].get("message", {})
         tool_calls = message.get("tool_calls", [])
         content = message.get("content", "") or ""
+
+        # A response cut off at the output limit cannot have complete tool
+        # arguments, and _repair_json only refuses a cut mid-STRING: a cut that
+        # lands just after a closing quote repairs into well-formed JSON whose
+        # last value is silently short -- a write_file that truncates a file on
+        # disk and reports success. Refuse the whole batch and make the model
+        # re-issue instead of guessing which calls survived intact.
+        if choices[0].get("finish_reason") == "length" and tool_calls:
+            truncation_streak += 1
+            if truncation_streak >= _TRUNCATION_ABORT:
+                _finalize_usage()
+                note = (
+                    f"[stalled: the model's output hit its token limit "
+                    f"{truncation_streak}x in a row mid-tool-call -- handing "
+                    f"off. Its `max_tokens` may be too small for this work.]"
+                )
+                return (carry if carry.strip() else note), tool_log
+            _emit_text(content, round_num)
+            api_messages.append(message)
+            for call in tool_calls:
+                api_messages.append({
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": (
+                        "[tool-call error] your response hit its output token "
+                        "limit, so these arguments are truncated and were NOT "
+                        "executed. Re-issue the call with complete arguments; "
+                        "if the payload was large, split it into smaller writes."
+                    ),
+                })
+            continue
+        truncation_streak = 0
 
         if not tool_calls:
             # Narration bounce: a registry-flagged model that ends a turn
