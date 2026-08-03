@@ -66,8 +66,10 @@ SUBSTRING_RATES: tuple[tuple[str, Rate], ...] = (
     ("gpt-5", Rate(1.25, 10.0)),
     ("deepseek-v4-flash", Rate(0.27, 1.1)),
     ("deepseek", Rate(0.27, 1.1)),
-    ("glm-5", Rate(0.6, 2.2)),
-    ("glm", Rate(0.6, 2.2)),
+    # z-ai/glm-5.2 on OpenRouter, verified 2026-08-02 across 34 endpoints
+    # (CoreWeave 0.76/2.42; the field spans 0.72-0.92 in).
+    ("glm-5", Rate(0.76, 2.42)),
+    ("glm", Rate(0.76, 2.42)),
     ("kimi", Rate(0.6, 2.5)),
     ("gemini-3.1-pro", Rate(1.25, 10.0)),
     ("gemini", Rate(0.3, 2.5)),

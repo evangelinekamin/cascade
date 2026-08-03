@@ -14,7 +14,7 @@ from __future__ import annotations
 DEFAULT_MODELS: dict[str, str] = {
     "claude": "claude-opus-5",
     "openai": "gpt-5.6-terra",
-    "openrouter": "deepseek/deepseek-v4-flash-0731",
+    "openrouter": "z-ai/glm-5.2",
     "gemini": "gemini-3.1-pro-preview",
     "kimi": "kimi-k3",
     "local": "qwen36",
@@ -36,9 +36,12 @@ FALLBACK_MODELS: dict[str, str] = {
     "openrouter": "minimax/minimax-m2.5",
 }
 
-# Cross-provider handoff when a /solve run keeps failing.
+# Cross-provider handoff when a /solve run keeps failing. Escalation must
+# reach a genuinely STRONGER model: with openrouter itself now running GLM
+# 5.2, the old "glm" target pointed at the same model in 8-bit with a 32K
+# window -- a downgrade dressed as an escalation.
 ESCALATION_TARGETS: dict[str, str] = {
-    "openrouter": "glm",
+    "openrouter": "claude",
     "deepseek": "glm",
 }
 
@@ -56,7 +59,7 @@ MODE_BINDINGS: dict[str, dict[str, str]] = {
     "design": {"provider": "kimi", "model": DEFAULT_MODELS["kimi"]},
     "plan": {"provider": "claude", "model": DEFAULT_MODELS["claude"]},
     "build": {"provider": "openrouter", "model": DEFAULT_MODELS["openrouter"]},
-    "test": {"provider": "openrouter", "model": "z-ai/glm-5.2"},
+    "test": {"provider": "openrouter", "model": "openai/gpt-5.6-terra-pro"},
 }
 
 # Orchestration lanes: the per-prompt route classifier and the recon scout.

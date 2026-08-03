@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from rich.cells import cell_len
 
+from cascade.models import MODE_BINDINGS
 from cascade.theme import (
     MODES,
     PALETTE,
@@ -74,12 +75,11 @@ def test_duplicate_theme_module_is_gone():
 def test_provider_identity_and_mode_bindings_are_data():
     assert get_provider_tint("openai") == PROVIDER_TINT["openai"]
     assert get_provider_tint("missing") == PALETTE.ghost
-    assert MODES == {
-        "design": {"provider": "kimi", "model": "kimi-k3"},
-        "plan": {"provider": "claude", "model": "claude-opus-5"},
-        "build": {"provider": "openrouter", "model": "deepseek/deepseek-v4-flash-0731"},
-        "test": {"provider": "openrouter", "model": "z-ai/glm-5.2"},
-    }
+    # MODES is a projection of the single source in cascade.models, not a
+    # second place to edit when a model changes.
+    assert MODES == MODE_BINDINGS
+    assert set(MODES) == {"design", "plan", "build", "test"}
+    assert all({"provider", "model"} == set(m) for m in MODES.values())
     assert get_available_modes({"claude", "openrouter"}) == ("plan", "build", "test")
 
 

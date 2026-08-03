@@ -6,7 +6,12 @@ from unittest.mock import patch
 
 from cascade.auth import DetectedCredential
 from cascade.config import ConfigManager
-from cascade.models import ROUTER_MODEL
+from cascade.models import (
+    DEFAULT_MODELS,
+    ESCALATION_TARGETS,
+    MODE_BINDINGS,
+    ROUTER_MODEL,
+)
 
 
 def _fake_cred(provider: str, token: str) -> DetectedCredential:
@@ -57,7 +62,7 @@ def test_get_model_for_respects_mode_override():
         manager.data["modes"]["design"]["model"] = "kwaipilot/kat-coder-pro-v2"
 
         assert manager.get_model_for("openrouter", "design") == "kwaipilot/kat-coder-pro-v2"
-        assert manager.get_model_for("openrouter", "test") == "z-ai/glm-5.2"
+        assert manager.get_model_for("openrouter", "test") == MODE_BINDINGS["test"]["model"]
 
 
 def test_openrouter_default_exposes_ultrafast_fast_model():
@@ -286,11 +291,12 @@ def test_default_template_openrouter_pins_good_quant_hosts():
         manager = ConfigManager(str(config_path))
 
         prefs = manager.data["providers"]["openrouter"]["provider_preferences"]
-        assert prefs == {
-            "order": ["Baidu", "Fireworks", "Alibaba"],
-            "allow_fallbacks": True,
-            "require_parameters": True,
-        }
+        # Named hosts are a routing choice that changes with the model; assert
+        # the SHAPE that keeps OpenRouter off bad-quant and tool-blind hosts,
+        # not the current roster.
+        assert prefs["allow_fallbacks"] is True
+        assert prefs["require_parameters"] is True
+        assert prefs["order"] and all(isinstance(h, str) for h in prefs["order"])
 
 
 def test_get_provider_config_reads_provider_preferences():
@@ -304,11 +310,10 @@ def test_get_provider_config_reads_provider_preferences():
 
         config = manager.get_provider_config("openrouter")
         assert config is not None
-        assert config.provider_preferences == {
-            "order": ["Baidu", "Fireworks", "Alibaba"],
-            "allow_fallbacks": True,
-            "require_parameters": True,
-        }
+        assert (
+            config.provider_preferences
+            == manager.data["providers"]["openrouter"]["provider_preferences"]
+        )
 
 
 def test_provider_config_defaults_provider_preferences_to_none():
@@ -334,7 +339,7 @@ def test_get_bulk_model_defaults_to_frontier_model_not_fast_model():
         manager = ConfigManager(str(config_path))
 
         assert manager.data["providers"]["openrouter"]["fast_model"] == "stepfun/step-3.7-flash"
-        assert manager.get_bulk_model("openrouter") == "deepseek/deepseek-v4-flash-0731"
+        assert manager.get_bulk_model("openrouter") == DEFAULT_MODELS["openrouter"]
 
 
 def test_get_bulk_model_prefers_explicit_bulk_model():
@@ -353,13 +358,16 @@ def test_get_escalation_target_reads_provider_escalate_to():
         config_path = Path(tmpdir) / "config.yaml"
         manager = ConfigManager(str(config_path))
 
-        # openrouter ships with the glm (z.ai) handoff; other providers are
+        # openrouter ships with a cross-provider handoff; other providers are
         # unset -> None (escalate within the same provider)
-        assert manager.get_escalation_target("openrouter") == "glm"
+        assert (
+            manager.get_escalation_target("openrouter")
+            == ESCALATION_TARGETS["openrouter"]
+        )
         assert manager.get_escalation_target("claude") is None
         # a provider name -> the cross-provider handoff target
-        manager.data["providers"]["openrouter"]["escalate_to"] = "claude"
-        assert manager.get_escalation_target("openrouter") == "claude"
+        manager.data["providers"]["openrouter"]["escalate_to"] = "gemini"
+        assert manager.get_escalation_target("openrouter") == "gemini"
 
 
 def test_memory_config_defaults():

@@ -102,8 +102,10 @@ class ConfigManager:
                     # require_parameters keeps OpenRouter off hosts that don't
                     # honor tool_choice/tools -- a common silent cause of a model
                     # that "can't" tool-call on some endpoints but works on others.
+                    # CoreWeave leads for GLM 5.2: same price as the rest of the
+                    # field at roughly 133 tok/s.
                     "provider_preferences": {
-                        "order": ["Baidu", "Fireworks", "Alibaba"],
+                        "order": ["CoreWeave", "Fireworks", "Baidu"],
                         "allow_fallbacks": True,
                         "require_parameters": True,
                     },
