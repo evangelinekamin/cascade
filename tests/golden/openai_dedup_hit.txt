@@ -1,0 +1,9 @@
+model=z-ai/glm-5.2
+tools=[read_file,write_file]
+temperature=0.6
+00 system                       <13 chars>
+01 user                         <15 chars>
+02 assistant                    <5 chars>  tool_calls=[read_file] <16 arg chars>
+03 tool/<ID>                    <4014 chars>
+04 assistant                    <5 chars>  tool_calls=[read_file] <16 arg chars>
+05 tool/<ID>                    <26 chars>

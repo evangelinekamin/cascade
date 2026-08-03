@@ -1,0 +1,7 @@
+model=claude-opus-5
+max_tokens=2048
+tools=[read_file,write_file cache=1h]
+system <13 chars> cache=1h
+00 user                         <15 chars>
+01 assistant                    text<7> tool_use/read_file<16>
+02 user                         tool_result<4014> cache=5m
