@@ -334,3 +334,83 @@ def test_the_anthropic_lane_still_fails_a_400(monkeypatch):
     with pytest.raises(RuntimeError):
         prov.ask_with_tools([{"role": "user", "content": "go"}], _tools(), max_rounds=4)
     assert client.calls == 1
+
+
+# -- read de-duplication polarity ------------------------------------------
+
+
+def test_a_file_changed_outside_cascade_is_re_read_not_stubbed():
+    """The polarity bug: the model must never be handed content that is gone.
+
+    Nothing Cascade does invalidates the dedup here -- the file changes under
+    it, the way a user edit, a git checkout, a formatter or a test run would.
+    """
+    from cascade.tools.schema import callable_to_tool_def
+
+    versions = iter(["ORIGINAL " + "x" * 3000, "CHANGED " + "y" * 3000])
+
+    def read_file(path: str) -> str:
+        """Read a file."""
+        return next(versions)
+
+    tools = {
+        "read_file": callable_to_tool_def(
+            "read_file", read_file, "read", read_only=True,
+        )
+    }
+    client = _Client([
+        _round("first look", "c1", "read_file", {"path": "a.py"}),
+        _round("second look", "c2", "read_file", {"path": "a.py"}),
+        _round("done"),
+    ])
+    _text, tool_log = openai_ask_with_tools(
+        client=client, url="http://x/v1/chat/completions", headers={},
+        model="deepseek", temperature=0.0, max_tokens=None,
+        messages=[{"role": "user", "content": "go"}],
+        tools=tools, system="SYS", max_rounds=6,
+    )
+    # Results are envelope-wrapped ({"result": ...}), so match on content.
+    assert "CHANGED" in tool_log[1]["output"], (
+        "the repeat read must return the file as it is NOW"
+    )
+    assert "ORIGINAL" not in tool_log[1]["output"]
+
+
+def test_the_retired_copy_does_not_double_the_context():
+    """Superseding is what pays for always re-reading."""
+    from cascade.tools.schema import callable_to_tool_def
+
+    def read_file(path: str) -> str:
+        """Read a file."""
+        return "z" * 5000
+
+    tools = {
+        "read_file": callable_to_tool_def(
+            "read_file", read_file, "read", read_only=True,
+        )
+    }
+
+    captured = {}
+
+    class _Recording(_Client):
+        def post(self, url, json=None, headers=None):
+            captured["messages"] = [dict(m) for m in json["messages"]]
+            return super().post(url, json=json, headers=headers)
+
+    client = _Recording([
+        _round("a", "c1", "read_file", {"path": "a.py"}),
+        _round("b", "c2", "read_file", {"path": "a.py"}),
+        _round("c", "c3", "read_file", {"path": "a.py"}),
+        _round("done"),
+    ])
+    openai_ask_with_tools(
+        client=client, url="http://x/v1/chat/completions", headers={},
+        model="deepseek", temperature=0.0, max_tokens=None,
+        messages=[{"role": "user", "content": "go"}],
+        tools=tools, system="SYS", max_rounds=8,
+    )
+    bodies = [
+        m for m in captured["messages"]
+        if m.get("role") == "tool" and len(m.get("content") or "") > 1000
+    ]
+    assert len(bodies) == 1, "three reads of one path must leave one full body"

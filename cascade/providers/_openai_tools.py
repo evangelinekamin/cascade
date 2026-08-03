@@ -181,6 +181,29 @@ def _compact_messages_to_budget(
     return result
 
 
+_SUPERSEDED_STUB = "[superseded by a newer read of {path} below]"
+
+
+def _supersede_read(api_messages: list[dict], call_id: str, path: str) -> None:
+    """Retire the older copy of a re-read file, in place.
+
+    Called only once the fresh read has succeeded, so the model is never left
+    with neither copy. Mutates ``api_messages`` because that list IS the running
+    conversation the loop re-sends each round -- the same list the budget
+    compactor rewrites for the same reason.
+    """
+    stub = _SUPERSEDED_STUB.format(path=path)
+    for index, message in enumerate(api_messages):
+        if message.get("role") != "tool" or message.get("tool_call_id") != call_id:
+            continue
+        content = message.get("content")
+        # Never grow the payload: a tiny earlier result (itself already a stub)
+        # would otherwise be replaced by a longer one.
+        if isinstance(content, str) and len(stub) < len(content):
+            api_messages[index] = {**message, "content": stub}
+        return
+
+
 def _read_dedup_key(tool_name: str, tool_args: dict) -> Optional[tuple[str, str]]:
     """Return a ``(tool, path)`` key for a read-style call, else ``None``.
 
@@ -934,21 +957,26 @@ def openai_ask_with_tools(
                     f"it and try a different approach."
                 )
             else:
-                # Read de-duplication: serve a repeat read of an already-read path
-                # from a short stub instead of re-appending the full file content.
+                # Read de-duplication, newest-wins: a repeat read is EXECUTED and
+                # the older copy of that path is retired instead. Serving the
+                # repeat from a stub (the old behaviour) kept the FIRST read
+                # authoritative, so a file changed by anything Cascade did not do
+                # itself -- the user's editor, a git checkout, a test run, a
+                # formatter -- left the model reasoning over content that no
+                # longer existed. Same context cost, current bytes.
                 dedup_key = _read_dedup_key(tool_name, tool_args)
-                if dedup_key is not None and dedup_key in seen_reads:
-                    result = f"[already read above: {dedup_key[1]}]"
+                superseded = seen_reads.get(dedup_key) if dedup_key else None
+                try:
+                    result = executor.execute(tool_name, tool_args)
+                except PermissionAbort as exc:
+                    _finalize_usage()
+                    note = f"\n\n[stopped: {exc}]"
+                    return (carry + note).strip(), tool_log
+                if dedup_key is not None:
+                    if superseded is not None:
+                        _supersede_read(api_messages, superseded, dedup_key[1])
+                    seen_reads[dedup_key] = tc["id"]
                 else:
-                    try:
-                        result = executor.execute(tool_name, tool_args)
-                    except PermissionAbort as exc:
-                        _finalize_usage()
-                        note = f"\n\n[stopped: {exc}]"
-                        return (carry + note).strip(), tool_log
-                    if dedup_key is not None:
-                        seen_reads[dedup_key] = tc["id"]
-                    else:
                         # A successful edit makes any cached read of that path
                         # stale: drop its dedup keys so the next read re-fetches
                         # fresh content instead of "[already read above]".

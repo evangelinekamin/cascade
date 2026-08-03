@@ -253,7 +253,7 @@ def _read_tools(calls: list[str]) -> dict:
     return {"read_file": callable_to_tool_def("read_file", read_file, "read", read_only=True)}
 
 
-def test_claude_dedup_repeat_read_returns_stub():
+def test_claude_dedup_repeat_read_refetches_and_retires_the_old_copy():
     calls: list[str] = []
     tools = _read_tools(calls)
     prov = _api_provider()
@@ -265,8 +265,10 @@ def test_claude_dedup_repeat_read_returns_stub():
     with patch.object(prov.client, "post", side_effect=responses):
         out, log = prov.ask_with_tools(_msgs("read a"), tools, max_rounds=5)
 
-    assert calls == ["a.py"]  # actually read only once
-    assert log[1]["output"] == "[already read above: a.py]"
+    # Newest-wins: the repeat read executes so the model's view is current,
+    # and the OLDER copy is retired to keep one full body in the payload.
+    assert calls == ["a.py", "a.py"]
+    assert "already read above" not in log[1]["output"]
     assert out == "done"
 
 

@@ -152,6 +152,36 @@ def _compact_anthropic_tool_results(
     return result
 
 
+def _supersede_anthropic_read(
+    api_messages: list[dict], tool_use_id: str, path: str,
+) -> None:
+    """Retire the older copy of a re-read file, in place.
+
+    The Anthropic twin of ``_supersede_read``: a tool_result lives as a block
+    inside a user message's content list, so the block is rewritten rather than
+    the message. Called only after the fresh read succeeded.
+    """
+    stub = f"[superseded by a newer read of {path} below]"
+    for index, message in enumerate(api_messages):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for position, block in enumerate(content):
+            if (
+                not isinstance(block, dict)
+                or block.get("type") != "tool_result"
+                or block.get("tool_use_id") != tool_use_id
+            ):
+                continue
+            body = block.get("content")
+            # Never grow the payload: an already-elided result stays as it is.
+            if isinstance(body, str) and len(stub) < len(body):
+                blocks = list(content)
+                blocks[position] = {**block, "content": stub}
+                api_messages[index] = {**message, "content": blocks}
+            return
+
+
 def _elided_read_ids(before: list[dict], after: list[dict]) -> set[str]:
     """tool_use ids whose tool_result content was elided by compaction.
 
@@ -736,26 +766,30 @@ class ClaudeProvider(BaseProvider):
                         tool_input=tool_input,
                     ))
 
+                # Read de-duplication, newest-wins -- see the shared OpenAI loop:
+                # the repeat read is EXECUTED and the OLDER copy retired, so a
+                # file changed outside Cascade (the user's editor, a checkout, a
+                # formatter) cannot leave the model reading content that is gone.
                 dedup_key = _read_dedup_key(tool_name, tool_input)
-                if dedup_key is not None and dedup_key in seen_reads:
-                    result = f"[already read above: {dedup_key[1]}]"
+                superseded = seen_reads.get(dedup_key) if dedup_key else None
+                try:
+                    result = executor.execute(tool_name, tool_input)
+                except PermissionAbort as exc:
+                    return ("".join(text_parts) + f"\n\n[stopped: {exc}]").strip(), tool_log
+                if dedup_key is not None:
+                    if superseded is not None:
+                        _supersede_anthropic_read(api_messages, superseded, dedup_key[1])
+                    seen_reads[dedup_key] = tool_id
                 else:
-                    try:
-                        result = executor.execute(tool_name, tool_input)
-                    except PermissionAbort as exc:
-                        return ("".join(text_parts) + f"\n\n[stopped: {exc}]").strip(), tool_log
-                    if dedup_key is not None:
-                        seen_reads[dedup_key] = tool_id
-                    else:
-                        # A successful edit makes any cached read of that path
-                        # stale: drop its dedup keys so the next read re-fetches.
-                        edited = _invalidates_read(tool_name, tool_input)
-                        if edited is not None and seen_reads:
-                            seen_reads = {
-                                key: tid
-                                for key, tid in seen_reads.items()
-                                if key[1] != edited
-                            }
+                    # A successful edit makes any cached read of that path
+                    # stale: drop its dedup keys so the next read re-fetches.
+                    edited = _invalidates_read(tool_name, tool_input)
+                    if edited is not None and seen_reads:
+                        seen_reads = {
+                            key: tid
+                            for key, tid in seen_reads.items()
+                            if key[1] != edited
+                        }
                 self.raise_if_cancelled()
                 tool_log.append({
                     "tool": tool_name,

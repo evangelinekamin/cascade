@@ -342,10 +342,25 @@ def test_loop_deduplicates_repeat_reads_of_same_path():
     text, log = _run_loop(client, tools, context_window=200000)
 
     assert text == "done"
-    assert calls == ["a.py"]  # the file was actually read only once
-    # The second tool result the model sees is the dedup stub, not the content.
-    second_result = log[1]["output"]
-    assert second_result == "[already read above: a.py]"
+    # Newest-wins: the repeat read IS executed, so the model's latest view of
+    # the file is current even if something outside Cascade changed it. The
+    # context economy that dedup exists for is preserved by retiring the OLDER
+    # copy instead -- so the payload still carries exactly one full body.
+    assert calls == ["a.py", "a.py"]
+    assert log[1]["output"] != "[already read above: a.py]"
+    assert len(log[1]["output"]) > 1000, "the repeat read must return real content"
+
+    sent = client.payloads[-1]["messages"]
+    bodies = [
+        m for m in sent
+        if m.get("role") == "tool" and len(m.get("content") or "") > 1000
+    ]
+    assert len(bodies) == 1, "only the newest read of a path stays full"
+    retired = [
+        m for m in sent
+        if m.get("role") == "tool" and "superseded" in (m.get("content") or "")
+    ]
+    assert len(retired) == 1 and "a.py" in retired[0]["content"]
 
 
 def test_loop_does_not_deduplicate_distinct_paths():

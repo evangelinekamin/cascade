@@ -1,7 +1,12 @@
 """Read-dedup staleness hardening across all three tool loops.
 
-The read de-duplication that serves a repeat read of an already-read path from a
-short stub must not go stale. Two ways it can:
+Read de-duplication keeps ONE full copy of a path in the payload. It is
+newest-wins: a repeat read is executed and the OLDER copy is retired, so the
+model's view is always the file as it is now. (It used to be oldest-wins --
+serve the repeat from a stub -- which meant a file changed by anything Cascade
+did not do itself left the model reading content that no longer existed.)
+
+The retirement must not go stale. Two ways it can:
 
 1. **Eviction** -- budget compaction elides the cached read's result, but the
    dedup entry still points at it, so a repeat read is told "[already read
@@ -175,10 +180,19 @@ def test_openai_edit_of_other_path_keeps_dedup():
         _oai_call("c3", "read_file", {"path": "a.py"}),  # still deduped
         _oai_final("done"),
     ]
-    _text, log = _run_openai(_FakeClient(responses), tools, context_window=200000)
+    client = _FakeClient(responses)
+    _text, log = _run_openai(client, tools, context_window=200000)
 
-    assert reads == ["a.py"]  # a.py read only once; b.py edit did not invalidate it
-    assert log[-1]["output"] == "[already read above: a.py]"
+    # Newest-wins: the re-read executes (fresh bytes) and the older copy is
+    # retired, so a.py still occupies one full body in the payload. What the
+    # b.py edit must not do is cause a SECOND full copy to accumulate.
+    assert reads == ["a.py", "a.py"]
+    assert "superseded" not in log[-1]["output"]
+    bodies = [
+        m for m in client.payloads[-1]["messages"]
+        if m.get("role") == "tool" and len(m.get("content") or "") > 1000
+    ]
+    assert len(bodies) == 1
 
 
 # --------------------------------------------------------------------------- #
