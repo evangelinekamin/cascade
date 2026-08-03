@@ -48,6 +48,18 @@ _DOOM_ABORT = 3
 # single file and a single command have both churned this many times.
 _EDIT_RUN_THRESHOLD = 6
 
+# What to say on the FIRST edit-run cycle detection. Naming untried approaches
+# is kimchi's shape: an open "try something else" tends to produce the same
+# something else, while asking for two candidates and a choice forces the model
+# off the path it is stuck on.
+_EDIT_RUN_STEER = (
+    "Stop. You have edited {path} and re-run the same command repeatedly "
+    "without the result changing, so the current approach is not working. Do "
+    "not repeat it. In one sentence, state what is actually failing. Then name "
+    "two approaches you have NOT tried yet, pick one, and do that instead. If "
+    "you genuinely cannot make progress, say so plainly and stop."
+)
+
 # Narration guard: models flagged in the registry (cheap coders) tend to end a
 # turn describing an edit instead of calling the tool. A text-only round is
 # bounced back up to this many times before the text is accepted as final.
@@ -564,6 +576,7 @@ def openai_ask_with_tools(
     run_counts: dict[str, int] = {}
     narration_streak = 0
     truncation_streak = 0
+    edit_run_steered = False
     # Text this round owes the caller; rebound per round once the round's
     # narration is either published to the event stream or kept for the return.
     carry = ""
@@ -770,6 +783,7 @@ def openai_ask_with_tools(
             return content, tool_log
 
         narration_streak = 0
+        steer_after_round = ""
 
         # What the model said on its way to calling these tools. Emitted before
         # the calls so the ordered stream reads narration -> tools -> narration,
@@ -807,12 +821,21 @@ def openai_ask_with_tools(
                     counts[key] = counts.get(key, 0) + 1
                     stuck_file = _hottest_over(edit_counts, _EDIT_RUN_THRESHOLD)
                     if stuck_file and _hottest_over(run_counts, _EDIT_RUN_THRESHOLD):
-                        _finalize_usage()
-                        note = (
-                            f"[stalled: edit-run cycle on {stuck_file} without "
-                            f"progress -- handing off.]"
-                        )
-                        return (carry if carry.strip() else note), tool_log
+                        # Steer once before handing off -- see the serial branch.
+                        if not edit_run_steered:
+                            edit_run_steered = True
+                            edit_counts.clear()
+                            run_counts.clear()
+                            steer_after_round = _EDIT_RUN_STEER.format(
+                                path=stuck_file,
+                            )
+                        else:
+                            _finalize_usage()
+                            note = (
+                                f"[stalled: edit-run cycle on {stuck_file} without "
+                                f"progress -- handing off.]"
+                            )
+                            return (carry if carry.strip() else note), tool_log
                 if on_tool_event:
                     on_tool_event(ToolEvent(
                         kind="tool_start",
@@ -862,6 +885,8 @@ def openai_ask_with_tools(
                     "tool_call_id": tool_call["id"],
                     "content": result,
                 })
+            if steer_after_round:
+                api_messages.append({"role": "user", "content": steer_after_round})
             continue
 
         # Execute each tool call
@@ -933,12 +958,27 @@ def openai_ask_with_tools(
                 counts[key] = counts.get(key, 0) + 1
                 stuck_file = _hottest_over(edit_counts, _EDIT_RUN_THRESHOLD)
                 if stuck_file and _hottest_over(run_counts, _EDIT_RUN_THRESHOLD):
-                    _finalize_usage()
-                    note = (
-                        f"[stalled: edit-run cycle on {stuck_file} without "
-                        f"progress -- handing off.]"
-                    )
-                    return (carry if carry.strip() else note), tool_log
+                    # Steer once before giving up. Ending the turn here sends
+                    # the user back to the prompt to re-explain a task the
+                    # model has all the context for; asking it to change tack
+                    # costs one round and usually breaks the cycle. Only a
+                    # second detection hands off.
+                    if not edit_run_steered:
+                        # Queue the steer for AFTER this round's calls finish.
+                        # Breaking out here would leave the triggering call
+                        # without a tool result, and an unpaired tool_call_id
+                        # is a 400 on the very next request.
+                        edit_run_steered = True
+                        edit_counts.clear()
+                        run_counts.clear()
+                        steer_after_round = _EDIT_RUN_STEER.format(path=stuck_file)
+                    else:
+                        _finalize_usage()
+                        note = (
+                            f"[stalled: edit-run cycle on {stuck_file} without "
+                            f"progress -- handing off.]"
+                        )
+                        return (carry if carry.strip() else note), tool_log
 
             if on_tool_event:
                 on_tool_event(ToolEvent(
@@ -1010,14 +1050,75 @@ def openai_ask_with_tools(
                 "content": result,
             })
 
+        # Every tool_call_id is now paired, so a steering message is safe to
+        # append -- a following user message is valid in the chat format.
+        if steer_after_round:
+            api_messages.append({"role": "user", "content": steer_after_round})
+
     _finalize_usage()
-    if not content.strip():
-        # The loop spent its whole round budget still tool-calling and never
-        # produced a final answer. Returning "" here is what looked like the model
-        # "just stopping" -- surface it instead, and point at the right tool.
-        content = (
-            f"[Paused after {max_rounds} tool steps -- send another message to keep "
-            f"going, or /solve if you want it done in an isolated, test-verified "
-            f"worktree.]"
+    # Only reachable by exhausting the round budget -- a turn that finishes
+    # normally returns from the tool-less branch above. So the model was still
+    # working when the budget ran out, and whatever narration the last round
+    # produced is mid-work, not a conclusion. A bracket note here is a dead
+    # end: it says work happened but not WHAT, so the only way to find out is
+    # to re-prompt, which re-sends the entire context. Ask for a close-out
+    # instead, with tools withheld so it cannot start more work.
+    summary = _wrap_up(
+        client, url, headers, model, api_messages, temperature, max_tokens,
+        provider_preferences, session_id, max_rounds, check_cancelled,
+    )
+    # `carry`, not `content`: the last round's narration is already published to
+    # the event stream when there is a listener, and re-returning it there would
+    # render the same paragraph twice.
+    return (f"{carry}\n\n{summary}" if carry.strip() else summary), tool_log
+
+
+_WRAP_UP_PROMPT = (
+    "You have used every tool step available for this turn, so stop here. Do "
+    "not call any more tools. In plain prose: what did you change, what did "
+    "you verify, and what is still outstanding? Be specific about files. If "
+    "the work is incomplete, say what the next step is."
+)
+
+
+def _wrap_up(
+    client, url, headers, model, api_messages, temperature, max_tokens,
+    provider_preferences, session_id, max_rounds, check_cancelled,
+) -> str:
+    """One tools-withheld request so an exhausted turn still ends in an answer.
+
+    Withholding ``tools`` is what makes this safe: the model cannot begin more
+    work it has no budget to finish, so the round can only produce prose.
+    Falls back to the old note if the call fails -- a failed summary must not
+    also lose the turn.
+    """
+    note = (
+        f"[Paused after {max_rounds} tool steps -- send another message to keep "
+        f"going, or /solve if you want it done in an isolated, test-verified "
+        f"worktree.]"
+    )
+    payload = {
+        "model": model,
+        "messages": api_messages + [{"role": "user", "content": _WRAP_UP_PROMPT}],
+    }
+    if temperature is not None:
+        payload["temperature"] = temperature
+    if max_tokens:
+        payload["max_tokens"] = max_tokens
+    if provider_preferences:
+        payload["provider"] = provider_preferences
+    if session_id:
+        payload["session_id"] = session_id
+    try:
+        data = _post_with_retry(
+            client, url, payload, headers, check_cancelled, None,
         )
-    return content, tool_log
+        summary = (
+            (data.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+        )
+    except RunCancelled:
+        raise
+    except Exception:
+        return note
+    summary = summary.strip()
+    return f"{summary}\n\n{note}" if summary else note

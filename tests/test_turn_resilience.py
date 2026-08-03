@@ -28,6 +28,20 @@ def _tools():
     return {"write_file": callable_to_tool_def("write_file", write_file, "write")}
 
 
+def _read_tools():
+    from cascade.tools.schema import callable_to_tool_def
+
+    def read_file(path: str) -> str:
+        """Read a file."""
+        return "content"
+
+    return {
+        "read_file": callable_to_tool_def(
+            "read_file", read_file, "read", read_only=True,
+        )
+    }
+
+
 def _round(text="", call_id="", tool="", args=None, finish=None):
     message = {"role": "assistant", "content": text}
     if call_id:
@@ -414,3 +428,80 @@ def test_the_retired_copy_does_not_double_the_context():
         if m.get("role") == "tool" and len(m.get("content") or "") > 1000
     ]
     assert len(bodies) == 1, "three reads of one path must leave one full body"
+
+
+# -- how a turn ends -------------------------------------------------------
+
+
+def test_an_exhausted_turn_ends_with_a_real_answer():
+    """The '[Paused after N tool steps]' dead-end is what forced re-prompting.
+
+    A bracket note says work happened but not what, so the only way to find
+    out is another message -- which re-sends the whole context.
+    """
+    client = _Client(
+        [_round("working", f"c{i}", "read_file", {"path": f"{i}.py"}) for i in range(3)]
+        + [_round("I rewrote src/index.ts and the suite passes. Remaining: docs.")]
+    )
+    text, _ = openai_ask_with_tools(
+        client=client, url="http://x/v1/chat/completions", headers={},
+        model="deepseek", temperature=0.0, max_tokens=None,
+        messages=[{"role": "user", "content": "go"}],
+        tools=_read_tools(), system="SYS", max_rounds=3,
+    )
+    assert "I rewrote src/index.ts" in text
+    assert "Paused after 3 tool steps" in text  # the pointer is still there
+
+
+def test_the_wrap_up_call_withholds_tools():
+    """It must not be able to start work it has no budget to finish."""
+    captured = {}
+
+    class _Recording(_Client):
+        def post(self, url, json=None, headers=None):
+            captured["last"] = json
+            return super().post(url, json=json, headers=headers)
+
+    client = _Recording(
+        [_round("working", "c0", "read_file", {"path": "a.py"})]
+        + [_round("summary")]
+    )
+    openai_ask_with_tools(
+        client=client, url="http://x/v1/chat/completions", headers={},
+        model="deepseek", temperature=0.0, max_tokens=None,
+        messages=[{"role": "user", "content": "go"}],
+        tools=_read_tools(), system="SYS", max_rounds=1,
+    )
+    assert "tools" not in captured["last"]
+    assert "Do not call any more tools" in captured["last"]["messages"][-1]["content"]
+
+
+def test_a_failed_wrap_up_still_reports_the_pause():
+    """A failed summary must not also lose the turn."""
+    client = _Client(
+        [_round("working", "c0", "read_file", {"path": "a.py"})]
+        + [httpx.ConnectError("gone")] * 5
+    )
+    text, _ = openai_ask_with_tools(
+        client=client, url="http://x/v1/chat/completions", headers={},
+        model="deepseek", temperature=0.0, max_tokens=None,
+        messages=[{"role": "user", "content": "go"}],
+        tools=_read_tools(), system="SYS", max_rounds=1,
+    )
+    assert "Paused after 1 tool steps" in text
+
+
+def test_no_wrap_up_when_the_model_already_answered():
+    """An ordinary finished turn must not pay for an extra request."""
+    client = _Client([
+        _round("reading", "c0", "read_file", {"path": "a.py"}),
+        _round("all done"),
+    ])
+    text, _ = openai_ask_with_tools(
+        client=client, url="http://x/v1/chat/completions", headers={},
+        model="deepseek", temperature=0.0, max_tokens=None,
+        messages=[{"role": "user", "content": "go"}],
+        tools=_read_tools(), system="SYS", max_rounds=8,
+    )
+    assert text == "all done"
+    assert client.calls == 2

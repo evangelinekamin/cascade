@@ -568,9 +568,19 @@ class TestEditRunCycleGuard:
 
         assert "edit-run cycle" in result.lower()
         assert "app.py" in result
-        # Bailed once one file (6 edits) and one command (6 runs) both crossed the
-        # threshold -- at the 12th call, not the full 30-round budget.
-        assert post.call_count == 12
+        # Two-stage, like the doom guard: the first detection (12th call) steers
+        # the model to name two untried approaches and resets the counters; only
+        # a SECOND full cycle hands off. Still far short of the 30-round budget,
+        # and one wasted round is much cheaper than bouncing the user back to
+        # the prompt to re-explain a task the model already has context for.
+        assert post.call_count == 24
+        payloads = [c.kwargs["json"] for c in post.call_args_list if c.kwargs.get("json")]
+        steered = [
+            p for p in payloads
+            if any("two approaches you have NOT tried" in str(m.get("content", ""))
+                   for m in p["messages"])
+        ]
+        assert steered, "the first detection must steer, not hand off"
 
     def test_short_edit_run_burst_then_finish_does_not_bail(self):
         """A handful of edit/run cycles (below the threshold) that then finish must
