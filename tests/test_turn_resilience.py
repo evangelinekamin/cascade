@@ -171,7 +171,11 @@ def test_backoff_is_exponential_without_a_header(monkeypatch):
     )
     client = _Client([_status_error(500), _status_error(500), _round("ok")])
     _call(client)
-    assert slept == [1.0, 2.0]
+    # Jittered, so assert the shape: each wait doubles, and both sit inside the
+    # base..base*1.25 spread that keeps concurrent lanes from re-colliding.
+    assert len(slept) == 2
+    assert slept[1] == pytest.approx(slept[0] * 2)
+    assert 1.0 <= slept[0] <= 1.25
 
 
 # -- truncated tool calls --------------------------------------------------
@@ -293,3 +297,40 @@ def test_the_anthropic_loop_no_longer_ends_silently(monkeypatch):
         [{"role": "user", "content": "go"}], _tools(), max_rounds=3,
     )
     assert "Paused after 3 tool steps" in text
+
+
+def test_the_anthropic_lane_retries_an_overload(monkeypatch):
+    """529 overloaded_error is how a long Opus turn most often dies.
+
+    This lane has no same-provider model fallback to absorb it, so unlike the
+    OpenRouter lane it must retry the status itself.
+    """
+    prov = _claude_provider()
+    monkeypatch.setattr(
+        "cascade.providers._openai_tools._sleep_cancellably",
+        lambda seconds, check: None,
+    )
+    client = _Client([
+        _status_error(529),
+        {"content": [{"type": "text", "text": "recovered"}],
+         "stop_reason": "end_turn", "usage": {}},
+    ])
+    monkeypatch.setattr(prov, "client", client)
+    text, _ = prov.ask_with_tools(
+        [{"role": "user", "content": "go"}], _tools(), max_rounds=4,
+    )
+    assert text == "recovered"
+    assert client.calls == 2
+
+
+def test_the_anthropic_lane_still_fails_a_400(monkeypatch):
+    prov = _claude_provider()
+    monkeypatch.setattr(
+        "cascade.providers._openai_tools._sleep_cancellably",
+        lambda seconds, check: None,
+    )
+    client = _Client([_status_error(400), {"content": [], "usage": {}}])
+    monkeypatch.setattr(prov, "client", client)
+    with pytest.raises(RuntimeError):
+        prov.ask_with_tools([{"role": "user", "content": "go"}], _tools(), max_rounds=4)
+    assert client.calls == 1

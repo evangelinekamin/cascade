@@ -10,6 +10,7 @@ from .base import BaseProvider, ProviderConfig, Message, ToolEvent, ToolEventCal
 from ._cli_proxy import CLIProxyConfig, ClaudeEventHandler, stream_cli_proxy
 from ._openai_tools import (
     _CHARS_PER_TOKEN,
+    _post_with_retry,
     _CONTEXT_BUDGET_FRACTION,
     _KEEP_RECENT_MESSAGES,
     _TRUNCATION_ABORT,
@@ -19,6 +20,7 @@ from ._openai_tools import (
 from .registry import register_provider
 from .usage import Usage
 from ..context.budget import window_for
+from ..swarm.lifecycle import RunCancelled
 
 if TYPE_CHECKING:
     from ..tools.schema import ToolDef
@@ -31,6 +33,13 @@ _NO_SAMPLING_TAGS = ("opus-4-7", "opus-4-8", "sonnet-5", "fable-5", "mythos")
 
 def _accepts_sampling(model: str) -> bool:
     return not any(tag in model for tag in _NO_SAMPLING_TAGS)
+
+
+# Anthropic has no same-provider model fallback to absorb an overload the way
+# OpenRouter does, so this lane retries the statuses that one delegates: 429
+# (rate limit), 503, and 529 (overloaded_error) -- the last being Anthropic's
+# own signal and the single most common way a long turn dies.
+_ANTHROPIC_RETRY_STATUSES = frozenset({408, 409, 425, 429, 500, 502, 503, 504, 529})
 
 
 class _AccumulatingClaudeEventHandler(ClaudeEventHandler):
@@ -168,6 +177,20 @@ def _elided_read_ids(before: list[dict], after: list[dict]) -> set[str]:
                 if tid:
                     ids.add(tid)
     return ids
+
+
+def _retry_notice(on_tool_event, max_rounds: int):
+    """A callback that surfaces a retry wait, or None when nobody is listening."""
+    if on_tool_event is None:
+        return None
+
+    def _notice(attempt: int, delay: float, reason: str) -> None:
+        on_tool_event(ToolEvent(
+            kind="notice", tool_name="", round_num=0, max_rounds=max_rounds,
+            text=f"{reason} -- retrying in {delay:.0f}s (attempt {attempt})",
+        ))
+
+    return _notice
 
 
 def _prefix_cache_control() -> dict:
@@ -527,9 +550,13 @@ class ClaudeProvider(BaseProvider):
 
             url = f"{self.base_url}/messages"
             try:
-                response = self.client.post(url, json=payload, headers=self._headers())
-                response.raise_for_status()
-                data = response.json()
+                data = _post_with_retry(
+                    self.client, url, payload, self._headers(),
+                    self.raise_if_cancelled, _retry_notice(on_tool_event, max_rounds),
+                    retry_statuses=_ANTHROPIC_RETRY_STATUSES,
+                )
+            except RunCancelled:
+                raise
             except httpx.HTTPStatusError as exc:
                 raise RuntimeError(str(exc)) from exc
             except httpx.RequestError as exc:

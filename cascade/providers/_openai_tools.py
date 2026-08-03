@@ -300,7 +300,10 @@ def _sleep_cancellably(seconds: float, check_cancelled) -> None:
         time.sleep(min(0.25, remaining))
 
 
-def _post_with_retry(client, url, payload, headers, check_cancelled, on_retry):
+def _post_with_retry(
+    client, url, payload, headers, check_cancelled, on_retry,
+    retry_statuses: frozenset = _RETRY_STATUSES,
+):
     """POST one round, retrying transient upstream failures.
 
     Without this a single 429 or 502 ended a turn that might be 200 rounds deep
@@ -317,7 +320,7 @@ def _post_with_retry(client, url, payload, headers, check_cancelled, on_retry):
             return response.json()
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
-            if status not in _RETRY_STATUSES or attempt == _RETRY_ATTEMPTS - 1:
+            if status not in retry_statuses or attempt == _RETRY_ATTEMPTS - 1:
                 raise
             delay = _retry_after_seconds(exc.response)
             last_exc = exc
@@ -328,7 +331,11 @@ def _post_with_retry(client, url, payload, headers, check_cancelled, on_retry):
             delay, last_exc = None, exc
             reason = type(exc).__name__
         if delay is None:
-            delay = _RETRY_BASE_DELAY * (2 ** attempt)
+            # Deterministic per-attempt jitter (no RNG: a seeded test must stay
+            # reproducible). Spreads retries so concurrent lanes recovering from
+            # one upstream blip do not re-collide on the same second.
+            spread = 1.0 + 0.25 * ((id(client) >> 4) % 4) / 3.0
+            delay = _RETRY_BASE_DELAY * (2 ** attempt) * spread
         delay = min(delay, _RETRY_MAX_DELAY)
         if on_retry is not None:
             on_retry(attempt + 2, delay, reason)
