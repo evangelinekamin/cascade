@@ -77,6 +77,7 @@ from cascade.widgets.message import (
 )
 from cascade.widgets.odometer import OdometerCounter
 from cascade.widgets.status_bar import StatusBar
+from cascade.widgets.cascade_panel import CascadeRunPanel
 from cascade.widgets.run_panel import RunPanel
 from cascade.widgets.stream_message import StreamMessage, _ProseBody
 from cascade.widgets.tool_call import (
@@ -158,6 +159,7 @@ WIDGET_FACTORY: dict[str, Callable[[], Widget]] = {
     "ThinkingIndicator": lambda: ThinkingIndicator(provider="gemini", label="thinking..."),
     "QueuePreview": lambda: QueuePreview(),
     "RunPanel": lambda: RunPanel(provider="openai", label="editing"),
+    "CascadeRunPanel": lambda: CascadeRunPanel(),
     "QueuedPromptRow": lambda: QueuedPromptRow(0, "a queued prompt"),
     "ToolActivityLog": lambda: ToolActivityLog(),
     "_ToolActivityRow": lambda: _ToolActivityRow("read_file", {"path": "a.py"}, "ok"),

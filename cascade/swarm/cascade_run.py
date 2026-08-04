@@ -1,0 +1,433 @@
+"""Executing a cascade plan: waves of verified workers over a shared base.
+
+The shape is fanout's -- workers in isolated worktrees, a test-gated retry loop
+per worker, verified diffs merged into an integration tree -- with the one thing
+fanout structurally cannot do. Fanout starts every subtask from the same base,
+so subtask B never sees subtask A's work. That is correct for genuinely disjoint
+pieces and useless the moment one task depends on another.
+
+A cascade run therefore executes in waves. Tasks with no unmet dependency run
+concurrently; when the wave lands, its verified work becomes the base the next
+wave starts from. Within a wave fanout's ownership guarantee still applies,
+because a wave is by construction a set of mutually independent tasks.
+
+Failure is contained rather than fatal: a failed task strands only what depended
+on it, those are reported as skipped, and everything independent keeps going. A
+run that abandons nine good tasks because the tenth failed has thrown away the
+thing the user was paying for.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Callable, Optional
+
+from .budget import Budget, Spend, budget_for
+from .dag import CascadeTask, Plan
+from .events import (
+    RunEvent,
+    RunFinished,
+    TaskAction,
+    TaskDeclared,
+    TaskEscalated,
+    TaskFailed,
+    TaskFinished,
+    TaskSkipped,
+    TaskStarted,
+    fold,
+)
+from .lifecycle import CancellationToken, RunCancelled, TaskStatus
+from .outcome import RunOutcome
+from .solve import (
+    _annotate_verification,
+    _run_tests_in,
+    _test_command,
+    classify_verification,
+    run_verified_task,
+)
+from .worktree import WorktreeManager
+
+EventSink = Callable[[RunEvent], None]
+
+
+@dataclass(frozen=True)
+class TaskOutcome:
+    """What one task produced."""
+
+    task: CascadeTask
+    passed: bool
+    integrated: bool = False
+    models_used: tuple[str, ...] = ()
+    changed_files: tuple[str, ...] = ()
+    worktree_path: str = ""
+    seconds: float = 0.0
+    error: str = ""
+
+
+@dataclass
+class CascadeResult:
+    """Outcome of a whole run."""
+
+    objective: str
+    plan: Plan
+    outcomes: tuple[TaskOutcome, ...] = ()
+    passed: bool = False
+    outcome: RunOutcome = RunOutcome.FAILED
+    worktree_path: str = ""
+    diff_stat: str = ""
+    changed_files: tuple[str, ...] = ()
+    events: tuple[RunEvent, ...] = ()
+    spend: Optional[Spend] = None
+    error: str = ""
+    _clock: Callable[[], float] = field(default=None, repr=False, compare=False)
+
+
+def _noop(_event: RunEvent) -> None:
+    return None
+
+
+def _clone(provider):
+    """A private provider clone: run_verified_task swaps config.model in place."""
+    if provider is None:
+        return None
+    try:
+        from dataclasses import replace
+
+        return type(provider)(replace(provider.config))
+    except Exception:
+        return provider
+
+
+def run_cascade(
+    app,
+    objective: str,
+    *,
+    worker_provider,
+    worker_model: str,
+    orchestrator_plan: Plan,
+    budget_tier: str = "standard",
+    escalation_provider=None,
+    escalation_model: str = "",
+    verifier_model: str = "",
+    on_event: EventSink = _noop,
+    cancel_token: Optional[CancellationToken] = None,
+    run_context=None,
+    context: str = "",
+    timeout: int = 300,
+    clock: Optional[Callable[[], float]] = None,
+) -> CascadeResult:
+    """Execute *orchestrator_plan* wave by wave and return the merged result."""
+    import time as _time
+
+    now = clock or _time.monotonic
+    events: list[RunEvent] = []
+    budget = budget_for(budget_tier)
+    spend = Spend(budget=budget)
+
+    def emit(event: RunEvent) -> None:
+        events.append(event)
+        try:
+            on_event(event)
+        except Exception:
+            pass  # a display fault must never take the run down
+
+    def finish(
+        *, passed: bool, outcome: RunOutcome, worktree: str = "",
+        diff_stat: str = "", changed: tuple[str, ...] = (), error: str = "",
+        started: float = 0.0, verify: "tuple[int, int]" = (0, 0),
+        outcomes: tuple[TaskOutcome, ...] = (),
+    ) -> CascadeResult:
+        emit(RunFinished(
+            seconds=max(0.0, now() - started),
+            diffstat=diff_stat,
+            verify_passed=verify[0],
+            verify_total=verify[1],
+            worktree=worktree,
+            land_command=f"git -C {worktree} diff HEAD" if worktree else "",
+            error=error,
+        ))
+        return CascadeResult(
+            objective=objective, plan=orchestrator_plan, outcomes=outcomes,
+            passed=passed, outcome=outcome, worktree_path=worktree,
+            diff_stat=diff_stat, changed_files=changed, events=tuple(events),
+            spend=spend, error=error,
+        )
+
+    started_at = now()
+    plan = orchestrator_plan
+    for task in plan:
+        emit(TaskDeclared(
+            task_id=task.id, description=task.description, depends_on=task.depends_on,
+        ))
+        if run_context is not None:
+            run_context.declare_task(
+                task.id, task.description,
+                depends_on=task.depends_on, owned_files=task.owns,
+            )
+
+    if len(plan) > budget.max_tasks:
+        return finish(
+            passed=False, outcome=RunOutcome.BLOCKED, started=started_at,
+            error=(
+                f"the plan has {len(plan)} tasks but the {budget.tier} budget allows "
+                f"{budget.max_tasks}; re-run with a larger budget"
+            ),
+        )
+
+    test_cmd = _test_command(app)
+    verification_kind = classify_verification(test_cmd)
+    manager = WorktreeManager()
+    integration_path = ""
+    outcomes: list[TaskOutcome] = []
+    failed_ids: set[str] = set()
+    skipped_ids: set[str] = set()
+
+    try:
+        if cancel_token is not None:
+            cancel_token.checkpoint()
+
+        # A red base makes every task fix the same pre-existing failures, and
+        # those redundant fixes then collide when the waves merge. Check once.
+        base = manager.prepare("_base")
+        _out, base_rc = _run_tests_in(test_cmd, base.path, timeout, cancel_token) \
+            if cancel_token is not None else _run_tests_in(test_cmd, base.path, timeout)
+        if base_rc != 0:
+            manager.cleanup()
+            return finish(
+                passed=False, outcome=RunOutcome.BLOCKED, started=started_at,
+                error=(
+                    "the base test suite is not green -- fix that first (a red base "
+                    "makes every task fix the same failures and collide on merge)"
+                ),
+            )
+
+        integration = manager.prepare("_integration")
+        integration_path = integration.path
+        if run_context is not None:
+            run_context.set_worktree(integration_path)
+
+        for wave_index, wave in enumerate(plan.waves(), start=1):
+            if cancel_token is not None:
+                cancel_token.checkpoint()
+
+            runnable = [t for t in wave if t.id not in skipped_ids]
+            if not runnable:
+                continue
+            if spend.exhausted:
+                for task in runnable:
+                    skipped_ids.add(task.id)
+                    emit(TaskSkipped(task_id=task.id, reason=spend.stop_reason()))
+                break
+
+            # Each task in this wave starts from everything the run has verified
+            # so far, which is exactly what fanout cannot offer. Worktrees are
+            # prepared serially -- the manager is not thread-safe -- and only the
+            # build loop below runs concurrently.
+            prepared: dict[str, str] = {}
+            seed = manager.diff_patch(integration_path) if wave_index > 1 else ""
+            for order, task in enumerate(runnable, start=1):
+                spot = manager.prepare(f"w{wave_index}_t{order:02d}")
+                if seed:
+                    manager.apply_patch(spot.path, seed)
+                    # Everything up to here is context, not this task's work; without
+                    # moving the baseline the seed reappears in its diff and lands
+                    # in the integration a second time.
+                    manager.rebaseline(spot.path)
+                prepared[task.id] = spot.path
+                if run_context is not None:
+                    run_context.task_status(
+                        task.id, task.description, TaskStatus.PENDING,
+                        owned_files=task.owns, worktree_path=spot.path,
+                    )
+
+            def build(task: CascadeTask) -> TaskOutcome:
+                if cancel_token is not None:
+                    cancel_token.checkpoint()
+                path = prepared[task.id]
+                task_started = now()
+                emit(TaskStarted(task_id=task.id, model=worker_model))
+                if run_context is not None:
+                    run_context.task_status(
+                        task.id, task.description, TaskStatus.RUNNING,
+                        model=worker_model, owned_files=task.owns, worktree_path=path,
+                    )
+
+                seen_models: list[str] = []
+
+                def progress(stage: str, detail: str = "") -> None:
+                    # Dock only. Fifteen workers narrating into the transcript is
+                    # the firehose the event split exists to prevent.
+                    emit(TaskAction(
+                        task_id=task.id, action=(detail or stage or "").strip()[:80],
+                    ))
+
+                def credit_tokens(input_tokens: int, output_tokens: int) -> None:
+                    spend.credit(input_tokens=input_tokens, output_tokens=output_tokens)
+
+                try:
+                    result, models_used, _providers, *_rest = run_verified_task(
+                        _clone(worker_provider),
+                        path,
+                        task.prompt,
+                        test_cmd,
+                        bulk_model=worker_model,
+                        frontier_model=escalation_model or worker_model,
+                        max_iterations=budget.max_retries + 1,
+                        escalate=bool(escalation_provider or escalation_model),
+                        escalate_after=1,
+                        escalation_provider=_clone(escalation_provider),
+                        escalation_model=escalation_model or None,
+                        timeout=timeout,
+                        on_progress=progress,
+                        on_tokens=credit_tokens,
+                        on_cost=lambda amount: spend.credit(cost=amount),
+                        cancel_token=cancel_token,
+                        context=context,
+                    )
+                    seen_models = list(models_used or ())
+                    # Escalation is a product event: the bill just changed.
+                    if len(seen_models) > 1 and seen_models[-1] != seen_models[0]:
+                        emit(TaskEscalated(
+                            task_id=task.id,
+                            from_model=seen_models[0],
+                            to_model=seen_models[-1],
+                            retry=len(seen_models) - 1,
+                            max_retries=budget.max_retries,
+                        ))
+                    snapshot = manager.capture_snapshot(path)
+                    changed = tuple(snapshot.changed_files)
+                    error = getattr(result, "error", "") or ""
+                    verified, error = _annotate_verification(
+                        error, result.passed, verification_kind,
+                    )
+                    passed = verified and bool(changed)
+                    if verified and not changed:
+                        error = error or "verification passed but nothing changed"
+                    return TaskOutcome(
+                        task=task, passed=passed, models_used=tuple(seen_models),
+                        changed_files=changed, worktree_path=path,
+                        seconds=max(0.0, now() - task_started), error=error,
+                    )
+                except RunCancelled:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - one task, not the run
+                    return TaskOutcome(
+                        task=task, passed=False, models_used=tuple(seen_models),
+                        worktree_path=path, seconds=max(0.0, now() - task_started),
+                        error=str(exc),
+                    )
+
+            width = max(1, min(len(runnable), budget.max_parallel))
+            with ThreadPoolExecutor(max_workers=width) as pool:
+                wave_results = list(pool.map(build, runnable))
+
+            # Integration is serial and in plan order, so a run is reproducible
+            # and two workers never race to write the same integration tree.
+            for result in wave_results:
+                if cancel_token is not None:
+                    cancel_token.checkpoint()
+                integrated = False
+                error = result.error
+                if result.passed:
+                    integrated = manager.apply_patch(
+                        integration_path, manager.diff_patch(result.worktree_path),
+                    )
+                    if not integrated:
+                        error = error or "integration conflict"
+                outcomes.append(TaskOutcome(
+                    task=result.task, passed=result.passed, integrated=integrated,
+                    models_used=result.models_used, changed_files=result.changed_files,
+                    worktree_path=result.worktree_path, seconds=result.seconds,
+                    error=error,
+                ))
+
+                if integrated:
+                    emit(TaskFinished(
+                        task_id=result.task.id, seconds=result.seconds,
+                        diffstat=f"{len(result.changed_files)} file(s)",
+                    ))
+                    status = TaskStatus.INTEGRATED
+                else:
+                    failed_ids.add(result.task.id)
+                    emit(TaskFailed(
+                        task_id=result.task.id,
+                        reason=error or "did not pass verification",
+                    ))
+                    status = TaskStatus.FAILED
+                    for stranded in plan.dependents_of(result.task.id):
+                        if stranded in skipped_ids or stranded in failed_ids:
+                            continue
+                        skipped_ids.add(stranded)
+                        emit(TaskSkipped(
+                            task_id=stranded,
+                            reason=f"depends on {result.task.description}, which failed",
+                        ))
+                if run_context is not None:
+                    run_context.task_status(
+                        result.task.id, result.task.description, status,
+                        model=result.models_used[-1] if result.models_used else "",
+                        owned_files=result.task.owns,
+                        worktree_path=result.worktree_path, error=error,
+                        metadata={"changed_files": list(result.changed_files)},
+                    )
+
+        # The merged whole has to pass on its own: each task verified against a
+        # different base, so green parts do not imply a green sum.
+        merged_any = any(o.integrated for o in outcomes)
+        if not merged_any:
+            snapshot = manager.capture_snapshot(integration_path)
+            return finish(
+                passed=False, outcome=RunOutcome.FAILED, worktree=integration_path,
+                diff_stat=snapshot.diff_stat, started=started_at,
+                outcomes=tuple(outcomes),
+                error="no task produced a verified change",
+            )
+
+        _output, returncode = (
+            _run_tests_in(test_cmd, integration_path, timeout, cancel_token)
+            if cancel_token is not None
+            else _run_tests_in(test_cmd, integration_path, timeout)
+        )
+        snapshot = manager.capture_snapshot(integration_path)
+        required_done = all(
+            not o.task.required or o.integrated for o in outcomes
+        ) and not skipped_ids
+        passed = returncode == 0 and required_done and bool(snapshot.changed_files)
+        outcome = (
+            RunOutcome.SUCCEEDED if passed
+            else RunOutcome.PARTIAL if merged_any
+            else RunOutcome.FAILED
+        )
+        return finish(
+            passed=passed, outcome=outcome, worktree=integration_path,
+            diff_stat=snapshot.diff_stat, changed=tuple(snapshot.changed_files),
+            started=started_at, outcomes=tuple(outcomes),
+            verify=(len(outcomes) - len(failed_ids), len(outcomes)),
+            error="" if passed else "the merged result did not pass verification",
+        )
+    except RunCancelled as exc:
+        return finish(
+            passed=False, outcome=RunOutcome.CANCELLED, worktree=integration_path,
+            started=started_at, outcomes=tuple(outcomes), error=str(exc) or "cancelled",
+        )
+    finally:
+        try:
+            manager.cleanup(keep_provider="_integration")
+        except Exception:
+            pass
+
+
+def summarize(result: CascadeResult) -> str:
+    """The run as a block of transcript text."""
+    from .events import transcript_lines
+
+    return "\n".join(transcript_lines(result.events))
+
+
+def view_of(result: CascadeResult):
+    """The folded state, for a caller that wants to render rather than read."""
+    return fold(result.events)
+
+
+__all__ = [
+    "Budget", "CascadeResult", "TaskOutcome", "run_cascade", "summarize", "view_of",
+]

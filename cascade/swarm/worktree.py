@@ -71,6 +71,18 @@ class WorktreeManager:
         self._prepared[provider] = prepared
         return prepared
 
+    def rebaseline(self, worktree_path: str) -> None:
+        """Treat the worktree's current contents as its new starting point.
+
+        A cascade run seeds each wave's worktrees with the work the previous
+        waves produced, so that a task which depends on another can actually see
+        it. Without moving the baseline afterwards, the seeded changes would
+        show up in this task's own diff and be applied to the integration a
+        second time. Re-baselining says: everything up to here is context, and
+        only what happens next is this task's contribution.
+        """
+        self._baseline_refs[worktree_path] = self._capture_baseline(Path(worktree_path))
+
     def capture_snapshot(self, worktree_path: str) -> WorktreeSnapshot:
         """Collect git status and a clipped diff from the worktree."""
         baseline_ref = self._baseline_refs.get(worktree_path, "HEAD")

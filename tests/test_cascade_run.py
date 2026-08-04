@@ -1,0 +1,237 @@
+"""The wave executor, against real git worktrees.
+
+The thing worth proving is the one fanout cannot do: a task in wave 2 starts
+from the work wave 1 verified, and that seeded work is not then applied to the
+integration a second time. Both halves are easy to get wrong and neither shows
+up against mocks, so these run real git.
+"""
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from cascade.swarm.cascade_run import run_cascade, summarize
+from cascade.swarm.dag import CascadeTask, Plan
+from cascade.swarm.events import TaskAction, TaskFailed, TaskSkipped
+from cascade.swarm.lifecycle import TaskStatus
+from cascade.swarm.outcome import RunOutcome
+from cascade.swarm.verify_loop import WorkerResult
+
+
+def _git(repo, *args):
+    return subprocess.run(
+        ["git", *args], cwd=repo, capture_output=True, text=True, check=False,
+    )
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    path = tmp_path / "work"
+    path.mkdir()
+    _git(path, "init", "-q")
+    _git(path, "config", "user.email", "t@example.com")
+    _git(path, "config", "user.name", "Test")
+    (path / "seed.txt").write_text("base\n")
+    _git(path, "add", "-A")
+    _git(path, "commit", "-qm", "initial")
+    monkeypatch.chdir(path)
+    return path
+
+
+@pytest.fixture
+def harness(monkeypatch):
+    """Stub the test command and the worker; keep git entirely real."""
+    import cascade.swarm.cascade_run as mod
+
+    monkeypatch.setattr(mod, "_test_command", lambda app: "true")
+    monkeypatch.setattr(mod, "classify_verification", lambda cmd: "tests")
+    monkeypatch.setattr(
+        mod, "_annotate_verification",
+        lambda error, passed, kind, **kw: (passed, error),
+    )
+
+    state = {"tests": (("", 0)), "seen": {}, "writes": {}, "fail": set()}
+
+    def fake_tests(cmd, path, timeout, token=None):
+        return "", 0
+
+    def fake_worker(provider, worktree_path, task, test_cmd, **kwargs):
+        # Record what this worker could see, then write its own file.
+        state["seen"][task] = sorted(
+            p.name for p in Path(worktree_path).iterdir() if p.is_file()
+        )
+        on_progress = kwargs.get("on_progress")
+        if on_progress:
+            on_progress("editing", f"writing for {task}")
+        name, body = state["writes"].get(task, (f"{task}.txt", task))
+        (Path(worktree_path) / name).write_text(body + "\n")
+        passed = task not in state["fail"]
+        models = list(kwargs.get("_models") or [kwargs.get("bulk_model", "worker")])
+        return WorkerResult(
+            task=task, passed=passed, iterations=1, attempts=(),
+            worktree_path=worktree_path,
+        ), models, ["openrouter"]
+
+    monkeypatch.setattr(mod, "_run_tests_in", fake_tests)
+    monkeypatch.setattr(mod, "run_verified_task", fake_worker)
+    return state
+
+
+def _plan(*tasks):
+    return Plan(tasks=tuple(tasks))
+
+
+def _task(task_id, deps=(), owns=()):
+    return CascadeTask(
+        id=task_id, description=f"task {task_id}", prompt=task_id,
+        depends_on=tuple(deps), owns=tuple(owns),
+    )
+
+
+def _run(plan, **kwargs):
+    return run_cascade(
+        app=None, objective="do the thing", worker_provider=None,
+        worker_model="worker-model", orchestrator_plan=plan, **kwargs,
+    )
+
+
+def test_independent_tasks_both_land(repo, harness):
+    result = _run(_plan(_task("1"), _task("2")))
+
+    assert result.outcome is RunOutcome.SUCCEEDED, result.error
+    assert result.passed
+    integrated = Path(result.worktree_path)
+    assert (integrated / "1.txt").exists()
+    assert (integrated / "2.txt").exists()
+
+
+def test_a_later_wave_sees_the_earlier_waves_work(repo, harness):
+    """The whole point of a DAG over a fan-out."""
+    result = _run(_plan(_task("1"), _task("2", ["1"])))
+
+    assert result.outcome is RunOutcome.SUCCEEDED, result.error
+    # Task 2 ran against a tree that already contained task 1's file.
+    assert "1.txt" in harness["seen"]["2"]
+    # ...and task 1 could not see task 2's, since it ran first.
+    assert "2.txt" not in harness["seen"]["1"]
+
+
+def test_seeded_work_is_not_applied_to_the_integration_twice(repo, harness):
+    """Without re-baselining, wave 1's diff reappears inside wave 2's diff."""
+    harness["writes"]["1"] = ("shared.txt", "one")
+    harness["writes"]["2"] = ("other.txt", "two")
+
+    result = _run(_plan(_task("1"), _task("2", ["1"])))
+
+    assert result.passed, result.error
+    body = (Path(result.worktree_path) / "shared.txt").read_text()
+    assert body == "one\n"  # exactly once, not doubled or conflicted
+
+
+def test_a_failed_task_strands_only_its_dependents(repo, harness):
+    harness["fail"].add("1")
+    result = _run(_plan(_task("1"), _task("2", ["1"]), _task("3")))
+
+    kinds = {type(e) for e in result.events}
+    assert TaskFailed in kinds and TaskSkipped in kinds
+
+    from cascade.swarm.events import fold
+    view = fold(result.events)
+    by_id = {t.task_id: t for t in view.tasks}
+    assert by_id["1"].status is TaskStatus.FAILED
+    assert by_id["2"].status is TaskStatus.SKIPPED
+    # The independent task still ran and landed.
+    assert by_id["3"].status is TaskStatus.SUCCEEDED
+    assert (Path(result.worktree_path) / "3.txt").exists()
+
+
+def test_a_skipped_task_says_which_task_stranded_it(repo, harness):
+    harness["fail"].add("1")
+    result = _run(_plan(_task("1"), _task("2", ["1"])))
+
+    skipped = [e for e in result.events if isinstance(e, TaskSkipped)]
+    assert skipped and "task 1" in skipped[0].reason
+
+
+def test_a_run_where_everything_fails_is_not_a_success(repo, harness):
+    harness["fail"].update({"1", "2"})
+    result = _run(_plan(_task("1"), _task("2")))
+
+    assert not result.passed
+    assert result.outcome is RunOutcome.FAILED
+    assert "no task produced a verified change" in result.error
+
+
+def test_worker_progress_never_reaches_the_transcript(repo, harness):
+    """Actions are dock-only; scrollback holds facts, not ticks."""
+    result = _run(_plan(_task("1")))
+
+    assert any(isinstance(e, TaskAction) for e in result.events)
+    text = summarize(result)
+    assert "writing for 1" not in text
+
+
+def test_the_summary_names_the_worktree_and_how_to_land_it(repo, harness):
+    result = _run(_plan(_task("1")))
+
+    text = summarize(result)
+    assert "cascade done" in text
+    assert result.worktree_path in text
+
+
+def test_a_plan_larger_than_the_budget_is_refused_before_any_work(repo, harness):
+    plan = _plan(*[_task(str(i)) for i in range(1, 6)])
+
+    result = _run(plan, budget_tier="quick")  # quick allows 3
+
+    assert result.outcome is RunOutcome.BLOCKED
+    assert "larger budget" in result.error
+    assert harness["seen"] == {}  # nothing ran
+
+
+def test_a_red_base_blocks_the_run_with_a_reason(repo, harness, monkeypatch):
+    import cascade.swarm.cascade_run as mod
+
+    monkeypatch.setattr(mod, "_run_tests_in", lambda *a, **k: ("boom", 1))
+
+    result = _run(_plan(_task("1")))
+
+    assert result.outcome is RunOutcome.BLOCKED
+    assert "not green" in result.error
+
+
+def test_every_task_is_declared_before_anything_runs(repo, harness):
+    """The checklist must show the whole plan immediately, not grow row by row."""
+    from cascade.swarm.events import TaskDeclared, TaskStarted
+
+    result = _run(_plan(_task("1"), _task("2", ["1"])))
+
+    kinds = [type(e) for e in result.events]
+    last_declared = max(i for i, k in enumerate(kinds) if k is TaskDeclared)
+    first_started = min(i for i, k in enumerate(kinds) if k is TaskStarted)
+    assert last_declared < first_started
+
+
+def test_events_are_delivered_live_to_the_sink(repo, harness):
+    seen = []
+    _run(_plan(_task("1")), on_event=seen.append)
+
+    assert seen and type(seen[-1]).__name__ == "RunFinished"
+
+
+def test_a_failing_event_sink_does_not_take_the_run_down(repo, harness):
+    def broken(_event):
+        raise RuntimeError("the display exploded")
+
+    result = _run(_plan(_task("1")), on_event=broken)
+
+    assert result.passed, result.error
+
+
+def test_the_integration_worktree_survives_cleanup(repo, harness):
+    """The user has to be able to look at the work after the run ends."""
+    result = _run(_plan(_task("1")))
+
+    assert os.path.isdir(result.worktree_path)

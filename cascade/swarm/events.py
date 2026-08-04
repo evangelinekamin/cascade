@@ -1,0 +1,306 @@
+"""What a cascade run emits, and the two ways it is read.
+
+A run has to be legible twice over: as a live dashboard while it is going, and
+as a transcript afterwards. Those are not two data structures -- they are two
+projections of one ordered event list, the same discipline
+:mod:`cascade.transcript` uses for a turn's parts.
+
+The rule the projections encode, from ``docs/cascade-run-visualization.md``: an
+in-place region may only ever show *current state*, and anything that is a fact
+about the past must be appended. Get it backwards and the user scrolls up
+mid-run to find scrollback contradicting the screen, and stops trusting the
+display. So ``appended`` is a property of the event type itself rather than a
+decision made at each call site -- a last-action cannot be appended by accident,
+because the type says it is not history.
+
+Failures carry a structured reason rather than a status enum. "Retrying" without
+"why" is the fastest way to lose a user's trust, and a reason assembled by
+string formatting at the call site cannot be rendered differently later.
+"""
+
+from dataclasses import dataclass, field, replace
+from typing import Optional
+
+from .lifecycle import TaskStatus
+
+
+@dataclass(frozen=True)
+class RunEvent:
+    """One thing that happened during a run.
+
+    ``appended`` marks events that are facts about the past and therefore
+    belong in immutable scrollback. Events without it describe only the present
+    and belong exclusively to the live dock.
+    """
+
+    appended: bool = field(default=True, init=False)
+
+
+@dataclass(frozen=True)
+class TaskDeclared(RunEvent):
+    """The orchestrator has planned a task. Dependencies are task ids."""
+
+    task_id: str
+    description: str
+    depends_on: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TaskStarted(RunEvent):
+    task_id: str
+    model: str = ""
+
+
+@dataclass(frozen=True)
+class TaskAction(RunEvent):
+    """The task's most recent meaningful action -- a tool call or a file touched.
+
+    Never appended. Fifteen agents ticking status into the transcript is the
+    firehose; the same information in a dock row is a progress indicator. This
+    is also why it is the *last* action rather than a stream: nobody has ever
+    successfully read six interleaved agent streams.
+    """
+
+    appended: bool = field(default=False, init=False)
+    task_id: str = ""
+    action: str = ""
+
+
+@dataclass(frozen=True)
+class TaskFinished(RunEvent):
+    task_id: str
+    seconds: float = 0.0
+    diffstat: str = ""
+
+
+@dataclass(frozen=True)
+class TaskFailed(RunEvent):
+    """A structured failure. ``reason`` is required; a bare 'failed' is not one."""
+
+    task_id: str
+    reason: str
+    failing_tests: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TaskEscalated(RunEvent):
+    """A retry on a stronger model.
+
+    Appended, and deliberately loud: the bill just changed, which makes this a
+    product event rather than an implementation detail.
+    """
+
+    task_id: str
+    from_model: str
+    to_model: str
+    retry: int = 1
+    max_retries: int = 2
+
+
+@dataclass(frozen=True)
+class TaskSkipped(RunEvent):
+    """A task whose dependency failed, so it never ran."""
+
+    task_id: str
+    reason: str = "a dependency failed"
+
+
+@dataclass(frozen=True)
+class RunFinished(RunEvent):
+    """The permanent artifact: what happened, and the one command to land it."""
+
+    seconds: float = 0.0
+    diffstat: str = ""
+    verify_passed: int = 0
+    verify_total: int = 0
+    worktree: str = ""
+    land_command: str = ""
+    error: str = ""
+
+
+# -- the live projection ----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TaskView:
+    """One checklist row's current state."""
+
+    task_id: str
+    description: str
+    depends_on: tuple[str, ...] = ()
+    status: TaskStatus = TaskStatus.PENDING
+    model: str = ""
+    action: str = ""
+    seconds: float = 0.0
+    reason: str = ""
+    retries: int = 0
+
+    @property
+    def glyph(self) -> str:
+        return {
+            TaskStatus.SUCCEEDED: "✓",
+            TaskStatus.RUNNING: "▸",
+            TaskStatus.FAILED: "!",
+            TaskStatus.SKIPPED: "·",
+        }.get(self.status, "◌")
+
+
+@dataclass(frozen=True)
+class RunView:
+    """Everything the dock needs, folded from the events so far."""
+
+    tasks: tuple[TaskView, ...] = ()
+    retries: int = 0
+    finished: Optional[RunFinished] = None
+
+    @property
+    def done(self) -> int:
+        return sum(
+            1 for t in self.tasks
+            if t.status in (TaskStatus.SUCCEEDED, TaskStatus.FAILED, TaskStatus.SKIPPED)
+        )
+
+    @property
+    def running(self) -> tuple[TaskView, ...]:
+        return tuple(t for t in self.tasks if t.status is TaskStatus.RUNNING)
+
+    @property
+    def failed(self) -> tuple[TaskView, ...]:
+        return tuple(t for t in self.tasks if t.status is TaskStatus.FAILED)
+
+
+def fold(events: "list[RunEvent] | tuple[RunEvent, ...]") -> RunView:
+    """Collapse the event list into the run's current state.
+
+    Declaration order is preserved: the checklist must not reorder itself as
+    tasks complete, or the user loses the row they were reading.
+    """
+    order: list[str] = []
+    tasks: dict[str, TaskView] = {}
+    retries = 0
+    finished: Optional[RunFinished] = None
+
+    def edit(task_id: str, **changes) -> None:
+        if task_id in tasks:
+            tasks[task_id] = replace(tasks[task_id], **changes)
+
+    for event in events:
+        if isinstance(event, TaskDeclared):
+            if event.task_id not in tasks:
+                order.append(event.task_id)
+            tasks[event.task_id] = TaskView(
+                task_id=event.task_id,
+                description=event.description,
+                depends_on=event.depends_on,
+            )
+        elif isinstance(event, TaskStarted):
+            edit(event.task_id, status=TaskStatus.RUNNING, model=event.model)
+        elif isinstance(event, TaskAction):
+            edit(event.task_id, action=event.action)
+        elif isinstance(event, TaskFinished):
+            edit(
+                event.task_id,
+                status=TaskStatus.SUCCEEDED,
+                seconds=event.seconds,
+                action="",
+            )
+        elif isinstance(event, TaskFailed):
+            edit(event.task_id, status=TaskStatus.FAILED, reason=event.reason, action="")
+        elif isinstance(event, TaskSkipped):
+            edit(event.task_id, status=TaskStatus.SKIPPED, reason=event.reason)
+        elif isinstance(event, TaskEscalated):
+            retries += 1
+            current = tasks.get(event.task_id)
+            edit(
+                event.task_id,
+                model=event.to_model,
+                retries=(current.retries + 1) if current else 1,
+                status=TaskStatus.RUNNING,
+            )
+        elif isinstance(event, RunFinished):
+            finished = event
+
+    return RunView(
+        tasks=tuple(tasks[task_id] for task_id in order),
+        retries=retries,
+        finished=finished,
+    )
+
+
+# -- the transcript projection ----------------------------------------------
+
+
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}" + ("" if count == 1 else "s")
+
+
+def transcript_lines(
+    events: "list[RunEvent] | tuple[RunEvent, ...]",
+) -> list[str]:
+    """The immutable history: one entry per fact, in the order it happened.
+
+    Only events marked ``appended`` reach here, so a last-action can never leak
+    into scrollback no matter what a caller does.
+    """
+    view = fold(events)
+    described = {t.task_id: t for t in view.tasks}
+    numbers = {t.task_id: i for i, t in enumerate(view.tasks, 1)}
+    lines: list[str] = []
+
+    for event in events:
+        if not event.appended:
+            continue
+        if isinstance(event, TaskFinished):
+            task = described.get(event.task_id)
+            label = task.description if task else event.task_id
+            stat = f"  {event.diffstat}" if event.diffstat else ""
+            lines.append(
+                f"✓ {numbers.get(event.task_id, 0)}. {label}  ({event.seconds:.0f}s){stat}"
+            )
+        elif isinstance(event, TaskFailed):
+            task = described.get(event.task_id)
+            label = task.description if task else event.task_id
+            lines.append(f"! {numbers.get(event.task_id, 0)}. {label} — {event.reason}")
+            for name in event.failing_tests[:3]:
+                lines.append(f"    └─ {name}")
+        elif isinstance(event, TaskEscalated):
+            lines.append(
+                f"    └─ escalating: {event.from_model} → {event.to_model}, "
+                f"retry {event.retry}/{event.max_retries}"
+            )
+        elif isinstance(event, TaskSkipped):
+            task = described.get(event.task_id)
+            label = task.description if task else event.task_id
+            lines.append(f"· {numbers.get(event.task_id, 0)}. {label} — {event.reason}")
+        elif isinstance(event, RunFinished):
+            lines.extend(_finish_lines(event, view))
+    return lines
+
+
+def _finish_lines(event: RunFinished, view: RunView) -> list[str]:
+    """The summary block: successes collapse, failures stay expanded.
+
+    Collapsing a failed task into '1 failed' hides exactly what the user needs
+    next, and the summary has to survive them stepping away for coffee.
+    """
+    succeeded = sum(1 for t in view.tasks if t.status is TaskStatus.SUCCEEDED)
+    skipped = sum(1 for t in view.tasks if t.status is TaskStatus.SKIPPED)
+    head = (
+        f"── cascade done ── {event.seconds:.0f}s · "
+        f"{_plural(len(view.tasks), 'task')} · {_plural(view.retries, 'retry')}"
+    )
+    counts = f"✓ {succeeded}   ✗ {len(view.failed)} failed   · {skipped} skipped"
+    lines = [head, counts]
+    if event.diffstat:
+        lines.append(f"changed: {event.diffstat}")
+    if event.verify_total:
+        lines.append(f"verify: {event.verify_passed}/{event.verify_total} pass")
+    for task in view.failed:
+        lines.append(f"  ! {task.description} — {task.reason or 'no reason recorded'}")
+    if event.worktree:
+        lines.append(f"worktree: {event.worktree}")
+    if event.land_command:
+        lines.append(f"land: {event.land_command}")
+    if event.error:
+        lines.append(f"error: {event.error}")
+    return lines
