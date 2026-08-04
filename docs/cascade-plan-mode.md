@@ -1,6 +1,8 @@
 # Plan-then-launch for `/cascade`
 
-Design for the interactive planning phase. Not yet built.
+**Built.** `cascade/swarm/plan_session.py`, wired through
+`MainScreen._cascade_planning_turn`. This document records the design and what
+changed while implementing it.
 
 ## What Eve asked for
 
@@ -59,6 +61,22 @@ that needs no discussion).
 
 Keep `run_recon` either way -- it stays the cheaper option when nobody is
 watching, and it is already tested.
+
+## What changed while building it
+
+**Recon dissolved on this route, as predicted.** The orchestrator spends the
+whole planning conversation reading the repository with the same read-only
+tools, so a separate scouting pass would pay twice for what it already knows.
+`run_recon` is kept for the unattended path and is still tested.
+
+**No new mode state was needed.** The conversation and the launch happen in one
+turn: `_cascade_worker` runs the planning turn, and either closes the turn as an
+ordinary answer or falls straight through into the run. A PLANNING/EXECUTING
+flag would have been a second source of truth for something `session.launched`
+already answers.
+
+**The plan block is persisted with the summary**, so `/resume` replays a turn
+whose halves match what was shown.
 
 ## Implementation notes
 
