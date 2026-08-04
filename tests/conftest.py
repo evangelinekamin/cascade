@@ -23,3 +23,21 @@ def _no_openrouter_meta_fetch(request):
         yield
     finally:
         _openrouter._META_ENABLED = previous
+
+
+@pytest.fixture(autouse=True)
+def _isolated_worktree_cache(tmp_path_factory, monkeypatch):
+    """Keep test worktrees out of the user's real cache.
+
+    WorktreeManager mkdtemps under ~/.cache/cascade/worktrees, and
+    ``cleanup(keep_provider=...)`` deliberately preserves the kept worktree --
+    correct in production, where the user is told to go and look at it, and a
+    slow leak in a test suite that creates one per run. Roughly 900 stale
+    directories had accumulated there before this fixture existed.
+
+    CASCADE_WORKTREE_ROOT is the supported override, so pointing it at a
+    per-session tmp dir fixes every lane at once rather than each test tidying
+    up after itself.
+    """
+    root = tmp_path_factory.mktemp("worktree-cache")
+    monkeypatch.setenv("CASCADE_WORKTREE_ROOT", str(root))
