@@ -66,6 +66,25 @@ class ReconReport:
         )
 
 
+def _relative(target: str, root: str) -> str:
+    """Shorten an absolute path against the repo root for display.
+
+    The dock line is one row wide; an absolute path spends most of it on a
+    prefix identical for every line, which is the part carrying no information.
+    """
+    import os
+
+    if not target:
+        return ""
+    try:
+        base = os.path.abspath(root or ".")
+        if os.path.isabs(target) and os.path.commonpath([base, target]) == base:
+            return os.path.relpath(target, base)
+    except (ValueError, OSError):
+        pass
+    return target
+
+
 def _bound(text: str, cap: int = FINDINGS_CAP) -> str:
     """Keep the head: a scout front-loads what it found."""
     body = (text or "").strip()
@@ -111,8 +130,9 @@ def run_recon(
         args = getattr(event, "tool_input", None) or {}
         target = ""
         if isinstance(args, dict):
-            target = str(
-                args.get("path") or args.get("pattern") or args.get("query") or ""
+            target = _relative(
+                str(args.get("path") or args.get("pattern") or args.get("query") or ""),
+                root,
             )
         # Sub-activity, not a spinner: a bare "reading the repository" for ninety
         # seconds reads as a hang and gets cancelled at forty-five.

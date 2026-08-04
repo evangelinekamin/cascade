@@ -151,3 +151,38 @@ def test_rounds_are_reported(tmp_path, rounds):
     )
 
     assert report.rounds == rounds
+
+
+def test_activity_paths_are_shown_relative_to_the_repo(tmp_path):
+    """The dock line is one row; an identical absolute prefix wastes most of it."""
+    import os
+
+    class _Absolute(_Provider):
+        def ask_with_tools(self, messages, tools, system=None, max_rounds=5, **kwargs):
+            on_tool_event = kwargs.get("on_tool_event")
+            on_tool_event(ToolEvent(
+                kind="tool_start", tool_name="read_file", round_num=1, max_rounds=5,
+                tool_input={"path": os.path.join(str(tmp_path), "pkg", "mod.py")},
+            ))
+            return "notes", []
+
+    seen = []
+    run_recon(_Absolute(), "x", root=str(tmp_path), on_action=seen.append)
+
+    assert seen == [os.path.join("read_file pkg", "mod.py")]
+
+
+def test_a_path_outside_the_repo_is_left_alone(tmp_path):
+    """Shortening it against an unrelated root would be a lie, not a shortening."""
+    class _Outside(_Provider):
+        def ask_with_tools(self, messages, tools, system=None, max_rounds=5, **kwargs):
+            kwargs["on_tool_event"](ToolEvent(
+                kind="tool_start", tool_name="read_file", round_num=1, max_rounds=5,
+                tool_input={"path": "/etc/hosts"},
+            ))
+            return "notes", []
+
+    seen = []
+    run_recon(_Outside(), "x", root=str(tmp_path), on_action=seen.append)
+
+    assert seen == ["read_file /etc/hosts"]

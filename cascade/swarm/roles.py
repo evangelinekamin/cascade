@@ -32,10 +32,17 @@ ROLE_MODES: dict[str, str] = {
 }
 
 # What each role is for, in the user's terms rather than ours.
+#
+# Note what the verifier is NOT: the project's checks are run by the harness, not
+# by a model, so calling it "the model that runs the tests" would be a
+# comfortable description of something that never happens. What it actually does
+# is take over a task the worker could not get green -- which is also why it
+# wants to be a different model family from the worker. A second opinion from
+# the same family tends to make the same mistake twice.
 ROLE_PURPOSE: dict[str, str] = {
     ORCHESTRATOR: "breaks the request into tasks and orders them",
     WORKER: "does the work, one task at a time, in its own worktree",
-    VERIFIER: "runs the project's checks against each result",
+    VERIFIER: "takes over a task the worker could not get past the tests",
     RECON: "reads the repository before planning starts",
 }
 
