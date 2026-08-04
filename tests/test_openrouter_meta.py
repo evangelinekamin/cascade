@@ -247,3 +247,52 @@ def test_metadata_is_not_re_fetched_for_the_same_model():
         prov._apply_meta()
         prov._apply_meta()
     assert fetch.call_count == 1
+
+
+def test_a_narrow_host_cannot_cap_the_window_for_every_other_host():
+    """The real GLM 5.2 shape: three 1M hosts and one that serves 96k.
+
+    Taking the window as the min across the pinned set let AkashML's 96,890
+    drag GLM's usable window down from 1,024,000 -- a 10x cut -- so compaction
+    fired roughly ten times earlier than the serving host required and turns
+    lost context that was never close to the real limit. A host that cannot
+    hold what the leader holds is a bad fallback, not a reason to shrink
+    everyone.
+    """
+    eps = [
+        _ep("StreamLake", 1_024_000, "fp8", price=0.0000005824, cache_read=0.00000010816),
+        _ep("Novita", 1_048_576, "fp8", price=0.0000005838, cache_read=0.00000010842),
+        _ep("Decart", 1_048_576, "fp4", price=0.0000006, cache_read=0.0000001),
+        _ep("AkashML", 96_890, "fp8", price=0.00000077, cache_read=0.000000143),
+    ]
+    meta = _analyze(eps)
+
+    assert meta.effective_context == 1_024_000
+    assert "AkashML" not in meta.recommended_order
+    # The hosts that can actually serve the window are all still routable.
+    assert set(meta.recommended_order) == {"StreamLake", "Novita", "Decart"}
+
+
+def test_the_leading_host_is_never_dropped_by_the_context_floor():
+    """Whatever the leader serves defines the window, so it always survives."""
+    eps = [
+        _ep("Cheap", 64_000, "unknown", price=0.0000001, cache_read=0.00000001),
+        _ep("Roomy", 1_000_000, "unknown", price=0.001, cache_read=0.001),
+    ]
+    meta = _analyze(eps)
+
+    assert meta.recommended_order[0] == "Cheap"
+    assert meta.effective_context == 64_000
+
+
+def test_comparable_windows_are_all_retained():
+    """The floor targets outliers, not ordinary variation between hosts."""
+    eps = [
+        _ep("A", 200_000, "unknown", price=0.0000001, cache_read=0.00000001),
+        _ep("B", 163_840, "unknown", price=0.0000002, cache_read=0.00000002),
+        _ep("C", 131_072, "unknown", price=0.0000003, cache_read=0.00000003),
+    ]
+    meta = _analyze(eps)
+
+    assert set(meta.recommended_order) == {"A", "B", "C"}
+    assert meta.effective_context == 131_072

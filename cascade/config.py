@@ -243,10 +243,10 @@ class ConfigManager:
                     "require_parameters": True,
                 },
                 "provider_preferences": {
-                    # Cerebras is selected through OpenRouter, not configured as
-                    # a separate Cascade provider. Other hosts may take over when
-                    # it is unavailable, but only if they support required params.
-                    "order": ["cerebras"],
+                    # No `order` here on purpose: it would be dead config.
+                    # _prefs_for resolves the host order per request from live
+                    # endpoint metadata, ranked on cache-read price, quantization
+                    # and throughput, so anything pinned here is overwritten.
                     "allow_fallbacks": True,
                     "require_parameters": True,
                 },

@@ -66,6 +66,17 @@ _EPS = 1e-12
 # the set the conservative context window is taken across).
 _ORDER_LIMIT = 6
 
+# Smallest share of the leading host's window a fallback may serve and still be
+# pinned. Taking the window as the min across the pinned set is the right
+# instinct -- a request can fall back, and a window wider than the serving host
+# is a hard failure -- but without a floor one narrow host silently caps every
+# other. GLM 5.2 is served at 1,024,000 by its leaders and at 96,890 by AkashML,
+# which ranked 4th: the window came out 96,890 and compaction fired ~10x earlier
+# than any host required, discarding context that was nowhere near a real limit.
+# A host that cannot hold what the leader holds is a bad fallback, not a reason
+# to shrink everyone.
+_CONTEXT_FLOOR = 0.5
+
 _DEFAULT_BASE = "https://openrouter.ai/api/v1"
 _cache: dict[str, "ModelMeta | None"] = {}
 
@@ -203,7 +214,12 @@ def _analyze(endpoints: list[Endpoint], *, prefer_unquantized: bool = True) -> M
         ),
         reverse=True,
     )
-    top = ranked[:_ORDER_LIMIT]
+    # The leader is where traffic (and therefore the prompt cache) actually
+    # lands, so it defines the window; anything pinned behind it must be able
+    # to hold that window, or falling back would mean silently compacting to
+    # fit the narrowest host we listed. The leader always clears its own floor.
+    floor = ranked[0].context_length * _CONTEXT_FLOOR
+    top = [e for e in ranked if e.context_length >= floor][:_ORDER_LIMIT]
     effective = min(e.context_length for e in top)
     order = tuple(dict.fromkeys(e.provider_name for e in top if e.provider_name))
     supports_temperature = any(e.supports_temperature for e in pool)

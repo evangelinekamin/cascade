@@ -444,7 +444,10 @@ def test_permission_config_accepts_yolo_and_sanitizes_reviewer():
         }
 
 
-def test_orchestration_defaults_use_cerebras_through_openrouter():
+def test_orchestration_defaults_route_through_openrouter():
+    """Models come from cascade/models.py; restating them here just rots."""
+    from cascade.models import FAST_MODELS, RECON_MODEL, ROUTER_MODEL
+
     with tempfile.TemporaryDirectory() as tmpdir:
         manager = ConfigManager(str(Path(tmpdir) / "config.yaml"))
 
@@ -453,17 +456,18 @@ def test_orchestration_defaults_use_cerebras_through_openrouter():
         assert cfg["enabled"] is True
         assert cfg["modes"] == ["design", "plan", "build", "test"]
         assert cfg["router_provider"] == "openrouter"
-        assert cfg["router_model"] == "openai/gpt-oss-120b"
+        assert cfg["router_model"] == ROUTER_MODEL
         assert cfg["recon_provider"] == "openrouter"
-        assert cfg["recon_model"] == "openai/gpt-oss-120b"
+        assert cfg["recon_model"] == RECON_MODEL
         assert cfg["fast_provider"] == "openrouter"
-        assert cfg["fast_model"] == "stepfun/step-3.7-flash"
+        assert cfg["fast_model"] == FAST_MODELS["openrouter"]
         assert cfg["fast_provider_preferences"] == {
             "allow_fallbacks": True,
             "require_parameters": True,
         }
+        # No pinned `order`: _prefs_for computes it per request from live
+        # endpoint metadata, so anything set here would be silently overwritten.
         assert cfg["provider_preferences"] == {
-            "order": ["cerebras"],
             "allow_fallbacks": True,
             "require_parameters": True,
         }

@@ -63,5 +63,18 @@ MODE_BINDINGS: dict[str, dict[str, str]] = {
 }
 
 # Orchestration lanes: the per-prompt route classifier and the recon scout.
-ROUTER_MODEL = "openai/gpt-oss-120b"
-RECON_MODEL = "openai/gpt-oss-120b"
+# Two knobs, not one -- the workloads only look alike. The router makes a single
+# non-streaming call with no tools and a ~600-token input, so it needs
+# `structured_outputs` and low tail latency and costs nothing whatever it runs.
+# Recon drives a read-only tool loop for up to `recon_max_rounds`, re-sending a
+# growing transcript each round, so it needs `tools`, a real usable window, and
+# a cheap cache read.
+#
+# Both were `openai/gpt-oss-120b`, which measured badly at each: 71% router
+# accuracy with 8/47 misroutes across capability classes, and 38% recon
+# completion over 39 trials. Its recon failure is an empty stop -- valid tool
+# calls, then `finish_reason: stop` with null content -- reproduced outside
+# Cascade on all six hosts and at three temperatures, so it is the model, not
+# our loop.
+ROUTER_MODEL = "openai/gpt-5.6-luna-pro"
+RECON_MODEL = "openai/gpt-5.6-luna-pro"
