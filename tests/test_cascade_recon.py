@@ -1,9 +1,8 @@
 """Scouting the repository before the orchestrator plans against it."""
 
-from unittest.mock import MagicMock
-
 import pytest
 
+from cascade.providers.base import ToolEvent
 from cascade.swarm.recon import FINDINGS_CAP, ReconReport, recon_system, run_recon
 
 
@@ -28,10 +27,14 @@ class _Provider:
         self.seen_rounds = max_rounds
         on_tool_event = kwargs.get("on_tool_event")
         if on_tool_event:
-            event = MagicMock()
-            event.tool = "read_file"
-            event.tool_input = {"path": "cascade/app.py"}
-            on_tool_event(event)
+            # The real ToolEvent, not a stand-in: a mock answers to whatever
+            # attribute the code asks for, so it would happily confirm a wrong
+            # field name. It did -- the field is tool_name, not tool.
+            for kind in ("tool_start", "tool_done"):
+                on_tool_event(ToolEvent(
+                    kind=kind, tool_name="read_file", round_num=1, max_rounds=5,
+                    tool_input={"path": "cascade/app.py"},
+                ))
         return self._response, [{}] * self._rounds
 
 
@@ -94,8 +97,17 @@ def test_tool_calls_are_reported_as_sub_activity(tmp_path):
         _Provider(), "add a flag", root=str(tmp_path), on_action=seen.append,
     )
 
-    assert seen
-    assert "read_file" in seen[0] and "cascade/app.py" in seen[0]
+    assert seen == ["read_file cascade/app.py"]
+
+
+def test_only_the_start_of_a_tool_call_is_reported(tmp_path):
+    """Reporting the echo too makes the line flicker between call and result."""
+    seen = []
+    run_recon(
+        _Provider(), "add a flag", root=str(tmp_path), on_action=seen.append,
+    )
+
+    assert len(seen) == 1  # one call fired tool_start AND tool_done
 
 
 def test_the_round_budget_is_honoured(tmp_path):

@@ -235,3 +235,34 @@ def test_the_integration_worktree_survives_cleanup(repo, harness):
     result = _run(_plan(_task("1")))
 
     assert os.path.isdir(result.worktree_path)
+
+
+def test_a_budget_halt_strands_every_later_wave_not_just_this_one(repo, harness, monkeypatch):
+    """A task the run never reached must not read as still queued."""
+    import cascade.swarm.cascade_run as mod
+    from cascade.swarm.events import fold
+
+    # Exhaust the budget as soon as the first task credits any cost.
+    real = mod.run_verified_task
+
+    def spendy(provider, worktree_path, task, test_cmd, **kwargs):
+        on_cost = kwargs.get("on_cost")
+        if on_cost:
+            on_cost(1000.0)
+        return real(provider, worktree_path, task, test_cmd, **kwargs)
+
+    monkeypatch.setattr(mod, "run_verified_task", spendy)
+
+    result = _run(
+        _plan(_task("1"), _task("2", ["1"]), _task("3", ["2"])),
+        budget_tier="quick",
+    )
+
+    view = fold(result.events)
+    by_id = {t.task_id: t for t in view.tasks}
+    assert by_id["1"].status is TaskStatus.SUCCEEDED
+    # Both later waves are stranded, and both say why.
+    for task_id in ("2", "3"):
+        assert by_id[task_id].status is TaskStatus.SKIPPED
+        assert "budget" in by_id[task_id].reason
+    assert all(t.status is not TaskStatus.PENDING for t in view.tasks)

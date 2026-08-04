@@ -250,3 +250,19 @@ def test_a_stand_in_state_object_never_triggers_a_run(monkeypatch):
         active_app.reset(token)
 
     screen._cascade_worker.assert_not_called()
+
+
+def test_a_slash_command_still_works_while_cascade_is_on(monkeypatch):
+    """Not least /cascade itself: the expensive mode must be exitable."""
+    from unittest.mock import MagicMock
+
+    screen, app, _active_app = _dispatch_screen(monkeypatch, cascade_on=True)
+    screen._cmd_handler = MagicMock()
+    screen._cmd_handler.is_command.return_value = True
+    screen._provider_worker = MagicMock()
+
+    screen._dispatch_prompt("/cascade")
+
+    screen._cmd_handler.handle.assert_called_once_with("/cascade")
+    screen._provider_worker.assert_not_called()
+    screen._cascade_worker.assert_not_called()

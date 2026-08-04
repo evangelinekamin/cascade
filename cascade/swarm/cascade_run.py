@@ -204,7 +204,24 @@ def run_cascade(
         if run_context is not None:
             run_context.set_worktree(integration_path)
 
-        for wave_index, wave in enumerate(plan.waves(), start=1):
+        waves = plan.waves()
+
+        def strand_from(index: int, reason: str) -> None:
+            """Mark every task from wave *index* onward as skipped, with a reason.
+
+            A task the run never reached must not sit at pending in the summary:
+            the user would read it as still queued rather than as abandoned.
+            """
+            for later in waves[index:]:
+                for task in later:
+                    if task.id in skipped_ids or task.id in failed_ids:
+                        continue
+                    if any(o.task.id == task.id for o in outcomes):
+                        continue
+                    skipped_ids.add(task.id)
+                    emit(TaskSkipped(task_id=task.id, reason=reason))
+
+        for wave_index, wave in enumerate(waves, start=1):
             if cancel_token is not None:
                 cancel_token.checkpoint()
 
@@ -212,9 +229,7 @@ def run_cascade(
             if not runnable:
                 continue
             if spend.exhausted:
-                for task in runnable:
-                    skipped_ids.add(task.id)
-                    emit(TaskSkipped(task_id=task.id, reason=spend.stop_reason()))
+                strand_from(wave_index - 1, spend.stop_reason())
                 break
 
             # Each task in this wave starts from everything the run has verified

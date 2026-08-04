@@ -103,7 +103,11 @@ def run_recon(
     def tool_event(event) -> None:
         if on_action is None:
             return
-        name = getattr(event, "tool", "") or getattr(event, "name", "")
+        # Only the start: tool_start and tool_done both fire for every call, and
+        # reporting both makes the line flicker between a call and its echo.
+        if getattr(event, "kind", "") != "tool_start":
+            return
+        name = getattr(event, "tool_name", "")
         args = getattr(event, "tool_input", None) or {}
         target = ""
         if isinstance(args, dict):
@@ -112,7 +116,9 @@ def run_recon(
             )
         # Sub-activity, not a spinner: a bare "reading the repository" for ninety
         # seconds reads as a hang and gets cancelled at forty-five.
-        on_action(f"{name} {target}".strip()[:80])
+        line = f"{name} {target}".strip()[:80]
+        if line:
+            on_action(line)
 
     request = f"{context}\n\nRequest:\n{objective}" if context else objective
     try:
