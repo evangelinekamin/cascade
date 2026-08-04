@@ -169,3 +169,28 @@ The executor must emit, as distinct events rather than as prose:
 Cascade's `run_context.declare_task` / `task_status` already carry part of this
 shape. The gap is that last-action is a distinct channel from status, and that
 failure needs a structured reason rather than a status enum.
+
+## As built
+
+Implemented in `cascade/swarm/events.py` and `cascade/widgets/cascade_panel.py`.
+
+Two things changed from the sketch above, both from building it:
+
+**Whether an event is history is a property of its type, not of the call site.**
+`RunEvent.appended` is a class-level field; `TaskAction` and `RunPhase` set it
+to `False`. `transcript_lines` filters on it, so a last-action cannot leak into
+scrollback no matter what a caller does. Leaving that to discipline at each
+emit site would have held right up until the first tired addition.
+
+**A phase event was needed that the sketch did not anticipate.** Scouting and
+decomposition take tens of seconds *before any task exists*, so the checklist is
+empty for the part of the run most likely to be cancelled -- which is exactly the
+"spinner-only long phases" anti-pattern listed above, arrived at from the other
+direction. `RunPhase` carries a phase name and its current sub-activity, renders
+in place of the checklist while it is empty, and yields the row as soon as tasks
+are declared.
+
+Everything else landed as described: flat numbered checklist, dependencies as a
+`needs 2, 5` suffix, no progress percentages, failures expanded in the summary
+while successes collapse, and the dock vanishing at the end so nothing in
+scrollback looks like it is still running.
