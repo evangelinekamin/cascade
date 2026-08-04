@@ -13,6 +13,7 @@ import httpx
 
 from .base import ToolEvent, ToolEventCallback
 from .model_settings import settings_for
+from ._anthropic_cache import apply_cache_breakpoints
 from .usage import Usage
 from ..tools.permissions import PermissionAbort
 from ..swarm.lifecycle import RunCancelled
@@ -686,6 +687,10 @@ def openai_ask_with_tools(
         # warm across the tool loop's growing rounds (OpenRouter sticky sessions).
         if session_id:
             payload["session_id"] = session_id
+        # Anthropic caches only the prefix ending at an explicit marker, so a
+        # claude-* model reached through this OpenAI-shaped lane pays full price
+        # every round without one. A no-op for every other family.
+        payload = apply_cache_breakpoints(payload)
 
         try:
             data = _post_with_retry(
@@ -1109,6 +1114,7 @@ def _wrap_up(
         payload["provider"] = provider_preferences
     if session_id:
         payload["session_id"] = session_id
+    payload = apply_cache_breakpoints(payload)
     try:
         data = _post_with_retry(
             client, url, payload, headers, check_cancelled, None,

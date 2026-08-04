@@ -4,6 +4,7 @@ import hashlib
 import json
 from typing import Optional, Iterator, TYPE_CHECKING
 import httpx
+from ._anthropic_cache import apply_cache_breakpoints
 from .base import BaseProvider, ProviderConfig, Message, ToolEventCallback
 from .registry import register_provider
 from ._openai_tools import openai_ask_with_tools, _http_error_text
@@ -193,6 +194,9 @@ class OpenRouterProvider(BaseProvider):
         session_id = self._session_key(system, messages)
         if session_id:
             payload["session_id"] = session_id
+        # Anthropic caches only the prefix ending at an explicit marker; without
+        # one a claude-* model on this lane pays full input price every turn.
+        payload = apply_cache_breakpoints(payload)
 
         with self.client.stream(
             "POST", url, json=payload, headers=self._headers()
