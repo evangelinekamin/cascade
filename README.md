@@ -27,15 +27,44 @@ provider. Ordinary prompts are automatically classified in every mode:
 - dependent changes use a sequential verified pipeline; and
 - genuinely independent, disjoint changes may fan out and merge in parallel.
 
-The default control/recon lane is `openai/gpt-oss-120b` through OpenRouter,
-preferring the `cerebras` endpoint and requiring support for every requested
-parameter. Tiny, low-blast-radius solves may start on
-`stepfun/step-3.7-flash`, then escalate to the selected frontier provider if the
-verification gate fails. These defaults only activate when OpenRouter is
-configured; otherwise Cascade falls back to conservative local routing.
+The control and recon lanes both run `openai/gpt-5.6-luna-pro` through
+OpenRouter, requiring support for every requested parameter. They are two
+settings rather than one because the workloads are opposite: the router makes a
+single non-streaming call with no tools, while recon drives a read-only tool loop
+over a growing transcript. Host order is not pinned — it is computed per request
+from live endpoint metadata, ranked on cache-read price, quantization, and
+throughput. Tiny, low-blast-radius solves may start on `stepfun/step-3.7-flash`,
+then escalate to the selected frontier provider if the verification gate fails.
+These defaults only activate when OpenRouter is configured; otherwise Cascade
+falls back to conservative local routing.
+
+### Cascade mode
+
+`/cascade` toggles a mode in which every prompt becomes an orchestrated run
+rather than a chat turn. It is manual and explicit: a run costs several times a
+normal turn, so entering one is your decision, never inferred from the prompt.
+
+A run scouts the repository, decomposes the request into a task graph, and
+executes it in waves. Tasks with no unmet dependency run concurrently in
+isolated worktrees; when a wave lands, its verified work becomes the base the
+next wave starts from, so a task can build on one it depends on. A failure
+strands only its dependents — independent work keeps going.
+
+The roles reuse the models you have already tuned, so there is no second set of
+settings to keep in sync: `plan` orchestrates, `build` does the work, and `test`
+takes over a task the worker could not get past the tests. Only recon is chosen
+for you, because which model reads a repository faithfully is measurable rather
+than a matter of taste.
+
+While a run is live a checklist sits above the composer showing each task, what
+it is waiting on, and the last action of every running worker. Completed tasks,
+failures with their reasons, and escalations are appended to the transcript as
+they happen; the checklist disappears when the run ends, leaving the summary and
+the command to land the work.
 
 The everyday slash surface is intentionally small: `/status`, `/model`, `/mode`,
-`/context`, `/history`, `/resume`, `/export`, `/doctor`, `/apply`, and `/help`.
+`/cascade`, `/context`, `/history`, `/resume`, `/export`, `/doctor`, `/apply`,
+and `/help`.
 Commands such as `/solve`, `/pipeline`, and `/fanout` remain available as
 explicit overrides/debug controls, but normal use should not require remembering
 them. `/help` shows everyday controls; `/help all` shows the complete registry.
@@ -69,13 +98,14 @@ orchestration:
   enabled: true
   modes: [design, plan, build, test]
   router_provider: openrouter
-  router_model: openai/gpt-oss-120b
+  router_model: openai/gpt-5.6-luna-pro
   recon_provider: openrouter
-  recon_model: openai/gpt-oss-120b
+  recon_model: openai/gpt-5.6-luna-pro
   fast_provider: openrouter
   fast_model: stepfun/step-3.7-flash
   provider_preferences:
-    order: [cerebras]
+    # No `order`: host ranking is computed per request from live endpoint
+    # metadata, so anything pinned here would be overwritten.
     allow_fallbacks: true
     require_parameters: true
     # Optional privacy filters; stricter filters can reduce endpoint availability.
