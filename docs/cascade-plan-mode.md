@@ -80,11 +80,9 @@ whose halves match what was shown.
 
 ## Implementation notes
 
-- `state.cascade_mode` becomes a small enum or gains
-  `state.cascade_planning: bool`; the dispatch intercept in `main.py` routes to
-  the planning conversation instead of `_cascade_worker`.
-- The planning conversation needs its own history so the run can reference it,
-  and so `/resume` replays it. It is an ordinary turn -- persist it the usual way.
+- ~~`state.cascade_mode` becomes an enum~~ -- not needed; see above.
+- The planning conversation is persisted as an ordinary turn, so `/resume`
+  replays it.
 - `launch_cascade`'s handler should return the plan to the loop rather than
   executing inline, so the tool loop terminates cleanly before the run starts.
 - The composer strip already reads `cascade`; consider a second indicator for
