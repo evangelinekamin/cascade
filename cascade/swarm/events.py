@@ -257,6 +257,18 @@ def _plural(count: int, noun: str) -> str:
     return f"{count} {noun}" + ("" if count == 1 else "s")
 
 
+def duration(seconds: float) -> str:
+    """Seconds while that reads naturally, minutes once it does not.
+
+    "41s" is immediately legible; "277s" makes the reader do arithmetic to find
+    out a run took four and a half minutes.
+    """
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}s"
+    return f"{total // 60}:{total % 60:02d}"
+
+
 def transcript_lines(
     events: "list[RunEvent] | tuple[RunEvent, ...]",
 ) -> list[str]:
@@ -278,7 +290,8 @@ def transcript_lines(
             label = task.description if task else event.task_id
             stat = f"  {event.diffstat}" if event.diffstat else ""
             lines.append(
-                f"✓ {numbers.get(event.task_id, 0)}. {label}  ({event.seconds:.0f}s){stat}"
+                f"✓ {numbers.get(event.task_id, 0)}. {label}  "
+                f"({duration(event.seconds)}){stat}"
             )
         elif isinstance(event, TaskFailed):
             task = described.get(event.task_id)
@@ -309,7 +322,7 @@ def _finish_lines(event: RunFinished, view: RunView) -> list[str]:
     succeeded = sum(1 for t in view.tasks if t.status is TaskStatus.SUCCEEDED)
     skipped = sum(1 for t in view.tasks if t.status is TaskStatus.SKIPPED)
     head = (
-        f"── cascade done ── {event.seconds:.0f}s · "
+        f"── cascade done ── {duration(event.seconds)} · "
         f"{_plural(len(view.tasks), 'task')} · {_plural(view.retries, 'retry')}"
     )
     counts = f"✓ {succeeded}   ✗ {len(view.failed)} failed   · {skipped} skipped"

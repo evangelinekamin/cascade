@@ -208,3 +208,21 @@ def test_the_phase_persists_once_tasks_are_declared():
     ]
 
     assert fold(events).phase == "planning"
+
+
+def test_durations_read_as_seconds_until_they_should_not():
+    """'277s' makes the reader do arithmetic to learn a run took four minutes."""
+    from cascade.swarm.events import duration
+
+    assert duration(0) == "0s"
+    assert duration(41) == "41s"
+    assert duration(59) == "59s"
+    assert duration(60) == "1:00"
+    assert duration(277) == "4:37"
+    assert duration(-5) == "0s"
+
+
+def test_the_summary_uses_a_readable_duration():
+    events = [RunFinished(seconds=277)]
+
+    assert "4:37" in transcript_lines(events)[0]
