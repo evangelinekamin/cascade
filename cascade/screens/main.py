@@ -898,8 +898,9 @@ class MainScreen(Screen):
         """Plan and execute one cascade run, streaming its events to the panel."""
         from ..swarm.auto import _lane_provider
         from ..swarm.cascade_run import run_cascade
-        from ..swarm.events import transcript_lines
+        from ..swarm.events import RunPhase, transcript_lines
         from ..swarm.planner import budget_tier_of, describe_plan, plan_cascade
+        from ..swarm.recon import run_recon
         from ..swarm.roles import ORCHESTRATOR, RECON, VERIFIER, WORKER, resolve_roles
 
         roles = resolve_roles(cli_app.config)
@@ -923,13 +924,44 @@ class MainScreen(Screen):
             events.append(event)
             self._emit_for_run(run, self._on_cascade_event, list(events))
 
+        def phase(name: str, detail: str = "") -> None:
+            on_event(RunPhase(phase=name, detail=detail))
+
         try:
             self._emit_for_run(run, self._on_cascade_start, prompt)
-            self._emit_for_run(
-                run, self._on_stream_activity, "orchestrator: decomposing the request",
+
+            # Scout first. Without it the orchestrator plans from the prompt
+            # alone and guesses at paths and layout; those guesses become task
+            # prompts, and every worker then rediscovers the same repository in
+            # isolation. Looking once up front is far cheaper than N times.
+            phase("recon", "reading the repository")
+            report = run_recon(
+                lane(RECON),
+                prompt,
+                root=self.app.state.cwd or ".",
+                max_rounds=int(
+                    cli_app.config.get_orchestration_config().get(
+                        "recon_max_rounds", 16,
+                    )
+                ),
+                context=context,
+                on_action=lambda action: phase("recon", action),
+                cancel_token=live_run.token,
             )
+            live_run.checkpoint()
+            if report.error:
+                self._emit_for_run(
+                    run, self._on_stream_activity, f"recon warning: {report.error}",
+                )
+
+            briefing = report.as_briefing()
+            planning_context = (
+                f"{context}\n\n{briefing}" if context and briefing
+                else briefing or context
+            )
+            phase("planning", "decomposing the request")
             plan, tier, plan_error = plan_cascade(
-                lane(ORCHESTRATOR), prompt, context=context,
+                lane(ORCHESTRATOR), prompt, context=planning_context,
             )
             live_run.checkpoint()
             if plan_error:
@@ -950,7 +982,6 @@ class MainScreen(Screen):
                 budget_tier=budget_tier_of(plan, tier),
                 escalation_provider=lane(VERIFIER),
                 escalation_model=roles[VERIFIER].model,
-                verifier_model=roles[RECON].model,
                 on_event=on_event,
                 cancel_token=live_run.token,
                 run_context=live_run,

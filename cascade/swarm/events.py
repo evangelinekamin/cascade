@@ -37,6 +37,21 @@ class RunEvent:
 
 
 @dataclass(frozen=True)
+class RunPhase(RunEvent):
+    """What the run is doing before -- or between -- tasks.
+
+    Never appended. It exists because scouting and decomposition take tens of
+    seconds during which no task exists yet, and a bare ``planning...`` for that
+    long reads as a hang: users cancel at forty-five seconds assuming the worst.
+    ``detail`` carries the current sub-activity so the phase is visibly moving.
+    """
+
+    appended: bool = field(default=False, init=False)
+    phase: str = ""
+    detail: str = ""
+
+
+@dataclass(frozen=True)
 class TaskDeclared(RunEvent):
     """The orchestrator has planned a task. Dependencies are task ids."""
 
@@ -152,6 +167,8 @@ class RunView:
     tasks: tuple[TaskView, ...] = ()
     retries: int = 0
     finished: Optional[RunFinished] = None
+    phase: str = ""
+    phase_detail: str = ""
 
     @property
     def done(self) -> int:
@@ -179,13 +196,17 @@ def fold(events: "list[RunEvent] | tuple[RunEvent, ...]") -> RunView:
     tasks: dict[str, TaskView] = {}
     retries = 0
     finished: Optional[RunFinished] = None
+    phase = ""
+    phase_detail = ""
 
     def edit(task_id: str, **changes) -> None:
         if task_id in tasks:
             tasks[task_id] = replace(tasks[task_id], **changes)
 
     for event in events:
-        if isinstance(event, TaskDeclared):
+        if isinstance(event, RunPhase):
+            phase, phase_detail = event.phase, event.detail
+        elif isinstance(event, TaskDeclared):
             if event.task_id not in tasks:
                 order.append(event.task_id)
             tasks[event.task_id] = TaskView(
@@ -224,6 +245,8 @@ def fold(events: "list[RunEvent] | tuple[RunEvent, ...]") -> RunView:
         tasks=tuple(tasks[task_id] for task_id in order),
         retries=retries,
         finished=finished,
+        phase=phase,
+        phase_detail=phase_detail,
     )
 
 

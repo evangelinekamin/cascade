@@ -124,9 +124,12 @@ class CascadeRunPanel(Static):
         head = Text("⏵ cascade ", style=f"bold {PALETTE.accent}")
         if self._objective:
             head.append(f'"{self._objective[:52]}" ', style=PALETTE.text_dim)
-        head.append(
-            f"{self._view.done}/{len(self._view.tasks)}", style=PALETTE.text_dim,
-        )
+        if self._view.tasks:
+            head.append(
+                f"{self._view.done}/{len(self._view.tasks)}", style=PALETTE.text_dim,
+            )
+        elif self._view.phase:
+            head.append(self._view.phase, style=PALETTE.text_dim)
         if self._view.retries:
             head.append(
                 f" · {self._view.retries} retr"
@@ -139,6 +142,18 @@ class CascadeRunPanel(Static):
         header.append(tail, style=PALETTE.text_dim)
 
         rows = [header]
+
+        # Before any task exists, the phase IS the content. Scouting and
+        # decomposition take tens of seconds, and a motionless line for that long
+        # reads as a hang rather than as work.
+        if self._view.phase and not self._view.tasks:
+            rows.append(fields([
+                ("▸", 3, PALETTE.bright, "right"),
+                ("", 1, None, "left"),
+                (self._view.phase, 14, PALETTE.text, "left"),
+                (self._view.phase_detail, max(0, width - 18), PALETTE.text_dim, "left"),
+            ], fill=width))
+
         for task in self._view.tasks:
             trailer, trailer_style = self._trailer(task, numbers)
             label_width = max(12, width - 34)

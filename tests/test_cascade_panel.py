@@ -193,3 +193,31 @@ async def test_every_row_is_exactly_the_panel_width(panel):
     width = widget.size.width
     for line in widget.render().plain.split("\n"):
         assert len(line) == width, repr(line)
+
+
+@pytest.mark.asyncio
+async def test_a_phase_is_shown_with_its_sub_activity_before_any_task(panel):
+    """Scouting takes tens of seconds; a motionless line reads as a hang."""
+    from cascade.swarm.events import RunPhase
+
+    widget, pilot = panel
+    widget.update_from([RunPhase(phase="recon", detail="read_file cascade/app.py")])
+    await pilot.pause()
+
+    text = widget.render().plain
+    assert "recon" in text
+    assert "read_file cascade/app.py" in text
+
+
+@pytest.mark.asyncio
+async def test_the_phase_line_gives_way_to_the_checklist(panel):
+    """Once tasks exist they are the content; the phase stops taking a row."""
+    from cascade.swarm.events import RunPhase
+
+    widget, pilot = panel
+    widget.update_from([RunPhase(phase="planning", detail="decomposing")] + _declared())
+    await pilot.pause()
+
+    text = widget.render().plain
+    assert "decomposing" not in text
+    assert "plan the routes" in text

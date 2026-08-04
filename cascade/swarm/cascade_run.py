@@ -107,7 +107,6 @@ def run_cascade(
     budget_tier: str = "standard",
     escalation_provider=None,
     escalation_model: str = "",
-    verifier_model: str = "",
     on_event: EventSink = _noop,
     cancel_token: Optional[CancellationToken] = None,
     run_context=None,

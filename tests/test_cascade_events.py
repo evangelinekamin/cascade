@@ -173,3 +173,38 @@ def test_folding_an_empty_list_is_an_empty_run():
     view = fold([])
 
     assert view.tasks == () and view.done == 0 and view.finished is None
+
+
+# -- phases: what the run is doing before any task exists -------------------
+
+
+def test_a_phase_shows_in_the_dock_but_never_in_scrollback():
+    from cascade.swarm.events import RunPhase
+
+    events = [
+        RunPhase(phase="recon", detail="reading the repository"),
+        RunPhase(phase="recon", detail="read_file cascade/app.py"),
+    ]
+    view = fold(events)
+
+    assert view.phase == "recon"
+    assert view.phase_detail == "read_file cascade/app.py"
+    assert transcript_lines(events) == []
+
+
+def test_a_phase_cannot_be_marked_appendable():
+    from cascade.swarm.events import RunPhase
+
+    assert RunPhase(phase="recon").appended is False
+
+
+def test_the_phase_persists_once_tasks_are_declared():
+    """Waves still run under a phase; declaring tasks does not clear it."""
+    from cascade.swarm.events import RunPhase
+
+    events = [
+        RunPhase(phase="planning", detail="decomposing"),
+        TaskDeclared(task_id="1", description="a"),
+    ]
+
+    assert fold(events).phase == "planning"
