@@ -236,6 +236,11 @@ class ConfigManager:
                 "router_model": ROUTER_MODEL,
                 "recon_provider": "openrouter",
                 "recon_model": RECON_MODEL,
+                # Empty = fall back to the test mode binding. Set it to
+                # decouple "what takes over when the worker fails" from
+                # "what model do I want in test mode".
+                "escalation_provider": "",
+                "escalation_model": "",
                 "fast_provider": "openrouter",
                 "fast_model": FAST_MODELS["openrouter"],
                 "fast_provider_preferences": {
@@ -590,6 +595,8 @@ class ConfigManager:
             "router_model": ROUTER_MODEL,
             "recon_provider": "openrouter",
             "recon_model": RECON_MODEL,
+            "escalation_provider": "",
+            "escalation_model": "",
             "fast_provider": "openrouter",
             "fast_model": FAST_MODELS["openrouter"],
             "fast_provider_preferences": {
@@ -628,6 +635,11 @@ class ConfigManager:
         ):
             value = str(merged.get(key, defaults[key]) or "").strip()
             merged[key] = value or defaults[key]
+
+        # Empty is meaningful here -- it selects the test-mode fallback -- so
+        # these are normalised but never defaulted away.
+        for key in ("escalation_provider", "escalation_model"):
+            merged[key] = str(merged.get(key, "") or "").strip()
 
         preferences = merged.get("provider_preferences")
         if not isinstance(preferences, dict):

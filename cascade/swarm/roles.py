@@ -25,10 +25,16 @@ RECON = "recon"
 
 # The mode each role borrows from. Order is the order a run uses them, which is
 # also the order they are shown in.
+#
+# Escalation is NOT in here, though it was. "What takes over when the cheap
+# worker cannot get the tests green" and "what model do I want in test mode"
+# read like the same question and are not: test mode is a chat lane the user
+# picks for its own reasons, while escalation is a rung on a ladder above the
+# worker. Tying them meant retuning one silently retuned the other in a
+# direction that made no sense. It gets its own setting, alongside recon.
 ROLE_MODES: dict[str, str] = {
     ORCHESTRATOR: "plan",
     WORKER: "build",
-    VERIFIER: "test",
 }
 
 # What each role is for, in the user's terms rather than ours.
@@ -89,6 +95,25 @@ def resolve_roles(config) -> dict[str, Role]:
         model=orchestration["recon_model"],
         source="cascade",
     )
+    # Falls back to the test binding only so an existing config keeps working;
+    # set escalation_model to decouple the two.
+    escalation_model = str(orchestration.get("escalation_model") or "").strip()
+    escalation_provider = str(orchestration.get("escalation_provider") or "").strip()
+    if escalation_model:
+        roles[VERIFIER] = Role(
+            name=VERIFIER,
+            provider=escalation_provider or "openrouter",
+            model=escalation_model,
+            source="cascade",
+        )
+    else:
+        provider = config.get_mode_provider("test")
+        roles[VERIFIER] = Role(
+            name=VERIFIER,
+            provider=provider,
+            model=config.get_model_for(provider, "test"),
+            source="mode:test",
+        )
     return roles
 
 

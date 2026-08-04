@@ -111,3 +111,37 @@ def test_resolution_survives_a_mode_missing_from_config(config):
     assert set(roles) == {ORCHESTRATOR, WORKER, VERIFIER, RECON}
     for role in roles.values():
         assert role.provider and role.model
+
+
+def test_escalation_is_not_tied_to_the_test_mode(config):
+    """Two different questions: what takes over on failure vs what test mode runs."""
+    config.data.setdefault("orchestration", {})["escalation_provider"] = "openrouter"
+    config.data["orchestration"]["escalation_model"] = "z-ai/glm-5.2"
+    config.data.setdefault("modes", {})["test"] = {
+        "provider": "openrouter", "model": "openai/gpt-5.6-terra-pro",
+    }
+
+    roles = resolve_roles(config)
+
+    assert roles[VERIFIER].model == "z-ai/glm-5.2"
+    assert roles[VERIFIER].source == "cascade"
+    # ...and the test mode is untouched by that choice.
+    assert config.get_model_for("openrouter", "test") == "openai/gpt-5.6-terra-pro"
+
+
+def test_escalation_falls_back_to_the_test_binding_when_unset(config):
+    """An existing config keeps working; the knob is opt-in."""
+    config.data.setdefault("orchestration", {})["escalation_model"] = ""
+    config.data.setdefault("modes", {})["test"] = {
+        "provider": "openrouter", "model": "some/verifier",
+    }
+
+    roles = resolve_roles(config)
+
+    assert roles[VERIFIER].model == "some/verifier"
+    assert roles[VERIFIER].source == "mode:test"
+
+
+def test_escalation_is_no_longer_a_mode_role(config):
+    assert VERIFIER not in ROLE_MODES
+    assert set(ROLE_MODES) == {ORCHESTRATOR, WORKER}
