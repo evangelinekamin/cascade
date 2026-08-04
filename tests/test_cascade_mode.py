@@ -317,3 +317,89 @@ def test_emit_for_run_would_have_dropped_the_teardown(monkeypatch):
     screen._emit_for_run(run, lambda: dropped.append(True))
 
     assert dropped == []  # gated out -- which is the bug this replaced
+
+
+# -- planning: the toggle starts a conversation, not a run ------------------
+
+
+def _worker_screen(monkeypatch, session, reply="here is what I found"):
+    """A MainScreen whose planning turn returns a prepared session."""
+    from unittest.mock import MagicMock
+
+    from cascade.screens.main import MainScreen
+
+    screen = MainScreen.__new__(MainScreen)
+    screen._memory_policy = "off"
+    screen._cascade_planning_turn = MagicMock(return_value=(session, reply))
+    screen._emit_for_run = MagicMock(side_effect=lambda run, fn, *a, **k: fn(*a))
+    screen._on_stream_chunk = MagicMock()
+    screen._on_stream_done = MagicMock()
+    screen._on_stream_error = MagicMock()
+    screen._on_cascade_start = MagicMock()
+    screen._on_cascade_event = MagicMock()
+    screen._on_cascade_stop = MagicMock()
+    screen._on_stream_activity = MagicMock()
+    screen._refresh_context_display = MagicMock()
+
+    app = MagicMock()
+    app.call_from_thread.side_effect = lambda fn, *a: fn(*a)
+    app.state.cwd = "."
+    app.state.messages = []
+    monkeypatch.setattr(type(screen), "app", property(lambda self: app))
+    return screen, app
+
+
+def test_a_planning_turn_that_does_not_launch_runs_nothing(monkeypatch):
+    """Talking must cost one conversation, not a swarm."""
+    from unittest.mock import MagicMock
+
+    import cascade.swarm.cascade_run as runmod
+    from cascade.swarm.plan_session import PlanSession
+
+    # Patched at its source: _cascade_worker imports it inside the function, so
+    # patching the screen module would silently not apply.
+    run_cascade = MagicMock()
+    monkeypatch.setattr(runmod, "run_cascade", run_cascade)
+
+    screen, app = _worker_screen(monkeypatch, PlanSession())
+    screen._cascade_worker(app.cli_app, "add rate limiting", "openrouter")
+
+    run_cascade.assert_not_called()
+    screen._on_cascade_start.assert_not_called()  # no dock for a conversation
+    screen._on_stream_done.assert_called_once()
+
+
+def test_the_reply_is_persisted_when_the_turn_is_only_a_conversation(monkeypatch):
+    from cascade.swarm.plan_session import PlanSession
+
+    screen, app = _worker_screen(monkeypatch, PlanSession(), reply="I read app.py.")
+    screen._cascade_worker(app.cli_app, "what is in here?", "openrouter")
+
+    app.cli_app.record_turn.assert_called_once()
+    assert "I read app.py." in app.cli_app.record_turn.call_args[0][2]
+
+
+def test_calling_the_launch_tool_starts_the_run(monkeypatch):
+    from unittest.mock import MagicMock
+
+    import cascade.swarm.cascade_run as runmod
+    from cascade.swarm.plan_session import PlanSession
+
+    session = PlanSession()
+    session.build_tool().handler(tasks=[
+        {"id": "1", "description": "do it", "prompt": "do it"},
+    ], budget="quick")
+    assert session.launched
+
+    result = MagicMock()
+    result.events = []
+    result.changed_files = []
+    result.spend = None
+    monkeypatch.setattr(runmod, "run_cascade", MagicMock(return_value=result))
+
+    screen, app = _worker_screen(monkeypatch, session)
+    screen._cascade_worker(app.cli_app, "add rate limiting", "openrouter")
+
+    runmod.run_cascade.assert_called_once()
+    assert runmod.run_cascade.call_args.kwargs["orchestrator_plan"] is session.request.plan
+    screen._on_cascade_start.assert_called_once()  # the dock appears now

@@ -1,0 +1,187 @@
+"""The conversation that precedes a cascade run.
+
+Toggling `/cascade` does not start a run. It starts a conversation with the
+orchestrator, which has the repository's read-only tools and one more:
+``launch_cascade``. You discuss what you want, it reads the code and grounds
+itself as it goes, and when the plan is settled it calls that tool and the swarm
+goes.
+
+The model deciding when to launch, rather than the user hunting for a confirm
+key, is the point. The orchestrator is the thing holding whatever ambiguities
+remain, so it knows when they are gone -- and routing the plan through a tool
+call means it arrives on a channel that already validates it. A cycle, a
+dangling dependency or two tasks claiming one file are caught here, in
+conversation, where the orchestrator can correct itself, instead of halfway into
+a run that has already spent money.
+
+The plan schema is deliberately the one ``parse_plan`` already accepts, so there
+is a single definition of what a plan is rather than one for the JSON path and
+another for the tool path.
+"""
+
+from dataclasses import dataclass, field
+from typing import Optional
+
+from ..tools.schema import ToolDef
+from .dag import Plan
+from .planner import describe_plan, parse_plan
+
+LAUNCH_TOOL = "launch_cascade"
+
+_PLANNING_SYSTEM = """\
+You are planning a change to this repository with the user, and you will be the \
+one to decompose it. Other models -- cheaper and less capable than you -- will \
+execute what you decide, in parallel, in isolated git worktrees, without you.
+
+Talk with the user first. Use the read-only tools to ground what you say in the \
+actual code rather than assuming: where things live, what already exists, what \
+conventions a change has to follow. Say what you find. Disagree if the request \
+will not work as stated.
+
+Call `launch_cascade` when, and only when, the plan is settled and you would be \
+comfortable walking away while it runs. Everything the workers know comes from \
+the prompts you write, so write them to stand alone -- each worker sees its own \
+prompt, the repository, and the work of the tasks it depends on. Nothing else.
+
+Do not call it to show the user a draft. Describe a draft in prose; the tool \
+call is the launch.
+
+Never choose models. Which model runs a task, and when a failure escalates to a \
+stronger one, is decided by test results rather than by you.
+"""
+
+_LAUNCH_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "tasks": {
+            "type": "array",
+            "description": "The task graph to execute.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "description": {
+                        "type": "string",
+                        "description": "Short imperative phrase, shown in a checklist.",
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "The complete self-contained instruction for the worker.",
+                    },
+                    "depends_on": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Ids of tasks whose work this one needs to exist first.",
+                    },
+                    "owns": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Files this task may change. Two tasks that could run "
+                            "at the same time must not claim the same file."
+                        ),
+                    },
+                },
+                "required": ["id", "description", "prompt"],
+            },
+        },
+        "budget": {
+            "type": "string",
+            "enum": ["quick", "standard", "thorough"],
+            "description": "How large a job this is. Not a model choice.",
+        },
+        "notes": {
+            "type": "string",
+            "description": "One sentence on the approach.",
+        },
+    },
+    "required": ["tasks"],
+}
+
+
+@dataclass
+class LaunchRequest:
+    """What the orchestrator asked to run, once it has been validated."""
+
+    plan: Optional[Plan] = None
+    tier: str = "standard"
+    notes: str = ""
+    error: str = ""
+
+    @property
+    def ready(self) -> bool:
+        return self.plan is not None and not self.error
+
+
+@dataclass
+class PlanSession:
+    """Holds the launch request a conversation produces.
+
+    Mutable and shared with the tool handler, because the tool loop runs inside
+    the provider and this is how its decision gets back out.
+    """
+
+    request: LaunchRequest = field(default_factory=LaunchRequest)
+
+    @property
+    def launched(self) -> bool:
+        return self.request.ready
+
+    def build_tool(self) -> ToolDef:
+        """The launch tool, validating the plan before it accepts it."""
+
+        def launch(tasks=None, budget: str = "standard", notes: str = "") -> str:
+            payload = {"tasks": tasks or [], "budget": budget, "notes": notes}
+            plan, tier, error = parse_plan("", _as_json(payload))
+            if error:
+                # Handed back as a tool result, so the orchestrator can fix its
+                # own plan in the conversation rather than discovering the
+                # problem partway through a run.
+                self.request = LaunchRequest(error=error)
+                return (
+                    f"Not launched -- the plan is not valid: {error}. "
+                    "Fix it and call launch_cascade again."
+                )
+            if not tasks:
+                self.request = LaunchRequest(error="no tasks")
+                return "Not launched -- the plan contained no tasks."
+            self.request = LaunchRequest(plan=plan, tier=tier, notes=notes)
+            return (
+                "Launching.\n\n"
+                + describe_plan(plan, tier, notes)
+                + "\n\nStop now; the run takes over from here."
+            )
+
+        return ToolDef(
+            name=LAUNCH_TOOL,
+            description=(
+                "Execute the agreed plan as a parallel run. Call this only when "
+                "the plan is settled and you would be happy to walk away while "
+                "it runs -- it starts real work that costs real money. To show "
+                "the user a draft, describe it in prose instead."
+            ),
+            parameters=_LAUNCH_SCHEMA,
+            handler=launch,
+        )
+
+
+def _as_json(payload: dict) -> str:
+    import json
+
+    return json.dumps(payload)
+
+
+def planning_system(extra: str = "") -> str:
+    """The planning system prompt, plus any project instructions."""
+    return f"{_PLANNING_SYSTEM}\n\n{extra}".strip() if extra else _PLANNING_SYSTEM
+
+
+def planning_tools(workspace_tools: dict, session: PlanSession) -> dict:
+    """Read-only repository tools plus the launch tool.
+
+    Deliberately read-only: the planning conversation reads to ground itself and
+    never edits. Everything that changes a file happens inside a worker's own
+    worktree, where a failed attempt is discarded rather than left in the user's
+    checkout.
+    """
+    return {**workspace_tools, LAUNCH_TOOL: session.build_tool()}

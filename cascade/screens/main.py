@@ -886,6 +886,50 @@ class MainScreen(Screen):
                 run if managed_run else None,
             )
 
+    def _cascade_planning_turn(
+        self, cli_app, prompt: str, orchestrator, context: str, live_run,
+    ):
+        """One turn of the planning conversation. Returns (session, reply).
+
+        The orchestrator gets the repository's read-only tools plus
+        ``launch_cascade``. Whether it launches is its own call, surfaced by the
+        tool having been invoked -- so the decision arrives through a channel
+        that validates the plan rather than as a sentence we would have to parse.
+        """
+        from ..conversation import state_messages_to_provider
+        from ..swarm.plan_session import PlanSession, planning_system, planning_tools
+        from ..swarm.workspace import WorkspaceTools
+
+        session = PlanSession()
+        workspace = WorkspaceTools(
+            self.app.state.cwd or ".", cancel_token=live_run.token,
+        )
+        tools = planning_tools(workspace.build_read_only(), session)
+
+        history = state_messages_to_provider(list(self.app.state.messages)[:-1])
+        messages = history + [
+            {"role": "user", "content": prompt, "provider": "openrouter"}
+        ]
+
+        def tool_event(event) -> None:
+            live_run.checkpoint()
+            name = getattr(event, "tool_name", "")
+            if getattr(event, "kind", "") == "tool_start" and name:
+                self.app.call_from_thread(
+                    self._on_stream_activity, f"planning: {name}",
+                )
+
+        reply, _log = orchestrator.ask_with_tools(
+            messages,
+            tools,
+            system=planning_system(context),
+            max_rounds=int(
+                cli_app.config.get_orchestration_config().get("recon_max_rounds", 16)
+            ),
+            on_tool_event=tool_event,
+        )
+        return session, (reply or "").strip()
+
     def _cascade_worker(
         self,
         cli_app,
@@ -899,9 +943,8 @@ class MainScreen(Screen):
         from ..swarm.auto import _lane_provider
         from ..swarm.cascade_run import run_cascade
         from ..swarm.events import RunPhase, transcript_lines
-        from ..swarm.planner import budget_tier_of, describe_plan, plan_cascade
-        from ..swarm.recon import run_recon
-        from ..swarm.roles import ORCHESTRATOR, RECON, VERIFIER, WORKER, resolve_roles
+        from ..swarm.planner import budget_tier_of, describe_plan
+        from ..swarm.roles import ORCHESTRATOR, VERIFIER, WORKER, resolve_roles
 
         roles = resolve_roles(cli_app.config)
         prefs = cli_app.config.get_orchestration_config().get(
@@ -928,46 +971,40 @@ class MainScreen(Screen):
             on_event(RunPhase(phase=name, detail=detail))
 
         try:
+            # PLANNING. The toggle starts a conversation, not a run: the user
+            # shapes the work with the orchestrator, which reads the repository
+            # as it goes, and the swarm goes only when the orchestrator decides
+            # the plan is settled and calls launch_cascade.
+            session, reply = self._cascade_planning_turn(
+                cli_app, prompt, lane(ORCHESTRATOR), context, live_run,
+            )
+            live_run.checkpoint()
+            if reply:
+                self._emit_for_run(run, self._on_stream_chunk, reply)
+            if not session.launched:
+                # Still talking. Close the turn as an ordinary answer -- no run,
+                # no dock, nothing spent beyond this one conversation.
+                if hasattr(cli_app, "record_turn"):
+                    cli_app.record_turn(provider_name, prompt, reply)
+                self._emit_for_run(
+                    run, self._on_stream_done, provider_name, reply, 0, 0,
+                    (), (), terminal=True,
+                )
+                return
+
+            plan = session.request.plan
+            tier = session.request.tier
             self._emit_for_run(run, self._on_cascade_start, prompt)
 
             # Scout first. Without it the orchestrator plans from the prompt
             # alone and guesses at paths and layout; those guesses become task
             # prompts, and every worker then rediscovers the same repository in
             # isolation. Looking once up front is far cheaper than N times.
-            phase("recon", "reading the repository")
-            report = run_recon(
-                lane(RECON),
-                prompt,
-                root=self.app.state.cwd or ".",
-                max_rounds=int(
-                    cli_app.config.get_orchestration_config().get(
-                        "recon_max_rounds", 16,
-                    )
-                ),
-                context=context,
-                on_action=lambda action: phase("recon", action),
-                cancel_token=live_run.token,
-            )
-            live_run.checkpoint()
-            if report.error:
-                self._emit_for_run(
-                    run, self._on_stream_activity, f"recon warning: {report.error}",
-                )
-
-            briefing = report.as_briefing()
-            planning_context = (
-                f"{context}\n\n{briefing}" if context and briefing
-                else briefing or context
-            )
-            phase("planning", "decomposing the request")
-            plan, tier, plan_error = plan_cascade(
-                lane(ORCHESTRATOR), prompt, context=planning_context,
-            )
-            live_run.checkpoint()
-            if plan_error:
-                self._emit_for_run(
-                    run, self._on_stream_activity, f"plan warning: {plan_error}",
-                )
+            # No separate recon pass: the orchestrator just spent the whole
+            # planning conversation reading this repository with the same
+            # read-only tools, so scouting again would pay twice for what it
+            # already knows. run_recon stays for the unattended path.
+            phase("launching", f"{len(plan)} tasks")
             plan_block = describe_plan(plan, budget_tier_of(plan, tier), plan.notes)
             self._emit_for_run(run, self._on_stream_chunk, plan_block + "\n\n")
 

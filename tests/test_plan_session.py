@@ -1,0 +1,148 @@
+"""The planning conversation, and the tool that ends it."""
+
+from cascade.swarm.plan_session import (
+    LAUNCH_TOOL,
+    PlanSession,
+    planning_system,
+    planning_tools,
+)
+
+
+def _tasks(*specs):
+    return [
+        {"id": i, "description": d, "prompt": p, "depends_on": list(deps), "owns": list(owns)}
+        for i, d, p, deps, owns in specs
+    ]
+
+
+def _launch(session, **kwargs):
+    return session.build_tool().handler(**kwargs)
+
+
+def test_a_session_starts_unlaunched():
+    session = PlanSession()
+
+    assert not session.launched
+    assert session.request.plan is None
+
+
+def test_a_valid_plan_launches_and_is_echoed_back():
+    session = PlanSession()
+
+    out = _launch(session, tasks=_tasks(
+        ("1", "limiter core", "write the limiter", (), ("limiter.py",)),
+        ("2", "wire it up", "wire the middleware", ("1",), ("app.py",)),
+    ), budget="standard", notes="core then wiring")
+
+    assert session.launched
+    assert [t.id for t in session.request.plan] == ["1", "2"]
+    assert session.request.tier == "standard"
+    # The orchestrator sees what it just committed to.
+    assert "wave 1" in out and "wave 2" in out
+    assert "limiter core" in out
+
+
+def test_dependencies_survive_into_the_plan():
+    session = PlanSession()
+
+    _launch(session, tasks=_tasks(
+        ("1", "a", "a", (), ()), ("2", "b", "b", ("1",), ()),
+    ))
+
+    assert session.request.plan.get("2").depends_on == ("1",)
+    assert [[t.id for t in w] for w in session.request.plan.waves()] == [["1"], ["2"]]
+
+
+def test_a_cycle_is_refused_in_conversation_not_mid_run():
+    """The orchestrator gets to fix its own plan before anything is spent."""
+    session = PlanSession()
+
+    out = _launch(session, tasks=_tasks(
+        ("1", "a", "a", ("2",), ()), ("2", "b", "b", ("1",), ()),
+    ))
+
+    assert not session.launched
+    assert "cycle" in out.lower()
+    assert "call launch_cascade again" in out
+
+
+def test_two_concurrent_tasks_claiming_one_file_are_refused():
+    session = PlanSession()
+
+    out = _launch(session, tasks=_tasks(
+        ("1", "a", "a", (), ("app.py",)), ("2", "b", "b", (), ("app.py",)),
+    ))
+
+    assert not session.launched
+    assert "app.py" in out
+
+
+def test_an_empty_plan_does_not_launch():
+    session = PlanSession()
+
+    out = _launch(session, tasks=[])
+
+    assert not session.launched
+    assert "no tasks" in out.lower()
+
+
+def test_a_refusal_can_be_followed_by_a_successful_launch():
+    """The conversation continues after a rejected plan."""
+    session = PlanSession()
+    _launch(session, tasks=_tasks(("1", "a", "a", ("2",), ()), ("2", "b", "b", ("1",), ())))
+    assert not session.launched
+
+    _launch(session, tasks=_tasks(("1", "a", "a", (), ()), ("2", "b", "b", ("1",), ())))
+
+    assert session.launched
+    assert session.request.error == ""
+
+
+def test_the_launch_tool_is_added_to_the_read_only_set():
+    session = PlanSession()
+    workspace = {"read_file": object(), "list_files": object()}
+
+    tools = planning_tools(workspace, session)
+
+    assert set(tools) == {"read_file", "list_files", LAUNCH_TOOL}
+
+
+def test_planning_never_gets_write_tools():
+    """A failed attempt belongs in a worker's worktree, not the user's checkout."""
+    session = PlanSession()
+    workspace = {"read_file": object(), "search_files": object()}
+
+    tools = planning_tools(workspace, session)
+
+    assert not {"write_file", "edit_file", "run_command"} & set(tools)
+
+
+def test_the_tool_warns_that_it_costs_money():
+    session = PlanSession()
+
+    description = session.build_tool().description.lower()
+
+    assert "costs real money" in description
+    assert "draft" in description  # tells it how to show one without launching
+
+
+def test_the_system_prompt_forbids_drafting_via_the_tool():
+    system = planning_system().lower()
+
+    assert "do not call it to show the user a draft" in system
+    assert "never choose models" in system
+
+
+def test_project_instructions_are_appended_not_substituted():
+    system = planning_system("Always use tabs.")
+
+    assert "Always use tabs." in system
+    assert "launch_cascade" in system
+
+
+def test_the_schema_requires_the_fields_a_worker_cannot_work_without():
+    session = PlanSession()
+
+    task_schema = session.build_tool().parameters["properties"]["tasks"]["items"]
+
+    assert set(task_schema["required"]) == {"id", "description", "prompt"}

@@ -25,9 +25,15 @@ from typing import Any
 
 _MARK: dict[str, str] = {"type": "ephemeral"}
 
-# Below this, a cache entry costs more to write (1.25x) than re-sending saves.
-# Anthropic will not cache a shorter prefix anyway; marking one just adds noise.
-MIN_CACHEABLE_CHARS = 2000
+# Anthropic will not cache a prefix below its minimum, so marking a shorter one
+# spends a breakpoint for nothing. Opus 5's floor is 512 tokens (half what 4.8
+# required); at ~4 chars per token that is this many characters.
+#
+# Worth knowing what it excludes: Cascade's own system prompts are ~230-290
+# tokens, so they sit UNDER the floor and are deliberately not marked. The
+# rolling breakpoint on the conversation is what earns the discount here, which
+# is also where the volume is -- a tool loop's transcript, re-sent every round.
+MIN_CACHEABLE_CHARS = 2048
 
 
 def is_anthropic_model(model: str) -> bool:
