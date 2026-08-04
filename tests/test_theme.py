@@ -8,6 +8,8 @@ from rich.cells import cell_len
 
 from cascade.models import MODE_BINDINGS
 from cascade.theme import (
+    CASCADE_MODE,
+    MODE_CYCLE,
     MODES,
     PALETTE,
     PROVIDER_TINT,
@@ -76,10 +78,14 @@ def test_provider_identity_and_mode_bindings_are_data():
     assert get_provider_tint("openai") == PROVIDER_TINT["openai"]
     assert get_provider_tint("missing") == PALETTE.ghost
     # MODES is a projection of the single source in cascade.models, not a
-    # second place to edit when a model changes.
-    assert MODES == MODE_BINDINGS
-    assert set(MODES) == {"design", "plan", "build", "test"}
+    # second place to edit when a model changes -- including the cascade entry,
+    # which borrows plan's binding rather than naming a model of its own.
+    assert MODES[CASCADE_MODE] == MODE_BINDINGS["plan"]
+    assert {k: v for k, v in MODES.items() if k != CASCADE_MODE} == MODE_BINDINGS
+    assert set(MODES) == {"design", "plan", "build", "test", CASCADE_MODE}
     assert all({"provider", "model"} == set(m) for m in MODES.values())
+    # Cascade is reachable only via /cascade, never by cycling.
+    assert CASCADE_MODE not in MODE_CYCLE
     assert get_available_modes({"claude", "openrouter"}) == ("plan", "build", "test")
 
 

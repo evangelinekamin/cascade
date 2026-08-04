@@ -272,6 +272,13 @@ class InputFrame(Widget):
         yield ComposerRule(id="composer_rule")
         yield FramedInput(self.active_provider)
 
+    def set_cascade(self, on: bool) -> None:
+        """Announce a cascade-mode toggle on the rule above the composer."""
+        try:
+            self.query_one(ComposerRule).set_cascade(on)
+        except Exception:
+            pass
+
     def watch_active_provider(self, value: str) -> None:
         try:
             self.query_one(FramedInput).set_provider(value)
@@ -326,7 +333,18 @@ class InputFrame(Widget):
 
 
 class ComposerRule(Static):
-    """Hairline that ties the composer back to the transcript gutter."""
+    """Hairline that ties the composer back to the transcript gutter.
+
+    It is also where cascade mode announces itself. Entering a mode where every
+    prompt costs several times a normal turn should be unmistakable, and the
+    rule is the one piece of chrome directly above the thing you type into, so a
+    colour sweeping across it is seen without being read. The tint it settles on
+    then stays for as long as the mode is on -- the animation and the indicator
+    are the same object, so there is nothing to keep in sync.
+
+    The bands are the mode providers in cycle order: what the rule shows is
+    literally the cascade of models a run will use.
+    """
 
     DEFAULT_CSS = """
     ComposerRule {
@@ -335,11 +353,91 @@ class ComposerRule(Static):
     }
     """
 
+    # Frames are cheap (one Text of width chars) and the whole sweep is well
+    # under a second: long enough to register, short enough not to be in the way
+    # of the next keystroke.
+    _SWEEP_FRAMES = 14
+    _FRAME_INTERVAL = 0.035
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.cascade = False
+        self._phase = -1  # -1 == settled, otherwise the frame being drawn
+        self._timer = None
+
+    @property
+    def is_sweeping(self) -> bool:
+        return self._phase >= 0
+
+    def set_cascade(self, on: bool) -> None:
+        """Enter or leave cascade mode, sweeping in the direction of travel."""
+        if bool(on) == self.cascade:
+            return
+        self.cascade = bool(on)
+        self._phase = 0
+        if self._timer is not None:
+            self._timer.stop()
+        try:
+            self._timer = self.set_interval(self._FRAME_INTERVAL, self._advance)
+        except Exception:
+            # No running app (or the widget is not mounted): land on the settled
+            # state rather than leaving the rule mid-sweep forever.
+            self._phase = -1
+        self.refresh()
+
+    def _advance(self) -> None:
+        if self._phase < 0:
+            return
+        self._phase += 1
+        if self._phase >= self._SWEEP_FRAMES:
+            self._phase = -1
+            if self._timer is not None:
+                self._timer.stop()
+                self._timer = None
+        self.refresh()
+
+    @staticmethod
+    def _cascade_bands() -> tuple[str, ...]:
+        """One tint per mode, read live so a retuned mode retints the rule."""
+        return tuple(
+            get_provider_tint(MODES[mode]["provider"]) for mode in MODE_CYCLE
+        ) or (PALETTE.accent,)
+
+    def _quiet_style(self, index: int, accent: int) -> str:
+        return PALETTE.accent if index < accent else PALETTE.rule
+
+    def _cascade_style(self, index: int, width: int) -> str:
+        bands = self._cascade_bands()
+        band = min(len(bands) - 1, index * len(bands) // max(1, width))
+        return bands[band]
+
     def render(self) -> Text:
         width = max(1, self.size.width or 80)
         accent = min(9, width)
-        out = Text("─" * accent, style=PALETTE.accent)
-        out.append("─" * max(0, width - accent), style=PALETTE.rule)
+
+        # Settled: either the ordinary hairline or the standing cascade tint.
+        if not self.is_sweeping:
+            if not self.cascade:
+                out = Text("─" * accent, style=PALETTE.accent)
+                out.append("─" * max(0, width - accent), style=PALETTE.rule)
+                return out
+            out = Text()
+            for i in range(width):
+                out.append("─", style=self._cascade_style(i, width))
+            return out
+
+        # Sweeping: a wipe from the left, cells behind the edge already in the
+        # destination style. Direction of travel is the same either way -- what
+        # differs is which style is arriving.
+        edge = width * (self._phase + 1) // self._SWEEP_FRAMES
+        out = Text()
+        for i in range(width):
+            arrived = i < edge
+            entering_cascade = self.cascade
+            if arrived == entering_cascade:
+                out.append("─", style=self._cascade_style(i, width))
+            else:
+                out.append("─", style=self._quiet_style(i, accent))
         return out
 
 

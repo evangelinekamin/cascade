@@ -1,0 +1,174 @@
+"""Cascade mode: one visible mode, an explicit toggle, and a bottom-rule sweep.
+
+The mode strip is the affordance that tells the user what they can switch
+between. In cascade mode the answer is "nothing" -- planning and testing happen
+inside the run -- so the strip must still open on Shift+Tab and visibly offer a
+single option, rather than vanishing (which reads as a bug) or continuing to
+offer four (which is a lie).
+"""
+
+import pytest
+from textual.app import App, ComposeResult
+
+from cascade.theme import CASCADE_MODE, MODE_CYCLE, MODES
+from cascade.widgets.input_frame import ComposerRule
+
+
+def test_cascade_is_reachable_only_by_the_toggle():
+    """It must never turn up in the ordinary rotation."""
+    assert CASCADE_MODE in MODES
+    assert CASCADE_MODE not in MODE_CYCLE
+
+
+def test_cascade_borrows_the_plan_binding():
+    """The orchestrator is who the user addresses, so it wears plan's identity."""
+    assert MODES[CASCADE_MODE] == MODES["plan"]
+
+
+# -- the bottom-rule sweep --------------------------------------------------
+
+
+class _RuleHarness(App):
+    def compose(self) -> ComposeResult:
+        yield ComposerRule()
+
+
+@pytest.mark.asyncio
+async def test_the_rule_is_a_plain_hairline_when_cascade_is_off():
+    app = _RuleHarness()
+    async with app.run_test(size=(80, 6)) as pilot:
+        await pilot.pause()
+        rule = app.query_one(ComposerRule)
+
+        assert rule.cascade is False
+        assert len(rule.render().plain) == rule.size.width
+
+
+@pytest.mark.asyncio
+async def test_toggling_on_sweeps_and_then_settles_tinted():
+    """The sweep is transient; the tint that remains is the mode indicator."""
+    app = _RuleHarness()
+    async with app.run_test(size=(80, 6)) as pilot:
+        await pilot.pause()
+        rule = app.query_one(ComposerRule)
+
+        rule.set_cascade(True)
+        assert rule.is_sweeping
+
+        for _ in range(ComposerRule._SWEEP_FRAMES + 2):
+            rule._advance()
+        assert not rule.is_sweeping
+        assert rule.cascade is True
+        # Settled, it still carries more than one colour: that is the indicator.
+        assert len({span.style for span in rule.render().spans}) > 1
+
+
+@pytest.mark.asyncio
+async def test_the_rule_never_changes_width_while_sweeping():
+    """A rule that grows mid-animation would reflow the whole composer."""
+    app = _RuleHarness()
+    async with app.run_test(size=(80, 6)) as pilot:
+        await pilot.pause()
+        rule = app.query_one(ComposerRule)
+        width = rule.size.width
+
+        rule.set_cascade(True)
+        for _ in range(ComposerRule._SWEEP_FRAMES + 2):
+            assert len(rule.render().plain) == width
+            rule._advance()
+
+
+@pytest.mark.asyncio
+async def test_toggling_off_sweeps_back_to_the_hairline():
+    app = _RuleHarness()
+    async with app.run_test(size=(80, 6)) as pilot:
+        await pilot.pause()
+        rule = app.query_one(ComposerRule)
+
+        rule.set_cascade(True)
+        for _ in range(ComposerRule._SWEEP_FRAMES + 2):
+            rule._advance()
+        rule.set_cascade(False)
+        assert rule.is_sweeping
+        for _ in range(ComposerRule._SWEEP_FRAMES + 2):
+            rule._advance()
+
+        assert rule.cascade is False
+        assert not rule.is_sweeping
+
+
+@pytest.mark.asyncio
+async def test_setting_the_same_state_twice_does_not_re_animate():
+    """Idempotent: a redundant /cascade must not flash the composer."""
+    app = _RuleHarness()
+    async with app.run_test(size=(80, 6)) as pilot:
+        await pilot.pause()
+        rule = app.query_one(ComposerRule)
+
+        rule.set_cascade(True)
+        for _ in range(ComposerRule._SWEEP_FRAMES + 2):
+            rule._advance()
+
+        rule.set_cascade(True)
+        assert not rule.is_sweeping
+
+
+# -- the /cascade command ---------------------------------------------------
+
+
+def _handler():
+    """A CommandHandler over a stand-in app, as the other command tests do."""
+    from unittest.mock import MagicMock
+
+    from cascade.commands import CommandHandler
+    from cascade.config import ConfigManager
+
+    handler = CommandHandler.__new__(CommandHandler)
+    app = MagicMock()
+    app.cli_app.config = ConfigManager()
+    app.state.mode = "build"
+    app.state.cascade_mode = False
+    app.state.mode_before_cascade = ""
+    handler.app = app
+    handler._posted = []
+    handler._post_system = handler._posted.append
+    return handler
+
+
+def test_cascade_toggles_on_and_reports_the_roles():
+    handler = _handler()
+
+    handler._cmd_cascade([])
+
+    assert handler.app.state.cascade_mode is True
+    out = handler._posted[-1]
+    assert "cascade mode ON" in out
+    for role in ("orchestrator", "worker", "verifier", "recon"):
+        assert role in out
+
+
+def test_cascade_toggles_back_to_the_previous_mode():
+    handler = _handler()
+    handler.app.state.mode = "design"
+
+    handler._cmd_cascade([])
+    assert handler.app.state.mode_before_cascade == "design"
+
+    handler._cmd_cascade([])
+    assert handler.app.state.cascade_mode is False
+    assert "back to design" in handler._posted[-1]
+
+
+def test_the_toggle_takes_no_arguments_and_ignores_any():
+    """A toggle with an argument is a toggle, not a parse error."""
+    handler = _handler()
+
+    handler._cmd_cascade(["on", "please"])
+
+    assert handler.app.state.cascade_mode is True
+
+
+def test_cascade_is_a_listed_command():
+    from cascade.commands import COMMANDS
+
+    assert any(c.name == "cascade" for c in COMMANDS)

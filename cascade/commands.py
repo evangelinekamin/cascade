@@ -88,6 +88,7 @@ COMMANDS: tuple[CommandDef, ...] = (
     CommandDef("exit", "/exit", "Exit cascade"),
     CommandDef("rewind", "/rewind [turn]", "List pre-turn snapshots, or restore one"),
     CommandDef("quit", "/quit", "Exit cascade"),
+    CommandDef("cascade", "/cascade", "Toggle cascade mode: every prompt becomes an orchestrated run"),
     CommandDef("fast", "/fast", "Toggle fast model for current provider"),
     CommandDef("ultrafast", "/ultrafast", "Switch to the ultrafast model (step-3.7-flash via openrouter)"),
     CommandDef("model", "/model <provider|reset>", "Switch active provider"),
@@ -266,6 +267,7 @@ class CommandHandler:
         handler = {
             "exit": self._cmd_exit,
             "quit": self._cmd_exit,
+            "cascade": self._cmd_cascade,
             "fast": self._cmd_fast,
             "ultrafast": self._cmd_ultrafast,
             "model": self._cmd_model,
@@ -823,6 +825,52 @@ class CommandHandler:
 
     def _cmd_exit(self, args: list[str]) -> None:
         self.app.action_exit_app()
+
+    def _cmd_cascade(self, args: list[str]) -> None:
+        """Toggle cascade mode, and say plainly what changed.
+
+        Deliberately a toggle with no arguments and no inference. A run costs
+        several times a chat turn, so entering one is the user's decision; the
+        alternative -- guessing from the prompt that this one deserves a swarm --
+        gets it wrong in the expensive direction.
+        """
+        from .swarm.roles import describe_roles
+        from .theme import CASCADE_MODE
+
+        cli_app = getattr(self.app, "cli_app", None)
+        if cli_app is None:
+            self.app.notify("No app available")
+            return
+
+        state = self.app.state
+        turning_on = not state.cascade_mode
+
+        if turning_on:
+            state.mode_before_cascade = state.mode
+            state.cascade_mode = True
+            self._set_active_mode_and_provider(
+                MODES[CASCADE_MODE]["provider"], CASCADE_MODE,
+            )
+            roles = "\n".join(f"  {line}" for line in describe_roles(cli_app.config))
+            self._post_system(
+                "cascade mode ON -- every prompt is now an orchestrated run.\n\n"
+                f"{roles}\n\n"
+                "Roles follow your plan/build/test bindings, so retuning a mode "
+                "retunes its role. /cascade again to go back."
+            )
+        else:
+            state.cascade_mode = False
+            previous = state.mode_before_cascade or "build"
+            state.mode_before_cascade = ""
+            self._set_active_mode_and_provider(
+                self.app.cli_app.config.get_mode_provider(previous), previous,
+            )
+            self._post_system(f"cascade mode OFF -- back to {previous}.")
+
+        try:
+            self.app.screen.set_cascade_mode(state.cascade_mode)
+        except Exception:
+            pass
 
     def _cmd_fast(self, args: list[str]) -> None:
         cli_app = getattr(self.app, "cli_app", None)

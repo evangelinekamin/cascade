@@ -1756,7 +1756,23 @@ class MainScreen(Screen):
     # Mode cycling
     # ------------------------------------------------------------------
 
+    def set_cascade_mode(self, on: bool) -> None:
+        """Reflect a /cascade toggle in the chrome above the composer."""
+        try:
+            self.query_one(InputFrame).set_cascade(on)
+        except Exception:
+            pass
+
     def _available_modes(self) -> tuple[str, ...]:
+        # In cascade mode there is exactly one mode, so Shift+Tab still opens
+        # the strip and the strip visibly offers one thing -- the cycling code
+        # below needs no special case, it just gets a one-element sequence.
+        # Planning and testing happen inside the run now, not as modes you
+        # switch between by hand.
+        if getattr(self.app.state, "cascade_mode", False):
+            from ..theme import CASCADE_MODE
+
+            return (CASCADE_MODE,)
         cli_app = getattr(self.app, "cli_app", None)
         if cli_app is not None and hasattr(cli_app, "config"):
             candidates = cli_app.config.get_available_modes(self._providers.keys())

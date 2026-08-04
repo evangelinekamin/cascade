@@ -127,6 +127,13 @@ class CascadeState:
         self.is_thinking: bool = False
         self.current_thought: str = ""
         self.fast_mode: bool = False
+        # Cascade mode is manual and explicit: /cascade turns it on, and every
+        # prompt is then a run rather than a chat turn. Never inferred from the
+        # prompt -- a run costs several times a normal turn, so it is the user's
+        # decision to make, not ours to guess.
+        self.cascade_mode: bool = False
+        # The mode to return to when cascade is switched back off.
+        self.mode_before_cascade: str = ""
         self._app: Optional["App"] = None
 
     @staticmethod

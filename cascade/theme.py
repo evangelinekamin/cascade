@@ -64,8 +64,19 @@ PROVIDER_ORDER = tuple(PROVIDER_TINT)
 # Bindings are data so setup and /model can make them user-configurable.
 # Defined in cascade.models (the one place model names live); re-exported here
 # because the widget layer historically imports them from the theme.
-MODES: dict[str, dict[str, str]] = MODE_BINDINGS
-MODE_CYCLE = tuple(MODES)
+CASCADE_MODE = "cascade"
+
+# Cascade is a mode, but never one of the four you cycle between: /cascade
+# toggles into it and while it is on it is the *only* mode, so Shift+Tab still
+# opens the strip and the strip visibly offers one thing. It binds to the plan
+# model because in a run that is the orchestrator -- the participant the user is
+# actually addressing. Keeping it out of MODE_CYCLE is what stops it appearing
+# in the ordinary rotation.
+MODES: dict[str, dict[str, str]] = {
+    **MODE_BINDINGS,
+    CASCADE_MODE: dict(MODE_BINDINGS["plan"]),
+}
+MODE_CYCLE = tuple(MODE_BINDINGS)
 
 
 def get_provider_tint(name: str) -> str:
