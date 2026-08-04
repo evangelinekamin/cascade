@@ -201,3 +201,49 @@ def test_apply_meta_runs_once():
         prov._apply_meta()
         prov._apply_meta()
     assert mm.call_count == 1
+
+
+def test_switching_models_re_derives_metadata():
+    """/model changes config.model on a LIVE provider.
+
+    A one-shot latch left every derived fact computed for whichever model came
+    first. Switching from a model that accepts `temperature` to a reasoning
+    model that rejects it kept sending it, and with require_parameters that
+    filters out every endpoint -- a 404 "No endpoints found that can handle
+    the requested parameters", which is exactly what a mid-session switch to
+    terra-pro produced.
+    """
+    prov = OpenRouterProvider(ProviderConfig(api_key="k", model="z-ai/glm-5.2"))
+
+    takes_temp = ModelMeta(128000, ("Decart",), (), supports_temperature=True)
+    with patch("cascade.providers.openrouter_meta.model_meta", return_value=takes_temp):
+        prov._apply_meta()
+    assert prov._temperature_to_send() is not None
+
+    # The user runs /model and lands on a reasoning model.
+    prov.config.model = "openai/gpt-5.6-terra-pro"
+    rejects_temp = ModelMeta(1050000, ("OpenAI",), (), supports_temperature=False)
+    with patch("cascade.providers.openrouter_meta.model_meta", return_value=rejects_temp):
+        prov._apply_meta()
+    assert prov._temperature_to_send() is None, (
+        "temperature must be dropped for a model whose endpoints reject it"
+    )
+
+    # ...and back again: the suppression must not be sticky either.
+    prov.config.model = "z-ai/glm-5.2"
+    with patch("cascade.providers.openrouter_meta.model_meta", return_value=takes_temp):
+        prov._apply_meta()
+    assert prov._temperature_to_send() is not None
+
+
+def test_metadata_is_not_re_fetched_for_the_same_model():
+    """Re-deriving per model must not mean re-deriving per request."""
+    prov = OpenRouterProvider(ProviderConfig(api_key="k", model="z-ai/glm-5.2"))
+    meta = ModelMeta(128000, ("Decart",), (), supports_temperature=True)
+    with patch(
+        "cascade.providers.openrouter_meta.model_meta", return_value=meta,
+    ) as fetch:
+        prov._apply_meta()
+        prov._apply_meta()
+        prov._apply_meta()
+    assert fetch.call_count == 1

@@ -32,7 +32,9 @@ class OpenRouterProvider(BaseProvider):
         self.base_url = config.base_url or "https://openrouter.ai/api/v1"
         self.client = httpx.Client(timeout=60.0)
         self._last_generation_id: Optional[str] = None
-        self._meta_applied = False
+        # Which model the derived metadata below was computed for; None until
+        # the first request. Re-derived whenever config.model changes.
+        self._meta_model: Optional[str] = None
         # Cleared when the model's endpoints reject `temperature` (a reasoning
         # model): sending it with require_parameters filters out every endpoint.
         self._send_temperature = True
@@ -45,9 +47,19 @@ class OpenRouterProvider(BaseProvider):
         prefers unquantized, fast, cheap endpoints when no order is pinned. Any
         failure leaves the configured defaults untouched.
         """
-        if self._meta_applied or not _META_ENABLED:
+        # Keyed on the MODEL, not a bare "have we run" latch. /model switches
+        # config.model on a live provider, and a one-shot latch left every
+        # derived fact computed for whichever model happened to come first --
+        # so switching from a model that accepts `temperature` to a reasoning
+        # model that rejects it kept sending it, and with require_parameters
+        # that filters out every endpoint: a 404 "No endpoints found that can
+        # handle the requested parameters".
+        if self._meta_model == self.config.model or not _META_ENABLED:
             return
-        self._meta_applied = True
+        self._meta_model = self.config.model
+        # Reset derived state before re-deriving: a stale False here would
+        # silently keep suppressing temperature for a model that wants it.
+        self._send_temperature = True
         try:
             from .openrouter_meta import model_meta
 
