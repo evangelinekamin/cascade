@@ -314,3 +314,18 @@ def test_budget_credits_from_many_workers_are_not_lost(repo, harness, monkeypatc
 
     # 4 tasks x 200 credits x $0.001 -- every one accounted for.
     assert result.spend.cost == pytest.approx(0.8, abs=1e-9)
+
+
+def test_outside_a_git_repository_the_run_says_what_to_do(tmp_path, monkeypatch, harness):
+    """git's own 'fatal: not a git repository' says what happened, not what to do."""
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    monkeypatch.chdir(plain)
+
+    result = _run(_plan(_task("1")))
+
+    assert result.outcome is RunOutcome.BLOCKED
+    assert "git init" in result.error
+    assert "not a git repository" in result.error
+    # And it still finished properly rather than raising.
+    assert any(type(e).__name__ == "RunFinished" for e in result.events)

@@ -174,7 +174,23 @@ def run_cascade(
 
     test_cmd = _test_command(app)
     verification_kind = classify_verification(test_cmd)
-    manager = WorktreeManager()
+
+    # A run is built entirely out of git worktrees: isolation, per-task diffs,
+    # integration and the checkpoint the user is told to inspect all depend on
+    # one. Outside a repository there is nothing to build on, and letting git's
+    # own "fatal: not a git repository" surface as the run's error tells the user
+    # what happened but not what to do about it.
+    try:
+        manager = WorktreeManager()
+    except Exception:
+        return finish(
+            passed=False, outcome=RunOutcome.BLOCKED, started=started_at,
+            error=(
+                "cascade runs work in isolated git worktrees, and this directory "
+                "is not a git repository. Run `git init` here first, or switch to "
+                "a repository."
+            ),
+        )
     integration_path = ""
     outcomes: list[TaskOutcome] = []
     failed_ids: set[str] = set()
