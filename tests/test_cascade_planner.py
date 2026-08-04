@@ -191,3 +191,28 @@ def test_the_tier_is_sized_to_the_plan_when_not_requested():
 
     assert budget_tier_of(small) == "quick"
     assert budget_tier_of(small, "thorough") == "thorough"
+
+
+def test_deeply_nested_json_degrades_instead_of_raising():
+    """RecursionError is not a ValueError, so it escaped the fallback."""
+    hostile = "{" * 6000 + "}" * 6000
+
+    plan, tier, error = parse_plan("do it", hostile)
+
+    assert len(plan) == 1
+    assert plan.tasks[0].prompt == "do it"
+    assert error == "" and tier == DEFAULT_TIER
+
+
+def test_a_pathological_response_parses_in_linear_time():
+    """`\\{[\\s\\S]*\\}` backtracks from every brace when none closes."""
+    import time
+
+    hostile = "{" * 200_000
+
+    start = time.monotonic()
+    plan, _tier, _error = parse_plan("do it", hostile)
+    elapsed = time.monotonic() - start
+
+    assert len(plan) == 1
+    assert elapsed < 1.0, f"took {elapsed:.1f}s"

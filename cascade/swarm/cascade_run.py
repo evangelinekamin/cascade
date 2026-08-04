@@ -151,6 +151,26 @@ def run_cascade(
             spend=spend, error=error,
         )
 
+    def close_out(reason: str) -> None:
+        """Give every task without a terminal event one, so the counts close.
+
+        A run that ends early leaves tasks mid-flight. Folded, they stay RUNNING
+        forever, and the summary counts only succeeded/failed/skipped -- so a
+        cancelled five-task run reports "5 tasks, 1 done" with three rows silently
+        unaccounted for in a transcript that is supposed to be the audit trail.
+        """
+        settled = {
+            e.task_id for e in events
+            if isinstance(e, (TaskFinished, TaskFailed, TaskSkipped))
+        }
+        for declared in events:
+            if not isinstance(declared, TaskDeclared):
+                continue
+            if declared.task_id in settled:
+                continue
+            settled.add(declared.task_id)
+            emit(TaskSkipped(task_id=declared.task_id, reason=reason))
+
     started_at = now()
     plan = orchestrator_plan
     for task in plan:
@@ -283,10 +303,22 @@ def run_cascade(
                     if task.id not in unseeded:
                         continue
                     failed_ids.add(task.id)
-                    emit(TaskFailed(
-                        task_id=task.id,
-                        reason="could not start from the earlier waves' work",
+                    reason = "could not start from the earlier waves' work"
+                    # It must land in `outcomes` too, not just in the events. The
+                    # final verdict is computed from outcomes, so a task that
+                    # failed here but was absent from them left a required task
+                    # failing while the run still reported SUCCEEDED.
+                    outcomes.append(TaskOutcome(
+                        task=task, passed=False, integrated=False,
+                        worktree_path=prepared.get(task.id, ""), error=reason,
                     ))
+                    if run_context is not None:
+                        run_context.task_status(
+                            task.id, task.description, TaskStatus.FAILED,
+                            owned_files=task.owns,
+                            worktree_path=prepared.get(task.id, ""), error=reason,
+                        )
+                    emit(TaskFailed(task_id=task.id, reason=reason))
                     for stranded in plan.dependents_of(task.id):
                         if stranded in skipped_ids or stranded in failed_ids:
                             continue
@@ -460,13 +492,28 @@ def run_cascade(
             passed=passed, outcome=outcome, worktree=integration_path,
             diff_stat=snapshot.diff_stat, changed=tuple(snapshot.changed_files),
             started=started_at, outcomes=tuple(outcomes),
-            verify=(len(outcomes) - len(failed_ids), len(outcomes)),
+            # Both numbers from `outcomes`: mixing it with `failed_ids`, which is
+            # a different population (it also holds tasks that never produced an
+            # outcome), could report a negative count of passing tasks.
+            verify=(sum(1 for o in outcomes if o.integrated), len(outcomes)),
             error="" if passed else "the merged result did not pass verification",
         )
     except RunCancelled as exc:
+        close_out("cancelled")
         return finish(
             passed=False, outcome=RunOutcome.CANCELLED, worktree=integration_path,
             started=started_at, outcomes=tuple(outcomes), error=str(exc) or "cancelled",
+        )
+    except Exception as exc:  # noqa: BLE001 - the run ends, but it ends properly
+        # Anything raised between waves -- a worktree that could not be created,
+        # a commit that failed on a full disk -- would otherwise skip finish()
+        # entirely: no RunFinished, no result, and no mention of the integration
+        # worktree that cleanup deliberately preserved with real merged work in
+        # it. Losing the run is bad; losing the path to its output is worse.
+        close_out(f"the run stopped: {exc}")
+        return finish(
+            passed=False, outcome=RunOutcome.FAILED, worktree=integration_path,
+            started=started_at, outcomes=tuple(outcomes), error=str(exc),
         )
     finally:
         try:

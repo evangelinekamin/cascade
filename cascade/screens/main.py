@@ -968,10 +968,8 @@ class MainScreen(Screen):
                 self._emit_for_run(
                     run, self._on_stream_activity, f"plan warning: {plan_error}",
                 )
-            self._emit_for_run(
-                run, self._on_stream_chunk,
-                describe_plan(plan, budget_tier_of(plan, tier), plan.notes) + "\n\n",
-            )
+            plan_block = describe_plan(plan, budget_tier_of(plan, tier), plan.notes)
+            self._emit_for_run(run, self._on_stream_chunk, plan_block + "\n\n")
 
             result = run_cascade(
                 cli_app,
@@ -991,8 +989,12 @@ class MainScreen(Screen):
 
             summary = "\n".join(transcript_lines(result.events))
             self._emit_for_run(run, self._on_stream_chunk, summary)
+            # What is persisted must match what was shown. Recording only the
+            # summary dropped the plan block from history, so /resume replayed a
+            # turn whose first half had silently gone missing.
+            full_text = f"{plan_block}\n\n{summary}"
             if hasattr(cli_app, "record_turn"):
-                cli_app.record_turn(provider_name, prompt, summary)
+                cli_app.record_turn(provider_name, prompt, full_text)
 
             spend = result.spend
             live_run.annotate(
@@ -1013,7 +1015,7 @@ class MainScreen(Screen):
             self._emit_for_run(run, self.app.state.set_context_anchor, None)
             self._emit_for_run(run, self._refresh_context_display)
             self._emit_for_run(
-                run, self._on_stream_done, provider_name, summary,
+                run, self._on_stream_done, provider_name, full_text,
                 spend.input_tokens if spend else 0,
                 spend.output_tokens if spend else 0,
                 (), (), terminal=True,
@@ -1025,7 +1027,13 @@ class MainScreen(Screen):
             live_run.finish(RunOutcome.FAILED, error=str(exc))
             self._emit_for_run(run, self._on_stream_error, str(exc), terminal=True)
         finally:
-            self._emit_for_run(run, self._on_cascade_stop)
+            # Unconditional, NOT _emit_for_run: that path drops callbacks once
+            # _active_run is None, and the terminal stream_done/stream_error
+            # above clears it. Routing teardown through the same gate meant the
+            # dock was never removed on ANY path -- it stayed pinned above the
+            # composer, frozen mid-run, through every later turn. Cancellation
+            # was worse, since _interrupt_active_run clears _active_run first.
+            self.app.call_from_thread(self._on_cascade_stop)
 
     def _on_cascade_start(self, objective: str) -> None:
         try:

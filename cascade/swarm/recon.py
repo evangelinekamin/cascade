@@ -17,6 +17,7 @@ and an unbounded repository dump would crowd out the thing it is meant to
 inform.
 """
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 # Enough to characterise a subsystem, not so much that it displaces the request
@@ -141,14 +142,25 @@ def run_recon(
             on_action(line)
 
     request = f"{context}\n\nRequest:\n{objective}" if context else objective
+    # Provider-side cancellation runs through cancellation_scope, not through
+    # the tools: passing the token to WorkspaceTools alone stops the next tool
+    # call but lets a 16-round loop's model calls and its final long report run
+    # to completion. Every other lane wraps this; recon was the one that did not.
+    scope = getattr(provider, "cancellation_scope", None)
+    guarded = (
+        scope(cancel_token)
+        if callable(scope) and cancel_token is not None
+        else nullcontext()
+    )
     try:
-        response, log = provider.ask_with_tools(
-            [{"role": "user", "content": request, "provider": "openrouter"}],
-            workspace.build_read_only(),
-            system=_RECON_SYSTEM,
-            max_rounds=max_rounds,
-            on_tool_event=tool_event,
-        )
+        with guarded:
+            response, log = provider.ask_with_tools(
+                [{"role": "user", "content": request, "provider": "openrouter"}],
+                workspace.build_read_only(),
+                system=_RECON_SYSTEM,
+                max_rounds=max_rounds,
+                on_tool_event=tool_event,
+            )
     except Exception as exc:  # noqa: BLE001 - a bad scout must not fail the run
         return ReconReport(error=str(exc))
 

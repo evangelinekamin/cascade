@@ -266,3 +266,54 @@ def test_a_slash_command_still_works_while_cascade_is_on(monkeypatch):
     screen._cmd_handler.handle.assert_called_once_with("/cascade")
     screen._provider_worker.assert_not_called()
     screen._cascade_worker.assert_not_called()
+
+
+def test_the_dock_is_torn_down_even_after_the_terminal_callback(monkeypatch):
+    """_emit_for_run drops callbacks once _active_run is None, and the terminal
+    stream_done clears it -- so routing teardown through the same gate left the
+    checklist pinned above the composer forever, on every path including success.
+    """
+    from unittest.mock import MagicMock
+
+    from cascade.screens.main import MainScreen
+    from cascade.swarm.lifecycle import RunContext
+
+    screen = MainScreen.__new__(MainScreen)
+    run = RunContext(objective="x")
+    screen._active_run = run
+    stopped = []
+    screen._on_cascade_stop = lambda: stopped.append(True)
+
+    app = MagicMock()
+    app.call_from_thread.side_effect = lambda fn, *a: fn(*a)
+    monkeypatch.setattr(type(screen), "app", property(lambda self: app))
+
+    # The terminal callback clears _active_run, exactly as a finished run does.
+    screen._call_for_run(run, lambda: None, terminal=True)
+    assert screen._active_run is None
+
+    # Teardown must still happen.
+    screen.app.call_from_thread(screen._on_cascade_stop)
+    assert stopped == [True]
+
+
+def test_emit_for_run_would_have_dropped_the_teardown(monkeypatch):
+    """Documents why the fix is call_from_thread rather than _emit_for_run."""
+    from unittest.mock import MagicMock
+
+    from cascade.screens.main import MainScreen
+    from cascade.swarm.lifecycle import RunContext
+
+    screen = MainScreen.__new__(MainScreen)
+    run = RunContext(objective="x")
+    screen._active_run = run
+    dropped = []
+
+    app = MagicMock()
+    app.call_from_thread.side_effect = lambda fn, *a: fn(*a)
+    monkeypatch.setattr(type(screen), "app", property(lambda self: app))
+
+    screen._call_for_run(run, lambda: None, terminal=True)
+    screen._emit_for_run(run, lambda: dropped.append(True))
+
+    assert dropped == []  # gated out -- which is the bug this replaced

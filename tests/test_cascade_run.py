@@ -329,3 +329,87 @@ def test_outside_a_git_repository_the_run_says_what_to_do(tmp_path, monkeypatch,
     assert "not a git repository" in result.error
     # And it still finished properly rather than raising.
     assert any(type(e).__name__ == "RunFinished" for e in result.events)
+
+
+def test_an_unseeded_task_makes_the_run_not_succeed(repo, harness, monkeypatch):
+    """It must reach `outcomes`, or the verdict is computed without it."""
+    from cascade.swarm.worktree import WorktreeManager
+
+    real_apply = WorktreeManager.apply_patch
+
+    def flaky_apply(self, worktree_path, patch):
+        if "w2_" in worktree_path:
+            return False
+        return real_apply(self, worktree_path, patch)
+
+    monkeypatch.setattr(WorktreeManager, "apply_patch", flaky_apply)
+
+    # Task 2 has no dependents, so nothing lands in skipped_ids to catch it.
+    result = _run(_plan(_task("1"), _task("2", ["1"])))
+
+    assert not result.passed
+    assert result.outcome is not RunOutcome.SUCCEEDED
+    assert {o.task.id for o in result.outcomes} == {"1", "2"}
+
+
+def test_verify_counts_are_never_negative(repo, harness, monkeypatch):
+    from cascade.swarm.events import RunFinished
+    from cascade.swarm.worktree import WorktreeManager
+
+    real_apply = WorktreeManager.apply_patch
+    monkeypatch.setattr(
+        WorktreeManager, "apply_patch",
+        lambda self, p, patch: False if "w2_" in p else real_apply(self, p, patch),
+    )
+
+    result = _run(_plan(_task("1"), _task("2", ["1"]), _task("3", ["1"])))
+
+    finished = [e for e in result.events if isinstance(e, RunFinished)][-1]
+    assert finished.verify_passed >= 0
+    assert finished.verify_passed <= finished.verify_total
+
+
+def test_an_unexpected_error_still_finishes_the_run_and_names_the_worktree(repo, harness, monkeypatch):
+    """Losing the run is bad; losing the path to its merged output is worse."""
+    from cascade.swarm.events import RunFinished
+    from cascade.swarm.worktree import WorktreeManager
+
+    calls = {"n": 0}
+    real_prepare = WorktreeManager.prepare
+
+    def explode_later(self, provider):
+        calls["n"] += 1
+        if provider.startswith("w2_"):
+            raise RuntimeError("no space left on device")
+        return real_prepare(self, provider)
+
+    monkeypatch.setattr(WorktreeManager, "prepare", explode_later)
+
+    result = _run(_plan(_task("1"), _task("2", ["1"])))
+
+    assert result.outcome is RunOutcome.FAILED
+    assert "no space left" in result.error
+    finished = [e for e in result.events if isinstance(e, RunFinished)]
+    assert len(finished) == 1
+    assert finished[0].worktree  # the merged work is still findable
+
+
+def test_no_task_is_left_running_when_a_run_ends_early(repo, harness, monkeypatch):
+    """A cancelled run must not leave rows unaccounted for in the audit trail."""
+    from cascade.swarm.events import fold
+    from cascade.swarm.worktree import WorktreeManager
+
+    real_prepare = WorktreeManager.prepare
+
+    def explode_later(self, provider):
+        if provider.startswith("w2_"):
+            raise RuntimeError("boom")
+        return real_prepare(self, provider)
+
+    monkeypatch.setattr(WorktreeManager, "prepare", explode_later)
+
+    result = _run(_plan(_task("1"), _task("2", ["1"]), _task("3", ["2"])))
+
+    view = fold(result.events)
+    assert all(t.status is not TaskStatus.RUNNING for t in view.tasks)
+    assert all(t.status is not TaskStatus.PENDING for t in view.tasks)

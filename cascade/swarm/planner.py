@@ -59,6 +59,18 @@ def orchestrator_system() -> str:
     return _ORCHESTRATOR_SYSTEM
 
 
+def _json_blob(response: str) -> str:
+    """The outermost {...} span, found linearly.
+
+    A `\\{[\\s\\S]*\\}` search backtracks from every `{` when no closing brace
+    follows, which is quadratic: a response of ~100k unmatched braces stalls the
+    worker thread for seconds. find/rfind is equivalent here and linear.
+    """
+    start = response.find("{")
+    end = response.rfind("}")
+    return response[start:end + 1] if 0 <= start < end else ""
+
+
 def _as_id(raw: object, index: int) -> str:
     text = str(raw if raw is not None else "").strip()
     return text if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", text) else str(index)
@@ -82,12 +94,15 @@ def parse_plan(objective: str, response: str) -> "tuple[Plan, str, str]":
     fallback = Plan(
         tasks=(CascadeTask(id="1", description=objective, prompt=objective),)
     )
-    match = re.search(r"\{[\s\S]*\}", response or "")
-    if not match:
+    blob = _json_blob(response or "")
+    if not blob:
         return fallback, DEFAULT_TIER, ""
     try:
-        data = json.loads(match.group())
-    except json.JSONDecodeError:
+        data = json.loads(blob)
+    except (json.JSONDecodeError, RecursionError, ValueError):
+        # RecursionError is not a ValueError, so deeply nested JSON -- which a
+        # degenerate model will happily emit -- used to escape the fallback this
+        # function exists to provide and fail the whole run.
         return fallback, DEFAULT_TIER, ""
     if not isinstance(data, dict):
         return fallback, DEFAULT_TIER, ""
