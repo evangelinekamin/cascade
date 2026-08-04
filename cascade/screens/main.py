@@ -27,6 +27,7 @@ from ..widgets.message import (
 )
 from ..widgets.autocomplete import AutocompleteDropdown
 from ..widgets.input_frame import InputFrame, ChatTextArea
+from ..widgets.cascade_panel import CascadeRunPanel
 from ..widgets.run_panel import RunPanel
 from ..widgets.status_bar import StatusBar
 from ..widgets.stream_message import StreamMessage
@@ -289,6 +290,7 @@ class MainScreen(Screen):
         # nothing docks, so nothing can ever overlap or hide the composer.
         # Idle widgets collapse to zero height; the transcript absorbs the rest.
         yield RunPanel(id="run_panel")
+        yield CascadeRunPanel(id="cascade_panel")
         yield QueuePreview(id="queue_preview")
         yield AutocompleteDropdown(id="autocomplete")
         yield InputFrame(
@@ -793,6 +795,27 @@ class MainScreen(Screen):
         # capability-constrained workflow. This is intentionally after request
         # hooks/compaction, but before ordinary chat dispatch. Slash commands are
         # retained as explicit overrides and debugging controls.
+        # Cascade mode short-circuits routing entirely. The user decided this
+        # prompt is a run when they typed /cascade, so paying a router call to
+        # re-derive that would be slower and less honest than believing them.
+        # `is True` rather than truthiness: the flag is a bool by contract, and
+        # a stand-in state object's auto-created attribute would otherwise route
+        # every prompt in the test suite into a full cascade run.
+        if getattr(self.app.state, "cascade_mode", False) is True:
+            from ..conversation import build_lane_context
+
+            self._cascade_worker(
+                cli_app, prompt, provider_name,
+                run if managed_run else None,
+                context=build_lane_context(
+                    list(self.app.state.messages)[:-1], provider_name,
+                    policy=self._memory_policy,
+                    episodes=list(self.app.state.episodes),
+                    compaction_summary=self.app.state.compaction_summary,
+                ),
+            )
+            return
+
         from ..swarm.auto import WorkflowKind, select_workflow, should_auto_orchestrate
 
         if should_auto_orchestrate(cli_app, self._mode):
@@ -862,6 +885,135 @@ class MainScreen(Screen):
                 cli_app, prov, messages, provider_name, final_system,
                 run if managed_run else None,
             )
+
+    def _cascade_worker(
+        self,
+        cli_app,
+        prompt: str,
+        provider_name: str,
+        run: RunContext | None = None,
+        *,
+        context: str = "",
+    ) -> None:
+        """Plan and execute one cascade run, streaming its events to the panel."""
+        from ..swarm.auto import _lane_provider
+        from ..swarm.cascade_run import run_cascade
+        from ..swarm.events import transcript_lines
+        from ..swarm.planner import budget_tier_of, describe_plan, plan_cascade
+        from ..swarm.roles import ORCHESTRATOR, RECON, VERIFIER, WORKER, resolve_roles
+
+        roles = resolve_roles(cli_app.config)
+        prefs = cli_app.config.get_orchestration_config().get(
+            "provider_preferences", {},
+        ) or {}
+
+        def lane(role_name: str):
+            role = roles[role_name]
+            return _lane_provider(cli_app, role.provider, role.model, dict(prefs))
+
+        live_run = run or RunContext(
+            objective=prompt, workflow="cascade", provider=provider_name,
+        )
+        live_run.start(workflow="cascade")
+
+        events: list = []
+
+        def on_event(event) -> None:
+            live_run.checkpoint()
+            events.append(event)
+            self._emit_for_run(run, self._on_cascade_event, list(events))
+
+        try:
+            self._emit_for_run(run, self._on_cascade_start, prompt)
+            self._emit_for_run(
+                run, self._on_stream_activity, "orchestrator: decomposing the request",
+            )
+            plan, tier, plan_error = plan_cascade(
+                lane(ORCHESTRATOR), prompt, context=context,
+            )
+            live_run.checkpoint()
+            if plan_error:
+                self._emit_for_run(
+                    run, self._on_stream_activity, f"plan warning: {plan_error}",
+                )
+            self._emit_for_run(
+                run, self._on_stream_chunk,
+                describe_plan(plan, budget_tier_of(plan, tier), plan.notes) + "\n\n",
+            )
+
+            result = run_cascade(
+                cli_app,
+                prompt,
+                worker_provider=lane(WORKER),
+                worker_model=roles[WORKER].model,
+                orchestrator_plan=plan,
+                budget_tier=budget_tier_of(plan, tier),
+                escalation_provider=lane(VERIFIER),
+                escalation_model=roles[VERIFIER].model,
+                verifier_model=roles[RECON].model,
+                on_event=on_event,
+                cancel_token=live_run.token,
+                run_context=live_run,
+                context=context,
+            )
+            live_run.checkpoint()
+
+            summary = "\n".join(transcript_lines(result.events))
+            self._emit_for_run(run, self._on_stream_chunk, summary)
+            if hasattr(cli_app, "record_turn"):
+                cli_app.record_turn(provider_name, prompt, summary)
+
+            spend = result.spend
+            live_run.annotate(
+                changed_files=list(result.changed_files),
+                diff_stat=result.diff_stat,
+                worktree_path=result.worktree_path,
+                tasks=len(result.plan),
+                budget_tier=budget_tier_of(plan, tier),
+            )
+            live_run.finish(
+                result.outcome,
+                input_tokens=spend.input_tokens if spend else 0,
+                output_tokens=spend.output_tokens if spend else 0,
+                cost=spend.cost if spend else 0.0,
+            )
+            # Orchestration ran in lane clones, so the base provider's context
+            # anchor is stale for this turn. Unknown is the honest display.
+            self._emit_for_run(run, self.app.state.set_context_anchor, None)
+            self._emit_for_run(run, self._refresh_context_display)
+            self._emit_for_run(
+                run, self._on_stream_done, provider_name, summary,
+                spend.input_tokens if spend else 0,
+                spend.output_tokens if spend else 0,
+                (), (), terminal=True,
+            )
+        except RunCancelled as exc:
+            live_run.finish(RunOutcome.CANCELLED, error=str(exc))
+            self._emit_for_run(run, self._on_stream_error, str(exc), terminal=True)
+        except Exception as exc:  # noqa: BLE001 - one run, not the session
+            live_run.finish(RunOutcome.FAILED, error=str(exc))
+            self._emit_for_run(run, self._on_stream_error, str(exc), terminal=True)
+        finally:
+            self._emit_for_run(run, self._on_cascade_stop)
+
+    def _on_cascade_start(self, objective: str) -> None:
+        try:
+            self.query_one(CascadeRunPanel).start(objective)
+        except Exception:
+            pass
+
+    def _on_cascade_event(self, events: list) -> None:
+        try:
+            self.query_one(CascadeRunPanel).update_from(events)
+        except Exception:
+            pass
+
+    def _on_cascade_stop(self) -> None:
+        """The dock vanishes; the appended summary is the permanent record."""
+        try:
+            self.query_one(CascadeRunPanel).stop()
+        except Exception:
+            pass
 
     def _auto_orchestration_worker(
         self,
@@ -1769,7 +1921,7 @@ class MainScreen(Screen):
         # below needs no special case, it just gets a one-element sequence.
         # Planning and testing happen inside the run now, not as modes you
         # switch between by hand.
-        if getattr(self.app.state, "cascade_mode", False):
+        if getattr(self.app.state, "cascade_mode", False) is True:
             from ..theme import CASCADE_MODE
 
             return (CASCADE_MODE,)

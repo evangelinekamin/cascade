@@ -144,7 +144,8 @@ class CascadeRunPanel(Static):
             label_width = max(12, width - 34)
             rows.append(fields([
                 (task.glyph, 3, _STATUS_STYLE.get(task.status, PALETTE.ghost), "right"),
-                (f"{numbers[task.task_id]}.", 4, PALETTE.faint, "left"),
+                ("", 1, None, "left"),
+                (f"{numbers[task.task_id]}.", 3, PALETTE.faint, "left"),
                 (
                     task.description,
                     label_width,
@@ -159,8 +160,9 @@ class CascadeRunPanel(Static):
             rows.append(section_rule("", width))
             for task in tails:
                 rows.append(fields([
-                    (str(numbers[task.task_id]), 4, PALETTE.faint, "right"),
-                    (task.action, max(0, width - 5), PALETTE.text_dim, "left"),
+                    (str(numbers[task.task_id]), 3, PALETTE.faint, "right"),
+                    ("", 1, None, "left"),
+                    (task.action, max(0, width - 4), PALETTE.text_dim, "left"),
                 ], fill=width))
 
         return stack(rows)

@@ -172,3 +172,81 @@ def test_cascade_is_a_listed_command():
     from cascade.commands import COMMANDS
 
     assert any(c.name == "cascade" for c in COMMANDS)
+
+
+# -- dispatch: a prompt in cascade mode is a run, not a chat turn ------------
+
+
+def _dispatch_screen(monkeypatch, *, cascade_on: bool):
+    """A MainScreen wired the way tests/test_auto_orchestration.py wires one."""
+    from unittest.mock import MagicMock
+
+    from textual.message_pump import active_app
+
+    from cascade.screens.main import MainScreen
+
+    cli_app = MagicMock()
+    cli_app.providers = {"openai": MagicMock()}
+    cli_app.prompt_pipeline.build.return_value = ""
+    cli_app.context_builder = MagicMock(source_count=0)
+    cli_app.hook_runner.emit.return_value = None
+
+    app = MagicMock()
+    app.cli_app = cli_app
+    app.state.messages = []
+    app.state.episodes = []
+    app.state.compaction_summary = ""
+    app.state.cascade_mode = cascade_on
+    app.call_from_thread.side_effect = lambda fn, *args: fn(*args)
+
+    screen = MainScreen(
+        active_provider="openai", mode="build", providers=cli_app.providers,
+    )
+    screen._cascade_worker = MagicMock()
+    screen._auto_orchestration_worker = MagicMock()
+    return screen, app, active_app
+
+
+def test_cascade_mode_sends_the_prompt_to_a_run(monkeypatch):
+    screen, app, active_app = _dispatch_screen(monkeypatch, cascade_on=True)
+
+    token = active_app.set(app)
+    try:
+        screen._provider_worker("add rate limiting", "openai")
+    finally:
+        active_app.reset(token)
+
+    screen._cascade_worker.assert_called_once()
+    # No router call: the user already decided with /cascade.
+    screen._auto_orchestration_worker.assert_not_called()
+
+
+def test_cascade_mode_off_leaves_the_ordinary_path_alone(monkeypatch):
+    screen, app, active_app = _dispatch_screen(monkeypatch, cascade_on=False)
+
+    token = active_app.set(app)
+    try:
+        screen._provider_worker("add rate limiting", "openai")
+    finally:
+        active_app.reset(token)
+
+    screen._cascade_worker.assert_not_called()
+
+
+def test_a_stand_in_state_object_never_triggers_a_run(monkeypatch):
+    """A MagicMock attribute is truthy; a cascade run must not start by accident."""
+    from unittest.mock import MagicMock
+
+    screen, app, active_app = _dispatch_screen(monkeypatch, cascade_on=False)
+    app.state = MagicMock()  # every attribute auto-creates, and is truthy
+    app.state.messages = []
+    app.state.episodes = []
+    app.state.compaction_summary = ""
+
+    token = active_app.set(app)
+    try:
+        screen._provider_worker("add rate limiting", "openai")
+    finally:
+        active_app.reset(token)
+
+    screen._cascade_worker.assert_not_called()
