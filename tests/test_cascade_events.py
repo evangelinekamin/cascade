@@ -140,6 +140,7 @@ def test_the_summary_keeps_failures_expanded_and_collapses_successes():
 
     assert "cascade done" in text
     assert "✓ 1" in text and "✗ 1 failed" in text
+    assert "retrys" not in text
     # The failing task keeps its reason in the summary; the successful one does not
     # get a second block.
     assert text.count("ConnectionRefused") == 2  # its own line, and the summary
@@ -226,3 +227,30 @@ def test_the_summary_uses_a_readable_duration():
     events = [RunFinished(seconds=277)]
 
     assert "4:37" in transcript_lines(events)[0]
+
+
+def test_a_clean_run_summary_mentions_no_failures_or_retries():
+    """Zeroes are not news; printing them invites the reader to hunt for a problem."""
+    events = [
+        TaskDeclared(task_id="1", description="do it"),
+        TaskStarted(task_id="1"), TaskFinished(task_id="1", seconds=30),
+        RunFinished(seconds=44, verify_passed=1, verify_total=1),
+    ]
+    text = "\n".join(transcript_lines(events))
+
+    assert "failed" not in text
+    assert "skipped" not in text
+    assert "retr" not in text
+    assert "✓ 1" in text
+
+
+def test_retries_are_pluralised_correctly():
+    events = [
+        TaskDeclared(task_id="1", description="a"),
+        TaskEscalated(task_id="1", from_model="x", to_model="y"),
+        TaskEscalated(task_id="1", from_model="y", to_model="z"),
+        RunFinished(seconds=10),
+    ]
+    text = "\n".join(transcript_lines(events))
+
+    assert "2 retries" in text and "retrys" not in text

@@ -253,8 +253,9 @@ def fold(events: "list[RunEvent] | tuple[RunEvent, ...]") -> RunView:
 # -- the transcript projection ----------------------------------------------
 
 
-def _plural(count: int, noun: str) -> str:
-    return f"{count} {noun}" + ("" if count == 1 else "s")
+def _plural(count: int, singular: str, plural: str = "") -> str:
+    """Explicit plural form: naive "+s" produces "retrys"."""
+    return f"{count} {singular if count == 1 else (plural or singular + 's')}"
 
 
 def duration(seconds: float) -> str:
@@ -323,9 +324,17 @@ def _finish_lines(event: RunFinished, view: RunView) -> list[str]:
     skipped = sum(1 for t in view.tasks if t.status is TaskStatus.SKIPPED)
     head = (
         f"── cascade done ── {duration(event.seconds)} · "
-        f"{_plural(len(view.tasks), 'task')} · {_plural(view.retries, 'retry')}"
+        f"{_plural(len(view.tasks), 'task')}"
     )
-    counts = f"✓ {succeeded}   ✗ {len(view.failed)} failed   · {skipped} skipped"
+    # A retry count of zero is not news; mentioning it invites the reader to
+    # wonder what went wrong when nothing did.
+    if view.retries:
+        head += f" · {_plural(view.retries, 'retry', 'retries')}"
+    counts = f"✓ {succeeded}"
+    if view.failed:
+        counts += f"   ✗ {len(view.failed)} failed"
+    if skipped:
+        counts += f"   · {skipped} skipped"
     lines = [head, counts]
     if event.diffstat:
         lines.append(f"changed: {event.diffstat}")
