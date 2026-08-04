@@ -12,7 +12,8 @@ which is a better signal than anything a planner could guess up front. What the
 planner does know is how big the job is, and that is exactly what a tier says.
 """
 
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
@@ -60,18 +61,25 @@ class Spend:
     """Running total for one cascade run.
 
     Mutable on purpose: it is the one piece of a run that genuinely accumulates
-    across threads, and every worker credits into it as calls complete.
+    across threads, and every worker credits into it as calls complete. Which is
+    also why it locks -- ``+=`` is a read-modify-write, so concurrent workers can
+    interleave and lose an update, and a budget that silently undercounts is a
+    budget that does not stop the run it was meant to stop.
     """
 
     budget: Budget
     cost: float = 0.0
     input_tokens: int = 0
     output_tokens: int = 0
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False,
+    )
 
     def credit(self, cost: float = 0.0, input_tokens: int = 0, output_tokens: int = 0) -> None:
-        self.cost += max(0.0, cost)
-        self.input_tokens += max(0, input_tokens)
-        self.output_tokens += max(0, output_tokens)
+        with self._lock:
+            self.cost += max(0.0, cost)
+            self.input_tokens += max(0, input_tokens)
+            self.output_tokens += max(0, output_tokens)
 
     @property
     def exhausted(self) -> bool:

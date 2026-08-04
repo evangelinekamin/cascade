@@ -237,21 +237,50 @@ def run_cascade(
             # prepared serially -- the manager is not thread-safe -- and only the
             # build loop below runs concurrently.
             prepared: dict[str, str] = {}
+            unseeded: set[str] = set()
             seed = manager.diff_patch(integration_path) if wave_index > 1 else ""
             for order, task in enumerate(runnable, start=1):
                 spot = manager.prepare(f"w{wave_index}_t{order:02d}")
                 if seed:
-                    manager.apply_patch(spot.path, seed)
-                    # Everything up to here is context, not this task's work; without
-                    # moving the baseline the seed reappears in its diff and lands
-                    # in the integration a second time.
-                    manager.rebaseline(spot.path)
+                    if manager.apply_patch(spot.path, seed):
+                        # Everything up to here is context, not this task's work;
+                        # without moving the baseline the seed reappears in its
+                        # diff and lands in the integration a second time.
+                        manager.rebaseline(spot.path)
+                    else:
+                        # Running anyway would mean executing a task against a
+                        # tree missing the very work it declared a dependency
+                        # on -- it would either duplicate that work or build on
+                        # something that is not there. Failing loudly is the
+                        # honest outcome, and it strands the right dependents.
+                        unseeded.add(task.id)
                 prepared[task.id] = spot.path
                 if run_context is not None:
                     run_context.task_status(
                         task.id, task.description, TaskStatus.PENDING,
                         owned_files=task.owns, worktree_path=spot.path,
                     )
+
+            if unseeded:
+                runnable = [t for t in runnable if t.id not in unseeded]
+                for task in plan.tasks:
+                    if task.id not in unseeded:
+                        continue
+                    failed_ids.add(task.id)
+                    emit(TaskFailed(
+                        task_id=task.id,
+                        reason="could not start from the earlier waves' work",
+                    ))
+                    for stranded in plan.dependents_of(task.id):
+                        if stranded in skipped_ids or stranded in failed_ids:
+                            continue
+                        skipped_ids.add(stranded)
+                        emit(TaskSkipped(
+                            task_id=stranded,
+                            reason=f"depends on {task.description}, which failed",
+                        ))
+                if not runnable:
+                    continue
 
             def build(task: CascadeTask) -> TaskOutcome:
                 if cancel_token is not None:

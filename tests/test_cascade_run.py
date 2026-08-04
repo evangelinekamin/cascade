@@ -266,3 +266,51 @@ def test_a_budget_halt_strands_every_later_wave_not_just_this_one(repo, harness,
         assert by_id[task_id].status is TaskStatus.SKIPPED
         assert "budget" in by_id[task_id].reason
     assert all(t.status is not TaskStatus.PENDING for t in view.tasks)
+
+
+def test_a_task_that_cannot_be_seeded_fails_rather_than_running_blind(repo, harness, monkeypatch):
+    """Running anyway means building against a tree missing the dependency."""
+    from cascade.swarm.events import fold
+    from cascade.swarm.worktree import WorktreeManager
+
+    real_apply = WorktreeManager.apply_patch
+
+    def flaky_apply(self, worktree_path, patch):
+        # Fail only when seeding a wave-2 task worktree, not when integrating.
+        if "w2_" in worktree_path:
+            return False
+        return real_apply(self, worktree_path, patch)
+
+    monkeypatch.setattr(WorktreeManager, "apply_patch", flaky_apply)
+
+    result = _run(_plan(_task("1"), _task("2", ["1"]), _task("3", ["2"])))
+
+    view = fold(result.events)
+    by_id = {t.task_id: t for t in view.tasks}
+    assert by_id["1"].status is TaskStatus.SUCCEEDED
+    assert by_id["2"].status is TaskStatus.FAILED
+    assert "earlier waves" in by_id["2"].reason
+    # And its dependent is stranded rather than run against a broken base.
+    assert by_id["3"].status is TaskStatus.SKIPPED
+    assert "2" not in harness["seen"]  # it never ran
+
+
+def test_budget_credits_from_many_workers_are_not_lost(repo, harness, monkeypatch):
+    """`+=` is a read-modify-write; concurrent workers can interleave."""
+    import cascade.swarm.cascade_run as mod
+
+    real = mod.run_verified_task
+
+    def crediting(provider, worktree_path, task, test_cmd, **kwargs):
+        on_cost = kwargs.get("on_cost")
+        for _ in range(200):
+            if on_cost:
+                on_cost(0.001)
+        return real(provider, worktree_path, task, test_cmd, **kwargs)
+
+    monkeypatch.setattr(mod, "run_verified_task", crediting)
+
+    result = _run(_plan(*[_task(str(i)) for i in range(1, 5)]), budget_tier="thorough")
+
+    # 4 tasks x 200 credits x $0.001 -- every one accounted for.
+    assert result.spend.cost == pytest.approx(0.8, abs=1e-9)
