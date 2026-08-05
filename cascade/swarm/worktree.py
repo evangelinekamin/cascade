@@ -10,6 +10,36 @@ import subprocess
 import tempfile
 
 
+# Verification runs the project's own test command, and running it rewrites
+# lockfiles and build output. Those are not the worker's contribution, but they
+# land in its diff all the same -- so the first task to integrate brings a
+# lockfile, the second collides on it, and a complete task is discarded over a
+# file nobody wrote. `scoring.py` already excludes these from a judged diff for
+# the same reason; an integrated diff needs it more, because there the noise
+# does not merely mislead, it destroys work.
+GENERATED_EXCLUDES = (
+    ":(exclude)package-lock.json",
+    ":(exclude)npm-shrinkwrap.json",
+    ":(exclude)yarn.lock",
+    ":(exclude)pnpm-lock.yaml",
+    ":(exclude)bun.lockb",
+    ":(exclude)Cargo.lock",
+    ":(exclude)poetry.lock",
+    ":(exclude)Pipfile.lock",
+    ":(exclude)composer.lock",
+    ":(exclude)Gemfile.lock",
+    ":(exclude)go.sum",
+    ":(exclude)*.lock",
+    # Both forms per directory: `**/dist/**` does not match a top-level `dist/`,
+    # which is exactly where a single-package project puts its build output.
+    *(
+        spec
+        for name in ("node_modules", "dist", "build", ".next", "target")
+        for spec in (f":(exclude){name}/**", f":(exclude)**/{name}/**")
+    ),
+)
+
+
 @dataclass(frozen=True)
 class PreparedWorktree:
     """A per-provider git worktree prepared from the current repo state."""
@@ -109,9 +139,8 @@ class WorktreeManager:
         baseline_ref = self._baseline_refs.get(worktree_path, "HEAD")
         self._discard_untracked_generated_artifacts(worktree_path, baseline_ref)
         self._git(["add", "-N", "."], cwd=worktree_path, check=False)
-        args = ["diff", "--binary", baseline_ref]
-        if only:
-            args += ["--", *_as_pathspecs(only)]
+        args = ["diff", "--binary", baseline_ref, "--", *(_as_pathspecs(only) or ["."])]
+        args += GENERATED_EXCLUDES
         return self._git(args, cwd=worktree_path, check=False)
 
     def apply_patch(self, worktree_path: str, patch: str) -> bool:
@@ -169,7 +198,7 @@ class WorktreeManager:
             if content is None:
                 target.unlink(missing_ok=True)
             else:
-                target.write_text(content)
+                target.write_bytes(content)
         self._git(["add", "-A"], cwd=worktree_path, check=False)
         return False
 
@@ -223,17 +252,27 @@ class WorktreeManager:
         return tuple(dict.fromkeys(paths))
 
     @staticmethod
-    def _read_if_exists(path: Path) -> "str | None":
+    def _read_if_exists(path: Path) -> "bytes | None":
+        """Contents, or None only when the file is genuinely absent.
+
+        Bytes rather than text, and the missing case distinguished from the
+        unreadable one. Reading as text conflated "no such file" with "not
+        UTF-8", so rolling back a conflicting patch deleted every tracked
+        binary it touched -- a PNG removed from the integration tree the user
+        was about to land -- and rewrote CRLF files to LF on the way past.
+        """
         try:
-            return path.read_text()
-        except Exception:
+            return path.read_bytes()
+        except FileNotFoundError:
             return None
+        except OSError:
+            return b""
 
     @staticmethod
     def _has_conflict_markers(root: Path, paths: tuple[str, ...]) -> bool:
         for rel in paths:
             content = WorktreeManager._read_if_exists(root / rel)
-            if content and "<<<<<<<" in content:
+            if content and b"<<<<<<<" in content:
                 return True
         return False
 

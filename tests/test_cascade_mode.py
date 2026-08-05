@@ -426,7 +426,9 @@ def test_the_planning_turn_calls_its_collaborators_correctly(monkeypatch, tmp_pa
     orchestrator = MagicMock()
     orchestrator.ask_with_tools.return_value = ("thinking about it", [])
     cli_app = MagicMock()
-    cli_app.config.get_orchestration_config.return_value = {"recon_max_rounds": 12}
+    cli_app.config.get_orchestration_config.return_value = {
+        "recon_max_rounds": 12, "planning_max_rounds": 44,
+    }
 
     session, reply = screen._cascade_planning_turn(
         cli_app, "add a flag", orchestrator, "", MagicMock(), "openrouter",
@@ -436,7 +438,11 @@ def test_the_planning_turn_calls_its_collaborators_correctly(monkeypatch, tmp_pa
     assert not session.launched
     kwargs = orchestrator.ask_with_tools.call_args.kwargs
     assert "launch_cascade" in orchestrator.ask_with_tools.call_args.args[1]
-    assert kwargs["max_rounds"] == 12
+    # Planning has its own budget. It once borrowed recon's, which is a
+    # different job: recon answers one question, planning reads whatever the
+    # user points it at and then writes a prompt per task. At recon's ceiling
+    # a real conversation runs out mid-exploration and ends without launching.
+    assert kwargs["max_rounds"] == 44
 
 
 def test_a_queued_replay_runs_the_saved_plan_without_an_orchestrator(

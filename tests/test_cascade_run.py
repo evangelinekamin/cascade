@@ -491,14 +491,13 @@ def test_a_worker_gets_a_round_budget_sized_to_the_tier():
     )
 
 
-def test_a_task_still_lands_when_a_file_it_never_claimed_collides(tmp_path):
-    """Verification regenerates lockfiles, and they collide between tasks.
+def test_verification_churn_never_enters_a_task_diff(tmp_path):
+    """Running the tests rewrites lockfiles; that is not the worker's work.
 
-    Running the tests rewrites package-lock.json (and build outputs), so those
-    appear in the diff of every task that ran them. The first task integrates,
-    the second collides on a file no task ever declared, and its entire
-    contribution is discarded -- a complete package and twelve dependent tasks
-    lost to a lockfile. Ownership already records which files are the task's.
+    It landed in the diff of every task that ran the tests, so the first task
+    to integrate brought a lockfile and the second collided on it -- a complete
+    23-file package discarded, and twelve dependent tasks with it, over a file
+    no task ever wrote.
     """
     import subprocess
 
@@ -514,6 +513,7 @@ def test_a_task_still_lands_when_a_file_it_never_claimed_collides(tmp_path):
     git("config", "user.email", "t@example.invalid")
     git("config", "user.name", "T")
     (repo / "package-lock.json").write_text('{"lockfileVersion": 1}\n')
+    (repo / "app.js").write_text("// base\n")
     git("add", "-A")
     git("commit", "-qm", "base")
 
@@ -522,19 +522,103 @@ def test_a_task_still_lands_when_a_file_it_never_claimed_collides(tmp_path):
     first = Path(manager.prepare("w1_t01").path)
     second = Path(manager.prepare("w1_t02").path)
 
+    for worktree, name in ((first, "first"), (second, "second")):
+        (worktree / "package-lock.json").write_text(
+            '{"lockfileVersion": 1, "by": "%s"}\n' % name
+        )
+        (worktree / "dist").mkdir()
+        (worktree / "dist" / "bundle.js").write_text(f"// built by {name}\n")
     (first / "scripts").mkdir()
     (first / "scripts" / "parse.mjs").write_text("// first\n")
-    (first / "package-lock.json").write_text('{"lockfileVersion": 1, "by": "first"}\n')
     (second / "core").mkdir()
     (second / "core" / "index.ts").write_text("export {}\n")
-    (second / "package-lock.json").write_text('{"lockfileVersion": 1, "by": "second"}\n')
+
+    patch = manager.diff_patch(str(first))
+    assert "package-lock.json" not in patch
+    assert "dist/bundle.js" not in patch
+    assert "scripts/parse.mjs" in patch
+
+    # Both land, in order, with no conflict to rescue from.
+    assert manager.apply_patch(integration.path, patch)
+    assert manager.apply_patch(integration.path, manager.diff_patch(str(second)))
+    assert (Path(integration.path) / "scripts" / "parse.mjs").exists()
+    assert (Path(integration.path) / "core" / "index.ts").exists()
+
+
+def test_a_conflict_on_a_shared_file_falls_back_to_declared_ownership(tmp_path):
+    """The second line of defence, for real files two tasks both touch."""
+    import subprocess
+
+    from cascade.swarm.worktree import WorktreeManager
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args, cwd=repo):
+        subprocess.run(("git", *args), cwd=cwd, check=True, capture_output=True)
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.invalid")
+    git("config", "user.name", "T")
+    (repo / "registry.txt").write_text("one\n")
+    git("add", "-A")
+    git("commit", "-qm", "base")
+
+    manager = WorktreeManager(cwd=str(repo))
+    integration = manager.prepare("_integration")
+    first = Path(manager.prepare("w1_t01").path)
+    second = Path(manager.prepare("w1_t02").path)
+
+    (first / "registry.txt").write_text("one, edited by first\n")
+    (second / "registry.txt").write_text("one, edited by second\n")
+    (second / "core").mkdir()
+    (second / "core" / "index.ts").write_text("export {}\n")
 
     assert manager.apply_patch(integration.path, manager.diff_patch(str(first)))
-    # The whole-patch apply is what used to throw the task away.
     assert not manager.apply_patch(integration.path, manager.diff_patch(str(second)))
 
     owned = manager.diff_patch(str(second), only=("core/**",))
 
     assert manager.apply_patch(integration.path, owned)
     assert (Path(integration.path) / "core" / "index.ts").exists()
-    assert (Path(integration.path) / "scripts" / "parse.mjs").exists()
+    assert "first" in (Path(integration.path) / "registry.txt").read_text()
+
+
+def test_a_conflicting_patch_does_not_delete_tracked_binaries(tmp_path):
+    """Rollback read files as text, so "not UTF-8" looked like "not there".
+
+    A conflicting patch that touched a tracked binary deleted it outright from
+    the integration tree the user was about to land.
+    """
+    import subprocess
+
+    from cascade.swarm.worktree import WorktreeManager
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args, cwd=repo):
+        subprocess.run(("git", *args), cwd=cwd, check=True, capture_output=True)
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.invalid")
+    git("config", "user.name", "T")
+    (repo / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(range(256)))
+    (repo / "notes.txt").write_text("base\n")
+    git("add", "-A")
+    git("commit", "-qm", "base")
+
+    manager = WorktreeManager(cwd=str(repo))
+    integration = Path(manager.prepare("_integration").path)
+    first = Path(manager.prepare("w1_t01").path)
+    second = Path(manager.prepare("w1_t02").path)
+
+    (first / "notes.txt").write_text("changed by first\n")
+    (second / "notes.txt").write_text("changed by second\n")
+    (second / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(range(255, -1, -1)))
+
+    assert manager.apply_patch(str(integration), manager.diff_patch(str(first)))
+    assert not manager.apply_patch(str(integration), manager.diff_patch(str(second)))
+
+    assert (integration / "logo.png").exists(), "rollback destroyed a tracked binary"
+    assert (integration / "logo.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
