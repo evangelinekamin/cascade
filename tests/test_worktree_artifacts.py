@@ -73,3 +73,53 @@ def test_a_crlf_file_does_not_break_worktree_preparation(tmp_path):
     prepared = manager.prepare("worker")
 
     assert (Path(prepared.path) / "sites.txt").read_bytes() == b"alpha\r\nbeta\r\n"
+
+
+def test_a_worker_can_read_gitignored_project_files_but_not_write_them(tmp_path):
+    """A worktree only carries what git tracks.
+
+    Captured data, fixtures and credential files are kept out of version
+    control precisely because they are large or secret, so they never reach a
+    worktree -- and a task told to read them was told the files do not exist.
+    They do: they are in the project the worktree was cut from. Reading it is
+    allowed, writing to it is not, and neither is wandering off it.
+    """
+    from cascade.swarm.workspace import WorkspaceTools, _source_repo_of
+
+    repo = tmp_path / "repo"
+    (repo / "data").mkdir(parents=True)
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "Test")
+    (repo / ".gitignore").write_text("data/\n")
+    (repo / "app.py").write_text("VALUE = 1\n")
+    _git(repo, "add", ".gitignore", "app.py")
+    _git(repo, "commit", "-qm", "baseline")
+    (repo / "data" / "capture.har").write_text("{\"log\": {}}")
+
+    manager = WorktreeManager(cwd=str(repo))
+    worktree = Path(manager.prepare("worker").path)
+
+    assert not (worktree / "data").exists(), "premise: ignored inputs are absent"
+
+    tools = WorkspaceTools(str(worktree), source_root=_source_repo_of(str(worktree)))
+
+    assert tools.read_file(str(repo / "data" / "capture.har")) == '{"log": {}}'
+    assert "Error" not in tools.list_files(str(repo / "data"))[0]
+
+    # Writes stay inside the worktree, and reads stay inside the project.
+    assert "escapes workspace" in tools.write_file(str(repo / "data" / "x"), "x")
+    assert "escapes workspace" in tools.read_file(str(tmp_path / "elsewhere.txt"))
+
+
+def test_without_a_source_repo_reads_stay_confined(tmp_path):
+    """The widening is opt-in: no source root, no change in reach."""
+    from cascade.swarm.workspace import WorkspaceTools
+
+    root = tmp_path / "box"
+    root.mkdir()
+    (tmp_path / "outside.txt").write_text("secret")
+
+    tools = WorkspaceTools(str(root))
+
+    assert "escapes workspace" in tools.read_file(str(tmp_path / "outside.txt"))

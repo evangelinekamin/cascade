@@ -9,6 +9,7 @@ file tools rooted at the worktree.
 
 from __future__ import annotations
 
+import subprocess
 from contextlib import nullcontext
 from fnmatch import fnmatch
 from pathlib import Path
@@ -99,10 +100,19 @@ class WorkspaceTools:
         root: str,
         command_timeout: float = 120.0,
         cancel_token: Optional[CancellationToken] = None,
+        source_root: str = "",
     ):
         self._root = Path(root).resolve()
         self._command_timeout = command_timeout
         self._cancel_token = cancel_token
+        # The project the worktree was cut from, readable but never writable.
+        # A worktree only carries what git tracks, so a repository's ignored
+        # inputs -- captured data, fixtures, credential files, anything large
+        # enough to be kept out of version control -- are missing from it. A
+        # task that needs to read those was being told the files did not exist,
+        # which is false: they are right there in the project it is working on.
+        # Writes stay confined, because that is what the isolation is for.
+        self._source_root = Path(source_root).resolve() if source_root else None
 
     def _checkpoint(self) -> None:
         if self._cancel_token is not None:
@@ -176,20 +186,41 @@ class WorkspaceTools:
         )
         return tools
 
+    @staticmethod
+    def _within(resolved: Path, root: Path) -> bool:
+        return resolved == root or root in resolved.parents
+
     def _resolve(self, path: str) -> Path:
         candidate = Path(path).expanduser()
         if not candidate.is_absolute():
             candidate = self._root / candidate
         resolved = candidate.resolve()
-        if resolved != self._root and self._root not in resolved.parents:
+        if not self._within(resolved, self._root):
             raise ValueError(f"Path escapes workspace: {path}")
         return resolved
 
+    def _resolve_read(self, path: str) -> Path:
+        """Resolve a path to read: the worktree, or the project it came from.
+
+        Reading the source project is not an escape -- it is the repository the
+        task is working on, and the worktree is a copy of it that git-ignored
+        files never made it into.
+        """
+        try:
+            return self._resolve(path)
+        except ValueError:
+            if self._source_root is None:
+                raise
+            candidate = Path(path).expanduser().resolve()
+            if not self._within(candidate, self._source_root):
+                raise
+            return candidate
+
     def read_file(self, path: str) -> str:
-        """Read file contents from the worktree."""
+        """Read file contents from the worktree, or from the source project."""
         self._checkpoint()
         try:
-            content = self._resolve(path).read_text()
+            content = self._resolve_read(path).read_text()
         except Exception as exc:
             return f"Error reading file: {exc}"
         self._checkpoint()
@@ -258,10 +289,10 @@ class WorkspaceTools:
         return f"{note} in {path}"
 
     def list_files(self, path: str = ".") -> list[str]:
-        """List immediate children under a worktree path."""
+        """List immediate children under a worktree path, or the source project."""
         self._checkpoint()
         try:
-            target = self._resolve(path)
+            target = self._resolve_read(path)
             result = sorted(str(item) for item in target.iterdir())
         except Exception as exc:
             return [f"Error: {exc}"]
@@ -369,6 +400,29 @@ class WorkspaceTools:
         return f"Exit code: {returncode}\n{_truncate_tail(combined)}"
 
 
+def _source_repo_of(worktree_path: str) -> str:
+    """The repository a worktree was cut from, or "" if it is not one.
+
+    Derived rather than passed down: a linked worktree already records where it
+    came from, so asking git is both shorter than threading the path through
+    every caller and impossible to get out of step with reality.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=worktree_path,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception:
+        return ""
+    common = result.stdout.strip()
+    if result.returncode != 0 or not common:
+        return ""
+    return str(Path(common).parent)
+
+
 def run_agent_in_worktree(
     provider,
     prompt: str,
@@ -418,7 +472,11 @@ def run_agent_in_worktree(
         try:
             response, _tool_log = provider.ask_with_tools(
                 [{"role": "user", "content": prompt}],
-                WorkspaceTools(worktree_path, cancel_token=cancel_token).build(),
+                WorkspaceTools(
+                    worktree_path,
+                    cancel_token=cancel_token,
+                    source_root=_source_repo_of(worktree_path),
+                ).build(),
                 system=system,
                 max_rounds=max_rounds,
                 on_tool_event=on_tool_event,
