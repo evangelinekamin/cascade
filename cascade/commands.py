@@ -843,6 +843,9 @@ class CommandHandler:
             return
 
         state = self.app.state
+        if args and args[0] == "replay":
+            self._cascade_replay(args[1:])
+            return
         turning_on = not state.cascade_mode
 
         if turning_on:
@@ -871,6 +874,49 @@ class CommandHandler:
             self.app.screen.set_cascade_mode(state.cascade_mode)
         except Exception:
             pass
+
+    def _cascade_replay(self, args: list[str]) -> None:
+        """Queue a previously saved plan, so the next prompt runs it directly.
+
+        The orchestrator is skipped entirely. Planning is the expensive half of
+        a cascade, and a run that died on a harness bug should not have to buy
+        the same plan twice.
+        """
+        from .swarm.plan_session import session_from_file
+        from .swarm.plan_store import latest_plan, saved_plans
+
+        if args and args[0] == "list":
+            plans = saved_plans()
+            if not plans:
+                self._post_system("No saved plans yet.")
+                return
+            listing = "\n".join(f"  {path}" for path in plans[:10])
+            self._post_system(f"Saved plans, newest first:\n{listing}")
+            return
+
+        path = args[0] if args else latest_plan()
+        if not path:
+            self._post_system(
+                "No saved plan to replay. Plans are saved automatically when "
+                "the orchestrator launches one."
+            )
+            return
+
+        session = session_from_file(path)
+        if session.request.error:
+            self._post_system(f"Cannot replay that plan: {session.request.error}")
+            return
+
+        state = self.app.state
+        state.pending_plan_path = session.saved_path
+        if not state.cascade_mode:
+            self._cmd_cascade([])
+        plan = session.request.plan
+        self._post_system(
+            f"Queued {len(plan)} task(s) from {session.saved_path}.\n"
+            "Send any message to launch them -- no orchestrator, nothing spent "
+            "on planning."
+        )
 
     def _cmd_fast(self, args: list[str]) -> None:
         cli_app = getattr(self.app, "cli_app", None)

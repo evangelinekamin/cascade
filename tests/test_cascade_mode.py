@@ -437,3 +437,46 @@ def test_the_planning_turn_calls_its_collaborators_correctly(monkeypatch, tmp_pa
     kwargs = orchestrator.ask_with_tools.call_args.kwargs
     assert "launch_cascade" in orchestrator.ask_with_tools.call_args.args[1]
     assert kwargs["max_rounds"] == 12
+
+
+def test_a_queued_replay_runs_the_saved_plan_without_an_orchestrator(
+    monkeypatch, tmp_path,
+):
+    """`/cascade replay` must not pay for planning a second time.
+
+    A run that died on a harness bug already bought a validated plan. Replaying
+    it goes straight to the workers -- the planning turn is never entered, so
+    the orchestrator is never called.
+    """
+    from unittest.mock import MagicMock
+
+    import cascade.swarm.cascade_run as runmod
+    from cascade.swarm.plan_session import PlanSession
+    from cascade.swarm.plan_store import save_plan
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    path = save_plan(
+        {
+            "tasks": [{"id": "1", "description": "do it", "prompt": "do it"}],
+            "budget": "quick",
+        },
+        "the original request",
+    )
+
+    result = MagicMock()
+    result.events = []
+    result.changed_files = []
+    result.spend = None
+    monkeypatch.setattr(runmod, "run_cascade", MagicMock(return_value=result))
+
+    # An unlaunched session: reaching the planning turn at all would leave the
+    # run unlaunched, so the assertions below only pass via the replay path.
+    screen, app = _worker_screen(monkeypatch, PlanSession())
+    app.state.pending_plan_path = path
+
+    screen._cascade_worker(app.cli_app, "go", "openrouter")
+
+    runmod.run_cascade.assert_called_once()
+    assert len(runmod.run_cascade.call_args.kwargs["orchestrator_plan"]) == 1
+    # Picked up once: a second prompt must not silently rerun the same plan.
+    assert app.state.pending_plan_path == ""

@@ -5,7 +5,6 @@ import json
 from cascade.swarm.budget import DEFAULT_TIER
 from cascade.swarm.dag import Plan
 from cascade.swarm.planner import (
-    MAX_TASKS,
     budget_tier_of,
     describe_plan,
     orchestrator_system,
@@ -116,16 +115,23 @@ def test_duplicate_ids_are_disambiguated_rather_than_rejected():
     assert len({t.id for t in plan}) == 2
 
 
-def test_the_task_count_is_capped():
+def test_every_task_survives_parsing_however_many_there_are():
+    """Parsing never drops the tail.
+
+    A silent slice here once turned a fifteen-task plan into a twelve-task run
+    with no mention of the three that vanished, leaving the orchestrator's
+    description and the executed run disagreeing. Whether that many tasks may
+    run is the budget's decision, made once, out loud, in the run.
+    """
     plan, _tier, _error = parse_plan(
         "obj",
         _response([
             {"id": str(i), "description": f"t{i}", "prompt": "p"}
-            for i in range(1, MAX_TASKS + 6)
+            for i in range(1, 18)
         ]),
     )
 
-    assert len(plan) == MAX_TASKS
+    assert len(plan) == 17
 
 
 def test_a_task_without_a_prompt_falls_back_to_its_description():

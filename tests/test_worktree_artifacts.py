@@ -45,3 +45,31 @@ def test_snapshot_discards_untracked_runtime_artifacts(tmp_path):
     assert not pytest_cache.exists()
     assert "pycache" not in manager.diff_patch(prepared.path)
     manager.cleanup()
+
+
+def test_a_crlf_file_does_not_break_worktree_preparation(tmp_path):
+    """Dirty CRLF state must survive the round trip into a worktree.
+
+    Reading git's output through Python's text mode decodes with universal
+    newlines, which rewrites every CRLF to LF. The resulting patch no longer
+    matches the CRLF file it was taken from, so `git apply` rejects it -- and
+    because every worktree is prepared by applying that patch, a single CRLF
+    file anywhere in the repository failed every task in a run before a model
+    was ever called.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "sites.txt").write_bytes(b"alpha\r\nbeta\r\ngamma\r\n")
+    _git(repo, "add", "sites.txt")
+    _git(repo, "commit", "-qm", "baseline")
+
+    # The uncommitted edit a run has to carry into every worktree.
+    (repo / "sites.txt").write_bytes(b"alpha\r\nbeta\r\n")
+
+    manager = WorktreeManager(cwd=str(repo))
+    prepared = manager.prepare("worker")
+
+    assert (Path(prepared.path) / "sites.txt").read_bytes() == b"alpha\r\nbeta\r\n"

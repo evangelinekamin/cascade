@@ -39,8 +39,13 @@ TIERS: dict[str, Budget] = {
     "standard": Budget(
         tier="standard", max_tasks=6, max_retries=2, max_parallel=4, max_cost=4.0,
     ),
+    # 24, not 12: a real decomposition of a multi-package repository runs to
+    # fifteen or twenty tasks, and the ceiling that should stop a runaway run is
+    # `max_cost`, which is checked against actual spend. Capping the task count
+    # below what the work needs only pushes the orchestrator into bundling
+    # unrelated work into one task, which is worse on every axis.
     "thorough": Budget(
-        tier="thorough", max_tasks=12, max_retries=3, max_parallel=6, max_cost=12.0,
+        tier="thorough", max_tasks=24, max_retries=3, max_parallel=6, max_cost=12.0,
     ),
 }
 

@@ -20,10 +20,12 @@ another for the tool path.
 """
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional
 
 from ..tools.schema import ToolDef
 from .dag import Plan
+from .plan_store import save_plan
 from .planner import describe_plan, parse_plan
 
 LAUNCH_TOOL = "launch_cascade"
@@ -128,6 +130,8 @@ class PlanSession:
     """
 
     request: LaunchRequest = field(default_factory=LaunchRequest)
+    prompt: str = ""
+    saved_path: str = ""
 
     @property
     def launched(self) -> bool:
@@ -151,6 +155,10 @@ class PlanSession:
             if not tasks:
                 self.request = LaunchRequest(error="no tasks")
                 return "Not launched -- the plan contained no tasks."
+            # Saved before the run starts, so a run that dies on a harness bug
+            # can be replayed without paying the orchestrator to think it
+            # through a second time.
+            self.saved_path = save_plan(payload, self.prompt)
             self.request = LaunchRequest(plan=plan, tier=tier, notes=notes)
             return (
                 "Launching.\n\n"
@@ -175,6 +183,45 @@ def _as_json(payload: dict) -> str:
     import json
 
     return json.dumps(payload)
+
+
+def session_from_file(path: str) -> PlanSession:
+    """A session that is already launched, from a plan saved earlier.
+
+    The same validation runs again -- a file can be hand-edited, and a plan is
+    only worth replaying if it is still coherent -- but no orchestrator is
+    involved. A replayed session carries an error rather than raising, so the
+    caller can say what was wrong with the file instead of dying on it.
+    """
+    import json
+
+    session = PlanSession()
+    try:
+        raw = Path(path).expanduser().read_text(encoding="utf-8")
+    except OSError as exc:
+        session.request = LaunchRequest(error=f"could not read {path}: {exc}")
+        return session
+
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        session.request = LaunchRequest(error=f"{path} is not valid JSON: {exc}")
+        return session
+    if not isinstance(payload, dict) or not payload.get("tasks"):
+        session.request = LaunchRequest(error=f"{path} contains no tasks")
+        return session
+
+    plan, tier, error = parse_plan("", raw)
+    if error:
+        session.request = LaunchRequest(error=error)
+        return session
+
+    session.prompt = str(payload.get("prompt", "") or "")
+    session.saved_path = str(Path(path).expanduser())
+    session.request = LaunchRequest(
+        plan=plan, tier=tier, notes=str(payload.get("notes", "") or ""),
+    )
+    return session
 
 
 def planning_system(extra: str = "") -> str:

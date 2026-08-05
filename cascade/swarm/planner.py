@@ -19,8 +19,6 @@ from typing import Optional
 from .budget import DEFAULT_TIER, TIERS
 from .dag import CascadeTask, CycleError, Plan
 
-MAX_TASKS = 12
-
 _ORCHESTRATOR_SYSTEM = """\
 You decompose a software request into a graph of independent tasks for other \
 models to execute in parallel git worktrees.
@@ -113,7 +111,12 @@ def parse_plan(objective: str, response: str) -> "tuple[Plan, str, str]":
 
     tasks: list[CascadeTask] = []
     seen: set[str] = set()
-    for index, raw in enumerate(raw_tasks[:MAX_TASKS], start=1):
+    # Every task the orchestrator wrote is parsed. Whether that many may run is
+    # the budget's call, and it is made in one place -- the run refuses a plan
+    # over the tier's ceiling and says so. Trimming the tail here instead used
+    # to drop tasks silently: the plan the orchestrator described and the plan
+    # that ran differed, with nothing anywhere saying which tasks went missing.
+    for index, raw in enumerate(raw_tasks, start=1):
         if not isinstance(raw, dict):
             continue
         description = str(raw.get("description", "")).strip()

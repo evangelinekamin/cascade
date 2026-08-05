@@ -901,7 +901,7 @@ class MainScreen(Screen):
         from ..swarm.plan_session import PlanSession, planning_system, planning_tools
         from ..swarm.workspace import WorkspaceTools
 
-        session = PlanSession()
+        session = PlanSession(prompt=prompt)
         workspace = WorkspaceTools(
             self.app.state.cwd or ".", cancel_token=live_run.token,
         )
@@ -950,6 +950,7 @@ class MainScreen(Screen):
         from ..swarm.auto import _lane_provider
         from ..swarm.cascade_run import run_cascade
         from ..swarm.events import RunPhase, transcript_lines
+        from ..swarm.plan_session import session_from_file
         from ..swarm.planner import budget_tier_of, describe_plan
         from ..swarm.recon import run_recon
         from ..swarm.roles import ORCHESTRATOR, RECON, VERIFIER, WORKER, resolve_roles
@@ -1012,10 +1013,34 @@ class MainScreen(Screen):
             # reading usage off a second one would report a provider that never
             # ran.
             orchestrator = lane(ORCHESTRATOR)
-            session, reply = self._cascade_planning_turn(
-                cli_app, prompt, orchestrator, planning_context, live_run,
-                roles[ORCHESTRATOR].provider,
-            )
+            # Only a non-empty string is a path. A bare `if` here would treat
+            # any stand-in state object's auto-created attribute as a queued
+            # replay and silently skip planning -- the same truthiness trap
+            # that once routed every prompt into a cascade run.
+            replay_path = getattr(self.app.state, "pending_plan_path", "")
+            if isinstance(replay_path, str) and replay_path:
+                # Queued by `/cascade replay`: the plan was already planned and
+                # validated, so no orchestrator is called and nothing is spent
+                # before the first worker starts.
+                self.app.state.pending_plan_path = ""
+                session, reply = session_from_file(replay_path), ""
+                if session.request.error:
+                    self._emit_for_run(
+                        run, self._on_stream_chunk,
+                        f"Could not replay that plan: {session.request.error}",
+                    )
+                    live_run.finish(RunOutcome.BLOCKED)
+                    self._emit_for_run(
+                        run, self._on_stream_done, provider_name, "", 0, 0,
+                        (), (), terminal=True,
+                    )
+                    return
+                prompt = session.prompt or prompt
+            else:
+                session, reply = self._cascade_planning_turn(
+                    cli_app, prompt, orchestrator, planning_context, live_run,
+                    roles[ORCHESTRATOR].provider,
+                )
             live_run.checkpoint()
             if reply:
                 self._emit_for_run(run, self._on_stream_chunk, reply)

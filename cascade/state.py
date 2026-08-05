@@ -134,6 +134,10 @@ class CascadeState:
         self.cascade_mode: bool = False
         # The mode to return to when cascade is switched back off.
         self.mode_before_cascade: str = ""
+        # A saved plan queued by `/cascade replay`. Set, the next prompt skips
+        # the planning conversation and runs that plan instead; it is cleared
+        # as soon as it is picked up, so a replay happens once.
+        self.pending_plan_path: str = ""
         self._app: Optional["App"] = None
 
     @staticmethod

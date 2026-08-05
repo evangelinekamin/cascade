@@ -398,17 +398,31 @@ class WorktreeManager:
         check: bool = True,
         input_text: str | None = None,
     ) -> str:
+        # Bytes, not text=True. Python's text mode decodes with universal
+        # newlines, which rewrites every CRLF in git's output to LF -- and a
+        # patch whose context lines have been silently de-CRLF'd no longer
+        # matches the CRLF file it came from, so `git apply` rejects it. One
+        # CRLF file anywhere in the repo was enough to fail every worktree the
+        # run tried to prepare, before any model was called.
         result = subprocess.run(
             ["git", *args],
             cwd=cwd,
-            input=input_text,
+            input=None if input_text is None else input_text.encode("utf-8"),
             capture_output=True,
-            text=True,
         )
         if check and result.returncode != 0:
-            detail = result.stderr.strip() or result.stdout.strip() or "git command failed"
+            detail = (
+                _decode(result.stderr).strip()
+                or _decode(result.stdout).strip()
+                or "git command failed"
+            )
             raise RuntimeError(detail)
-        output = result.stdout
+        output = _decode(result.stdout)
         if result.stderr and not output:
-            output = result.stderr
+            output = _decode(result.stderr)
         return output
+
+
+def _decode(raw: bytes) -> str:
+    """Decode git output verbatim -- no newline translation, never raising."""
+    return raw.decode("utf-8", errors="replace")
