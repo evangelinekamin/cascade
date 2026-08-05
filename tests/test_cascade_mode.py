@@ -454,7 +454,7 @@ def test_a_queued_replay_runs_the_saved_plan_without_an_orchestrator(
     from cascade.swarm.plan_session import PlanSession
     from cascade.swarm.plan_store import save_plan
 
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setenv("CASCADE_PLAN_ROOT", str(tmp_path / "plans"))
     path = save_plan(
         {
             "tasks": [{"id": "1", "description": "do it", "prompt": "do it"}],

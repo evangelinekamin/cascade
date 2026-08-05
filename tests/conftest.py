@@ -41,3 +41,16 @@ def _isolated_worktree_cache(tmp_path_factory, monkeypatch):
     """
     root = tmp_path_factory.mktemp("worktree-cache")
     monkeypatch.setenv("CASCADE_WORKTREE_ROOT", str(root))
+
+
+@pytest.fixture(autouse=True)
+def _isolated_plan_store(tmp_path_factory, monkeypatch):
+    """Keep saved plans out of the user's real store.
+
+    A launch is what saves a plan, so every test that exercises one would
+    otherwise deposit a throwaway plan in ~/.cache/cascade/plans -- burying the
+    real plans `/cascade replay` exists to bring back, and eventually pruning
+    them away entirely.
+    """
+    root = tmp_path_factory.mktemp("plan-store")
+    monkeypatch.setenv("CASCADE_PLAN_ROOT", str(root))

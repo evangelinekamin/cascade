@@ -23,7 +23,16 @@ _KEEP = 50
 
 
 def plans_root() -> Path:
-    """Where saved plans live."""
+    """Where saved plans live.
+
+    ``CASCADE_PLAN_ROOT`` redirects the store wholesale, which is what the test
+    suite uses: launching is what saves a plan, so without an override every
+    test that exercises a launch would deposit junk in the user's real store
+    and bury the plans they actually want to replay.
+    """
+    override = os.environ.get("CASCADE_PLAN_ROOT", "").strip()
+    if override:
+        return Path(override).expanduser()
     xdg_cache_home = os.environ.get("XDG_CACHE_HOME", "").strip()
     base = Path(xdg_cache_home).expanduser() if xdg_cache_home else Path.home() / ".cache"
     return base / "cascade" / "plans"

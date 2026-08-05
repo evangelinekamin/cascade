@@ -10,7 +10,7 @@ from cascade.swarm.plan_store import latest_plan, save_plan, saved_plans
 
 @pytest.fixture(autouse=True)
 def _isolated_plan_store(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setenv("CASCADE_PLAN_ROOT", str(tmp_path / "plans"))
 
 
 def _payload(count=2):
