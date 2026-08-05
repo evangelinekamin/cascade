@@ -888,6 +888,7 @@ class MainScreen(Screen):
 
     def _cascade_planning_turn(
         self, cli_app, prompt: str, orchestrator, context: str, live_run,
+        orchestrator_provider: str = "openrouter",
     ):
         """One turn of the planning conversation. Returns (session, reply).
 
@@ -906,7 +907,13 @@ class MainScreen(Screen):
         )
         tools = planning_tools(workspace.build_read_only(), session)
 
-        history = state_messages_to_provider(list(self.app.state.messages)[:-1])
+        history = state_messages_to_provider(
+            list(self.app.state.messages)[:-1],
+            orchestrator_provider,
+            policy=self._memory_policy,
+            episodes=list(self.app.state.episodes),
+            compaction_summary=self.app.state.compaction_summary,
+        )
         messages = history + [
             {"role": "user", "content": prompt, "provider": "openrouter"}
         ]
@@ -977,6 +984,7 @@ class MainScreen(Screen):
             # the plan is settled and calls launch_cascade.
             session, reply = self._cascade_planning_turn(
                 cli_app, prompt, lane(ORCHESTRATOR), context, live_run,
+                roles[ORCHESTRATOR].provider,
             )
             live_run.checkpoint()
             if reply:

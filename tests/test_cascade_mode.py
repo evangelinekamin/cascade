@@ -403,3 +403,37 @@ def test_calling_the_launch_tool_starts_the_run(monkeypatch):
     runmod.run_cascade.assert_called_once()
     assert runmod.run_cascade.call_args.kwargs["orchestrator_plan"] is session.request.plan
     screen._on_cascade_start.assert_called_once()  # the dock appears now
+
+
+def test_the_planning_turn_calls_its_collaborators_correctly(monkeypatch, tmp_path):
+    """Exercises the REAL method. Mocking it wholesale hid a missing argument
+    that crashed every launch: state_messages_to_provider needs a target
+    provider, and nothing in the suite called it for real."""
+    from unittest.mock import MagicMock
+
+    from cascade.screens.main import MainScreen
+
+    screen = MainScreen.__new__(MainScreen)
+    screen._memory_policy = "summary"
+
+    app = MagicMock()
+    app.state.cwd = str(tmp_path)
+    app.state.messages = []
+    app.state.episodes = []
+    app.state.compaction_summary = ""
+    monkeypatch.setattr(type(screen), "app", property(lambda self: app))
+
+    orchestrator = MagicMock()
+    orchestrator.ask_with_tools.return_value = ("thinking about it", [])
+    cli_app = MagicMock()
+    cli_app.config.get_orchestration_config.return_value = {"recon_max_rounds": 12}
+
+    session, reply = screen._cascade_planning_turn(
+        cli_app, "add a flag", orchestrator, "", MagicMock(), "openrouter",
+    )
+
+    assert reply == "thinking about it"
+    assert not session.launched
+    kwargs = orchestrator.ask_with_tools.call_args.kwargs
+    assert "launch_cascade" in orchestrator.ask_with_tools.call_args.args[1]
+    assert kwargs["max_rounds"] == 12
