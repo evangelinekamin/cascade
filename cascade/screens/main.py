@@ -930,8 +930,17 @@ class MainScreen(Screen):
             messages,
             tools,
             system=planning_system(context),
+            # Planning has its own budget, well above recon's. Recon answers one
+            # question and stops; planning reads whatever the user points it at,
+            # checks what earlier work actually landed, and then writes a
+            # self-contained prompt per task. Sharing recon's ceiling meant a
+            # conversation could run out of rounds mid-exploration and simply
+            # end -- no launch, no explanation, nothing to distinguish it from
+            # the model deciding not to.
             max_rounds=int(
-                cli_app.config.get_orchestration_config().get("recon_max_rounds", 16)
+                cli_app.config.get_orchestration_config().get(
+                    "planning_max_rounds", 60,
+                )
             ),
             on_tool_event=tool_event,
         )
