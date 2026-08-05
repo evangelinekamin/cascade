@@ -413,3 +413,60 @@ def test_no_task_is_left_running_when_a_run_ends_early(repo, harness, monkeypatc
     view = fold(result.events)
     assert all(t.status is not TaskStatus.RUNNING for t in view.tasks)
     assert all(t.status is not TaskStatus.PENDING for t in view.tasks)
+
+
+def test_a_green_merge_with_stranded_tasks_says_so_rather_than_blaming_verification():
+    """The run error must name the part that actually failed.
+
+    `passed` is a conjunction of three things -- tests green, every required
+    task landed, something changed -- and the error only ever named the first.
+    A run whose merged tree tested clean but whose first wave stranded
+    everything downstream reported "the merged result did not pass
+    verification", pointing at the one part that had worked.
+    """
+    from cascade.swarm.cascade_run import _unlanded_summary
+
+    class _Task:
+        def __init__(self, description):
+            self.description = description
+
+    message = _unlanded_summary(
+        [_Task("har-recon"), _Task("vinted adapter")] + [_Task(f"t{i}") for i in range(10)],
+        stranded=11,
+    )
+
+    assert "did not pass verification" not in message
+    assert "passed its tests" in message
+    assert "har-recon" in message and "10 more" in message
+    assert "11 skipped" in message
+
+
+def test_a_failed_task_keeps_its_worktree_for_inspection(tmp_path):
+    """A one-line reason with the evidence deleted is not a diagnosis."""
+    import subprocess
+
+    from cascade.swarm.worktree import WorktreeManager
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (
+        ("init", "-q"), ("config", "user.email", "t@example.invalid"),
+        ("config", "user.name", "T"),
+    ):
+        subprocess.run(("git", *args), cwd=repo, check=True, capture_output=True)
+    (repo / "app.py").write_text("VALUE = 1\n")
+    subprocess.run(("git", "add", "app.py"), cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ("git", "commit", "-qm", "base"), cwd=repo, check=True, capture_output=True,
+    )
+
+    manager = WorktreeManager(cwd=str(repo))
+    integration = manager.prepare("_integration")
+    failed = manager.prepare("w1_t01")
+    landed = manager.prepare("w1_t02")
+
+    manager.cleanup(keep_provider="_integration", keep_paths=(failed.path,))
+
+    assert Path(integration.path).exists()
+    assert Path(failed.path).exists(), "the failure's only evidence was deleted"
+    assert not Path(landed.path).exists()

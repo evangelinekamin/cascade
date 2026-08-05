@@ -488,6 +488,22 @@ def run_cascade(
             else RunOutcome.PARTIAL if merged_any
             else RunOutcome.FAILED
         )
+        # `passed` is a conjunction of three separate things, so naming only the
+        # last of them mislabels the other two. A run whose merged tree tested
+        # green but whose first wave stranded everything downstream reported
+        # "did not pass verification", pointing at the one part that worked.
+        unlanded = [
+            outcome_.task for outcome_ in outcomes
+            if outcome_.task.required and not outcome_.integrated
+        ]
+        if passed:
+            run_error = ""
+        elif returncode != 0:
+            run_error = "the merged result did not pass verification"
+        elif not snapshot.changed_files:
+            run_error = "no task produced a change to verify"
+        else:
+            run_error = _unlanded_summary(unlanded, len(skipped_ids))
         return finish(
             passed=passed, outcome=outcome, worktree=integration_path,
             diff_stat=snapshot.diff_stat, changed=tuple(snapshot.changed_files),
@@ -496,7 +512,7 @@ def run_cascade(
             # a different population (it also holds tasks that never produced an
             # outcome), could report a negative count of passing tasks.
             verify=(sum(1 for o in outcomes if o.integrated), len(outcomes)),
-            error="" if passed else "the merged result did not pass verification",
+            error=run_error,
         )
     except RunCancelled as exc:
         close_out("cancelled")
@@ -517,9 +533,44 @@ def run_cascade(
         )
     finally:
         try:
-            manager.cleanup(keep_provider="_integration")
+            manager.cleanup(
+                keep_provider="_integration",
+                # A failed task's worktree is the only evidence of why it
+                # failed. Kept, so the reason can be checked rather than taken
+                # on faith; the successful ones are merged already and go.
+                keep_paths=tuple(
+                    outcome.worktree_path for outcome in outcomes
+                    if not outcome.integrated and outcome.worktree_path
+                ),
+            )
         except Exception:
             pass
+
+
+def _unlanded_summary(unlanded: list, stranded: int) -> str:
+    """Why a run whose tests passed still did not succeed.
+
+    Names the tasks rather than counting them: "grailedmcp and 10 more did not
+    land" tells the user where to look, "verification failed" sends them to the
+    one part of the run that worked.
+    """
+    if not unlanded and not stranded:
+        return "the run did not complete"
+    names = [task.description for task in unlanded[:2]]
+    rest = len(unlanded) - len(names)
+    subject = (
+        f"{', '.join(names)} and {rest} more" if rest > 0
+        else " and ".join(names)
+    )
+    tail = (
+        f" ({stranded} skipped after a task they depended on failed)"
+        if stranded else ""
+    )
+    if not subject:
+        return f"the tests passed, but {stranded} task(s) never ran{tail}"
+    return (
+        f"the merged tree passed its tests, but {subject} did not land{tail}"
+    )
 
 
 def summarize(result: CascadeResult) -> str:

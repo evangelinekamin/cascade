@@ -234,15 +234,24 @@ class WorktreeManager:
                 return True
         return False
 
-    def cleanup(self, keep_provider: str = "") -> None:
-        """Remove temporary worktrees, optionally keeping the winner's workspace."""
+    def cleanup(self, keep_provider: str = "", keep_paths: "tuple[str, ...]" = ()) -> None:
+        """Remove temporary worktrees, keeping the winner's and any named paths.
+
+        ``keep_paths`` exists for failures. A task's worktree is the only record
+        of why it failed -- what the worker actually wrote, how far it got, what
+        the test run said -- and deleting it leaves the user with a one-line
+        reason and nothing to check it against.
+        """
+        kept = {path for path in keep_paths if path}
         for provider, prepared in list(self._prepared.items()):
             if keep_provider and provider == keep_provider:
+                continue
+            if prepared.path in kept:
                 continue
             self.remove_path(prepared.path)
             self._prepared.pop(provider, None)
 
-        if not keep_provider:
+        if not keep_provider and not kept:
             shutil.rmtree(self.temp_root, ignore_errors=True)
 
     def remove_path(self, path: str) -> None:
