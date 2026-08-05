@@ -622,3 +622,50 @@ def test_a_conflicting_patch_does_not_delete_tracked_binaries(tmp_path):
 
     assert (integration / "logo.png").exists(), "rollback destroyed a tracked binary"
     assert (integration / "logo.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_a_worker_clone_keeps_the_permission_gate():
+    """A clone without an engine is an ungated shell on an unattended worker.
+
+    The tool executor skips the permission check entirely when there is no
+    engine, so cloning without re-attaching handed every cascade worker
+    unrestricted shell access in a repository that may hold real credentials.
+    """
+    from dataclasses import dataclass
+
+    from cascade.swarm.cascade_run import _clone
+
+    @dataclass
+    class _Config:
+        model: str = "m"
+
+    class _Provider:
+        def __init__(self, config):
+            self.config = config
+            self.permission_engine = None
+            self.hook_runner = None
+
+    original = _Provider(_Config())
+    original.permission_engine = "engine"
+    original.hook_runner = "hooks"
+
+    clone = _clone(original)
+
+    assert clone is not original
+    assert clone.permission_engine == "engine"
+    assert clone.hook_runner == "hooks"
+
+
+def test_landing_only_owned_files_names_what_was_dropped():
+    """Silently landing a subset is the worst outcome available.
+
+    The run reports the task green while work it did is missing, and the first
+    symptom is something downstream failing for no visible reason.
+    """
+    from cascade.swarm.cascade_run import _dropped_paths
+
+    whole = "+++ b/core/a.ts\n+++ b/package.json\n+++ b/docs/x.md\n"
+    owned = "+++ b/core/a.ts\n"
+
+    assert _dropped_paths(whole, owned) == ["package.json", "docs/x.md"]
+    assert _dropped_paths(whole, whole) == []

@@ -86,13 +86,24 @@ def _noop(_event: RunEvent) -> None:
 
 
 def _clone(provider):
-    """A private provider clone: run_verified_task swaps config.model in place."""
+    """A private provider clone: run_verified_task swaps config.model in place.
+
+    The clone must carry the hook and permission gates it was wired with. A
+    fresh provider starts with ``permission_engine = None``, and the tool
+    executor skips the permission check entirely when there is no engine -- so
+    cloning without re-attaching handed every unattended worker an ungated
+    shell, in a repository that may hold real credentials. Every other clone
+    site in the codebase re-attaches these; this one did not.
+    """
     if provider is None:
         return None
     try:
         from dataclasses import replace
 
-        return type(provider)(replace(provider.config))
+        clone = type(provider)(replace(provider.config))
+        clone.hook_runner = getattr(provider, "hook_runner", None)
+        clone.permission_engine = getattr(provider, "permission_engine", None)
+        return clone
     except Exception:
         return provider
 
@@ -435,6 +446,22 @@ def run_cascade(
                         )
                         if owned.strip() and owned != whole:
                             integrated = manager.apply_patch(integration_path, owned)
+                            if integrated:
+                                # Landing a subset silently is the worst outcome
+                                # available here: the run reports the task green
+                                # while work it actually did is missing, and the
+                                # first sign is something downstream failing for
+                                # no visible reason. Name the dropped paths.
+                                dropped = _dropped_paths(whole, owned)
+                                if dropped:
+                                    error = (
+                                        "landed only what it owns; not merged: "
+                                        + ", ".join(dropped[:6])
+                                        + (
+                                            f" (+{len(dropped) - 6} more)"
+                                            if len(dropped) > 6 else ""
+                                        )
+                                    )
                     if not integrated:
                         error = error or "integration conflict"
                 outcomes.append(TaskOutcome(
@@ -558,6 +585,14 @@ def run_cascade(
             )
         except Exception:
             pass
+
+
+def _dropped_paths(whole: str, owned: str) -> list[str]:
+    """Paths in the full diff that the ownership-narrowed one left behind."""
+    from .worktree import WorktreeManager
+
+    kept = set(WorktreeManager._patched_paths(owned))
+    return [p for p in WorktreeManager._patched_paths(whole) if p not in kept]
 
 
 def _unlanded_summary(unlanded: list, stranded: int) -> str:
