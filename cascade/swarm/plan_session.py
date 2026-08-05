@@ -38,6 +38,12 @@ actual code rather than assuming: where things live, what already exists, what \
 conventions a change has to follow. Say what you find. Disagree if the request \
 will not work as stated.
 
+What the workers can do, so you write prompts against real capabilities: they \
+read, write and edit files in their own worktree, and run shell commands in it. \
+That includes network access -- curl, package installs, running scripts. Inline \
+interpreter one-liners (`node -e`, `python -c`) are gated and may be refused, so \
+tell them to put code in a file and run that instead.
+
 Call `launch_cascade` when, and only when, the plan is settled and you would be \
 comfortable walking away while it runs. Everything the workers know comes from \
 the prompts you write, so write them to stand alone -- each worker sees its own \
