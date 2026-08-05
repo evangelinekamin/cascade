@@ -951,7 +951,8 @@ class MainScreen(Screen):
         from ..swarm.cascade_run import run_cascade
         from ..swarm.events import RunPhase, transcript_lines
         from ..swarm.planner import budget_tier_of, describe_plan
-        from ..swarm.roles import ORCHESTRATOR, VERIFIER, WORKER, resolve_roles
+        from ..swarm.recon import run_recon
+        from ..swarm.roles import ORCHESTRATOR, RECON, VERIFIER, WORKER, resolve_roles
 
         roles = resolve_roles(cli_app.config)
         prefs = cli_app.config.get_orchestration_config().get(
@@ -982,8 +983,37 @@ class MainScreen(Screen):
             # shapes the work with the orchestrator, which reads the repository
             # as it goes, and the swarm goes only when the orchestrator decides
             # the plan is settled and calls launch_cascade.
+            # Scout with the cheap model BEFORE the expensive one talks. The
+            # orchestrator can still read whatever it wants, but it starts with
+            # a briefing instead of discovering the repository at $5/M -- and
+            # first reads are cache WRITES (1.25x), so exploration is the most
+            # expensive thing it can do. luna-pro does the same reading at a
+            # fiftieth of the price.
+            phase("recon", "reading the repository")
+            report = run_recon(
+                lane(RECON), prompt,
+                root=self.app.state.cwd or ".",
+                max_rounds=int(
+                    cli_app.config.get_orchestration_config().get(
+                        "recon_max_rounds", 16,
+                    )
+                ),
+                context=context,
+                on_action=lambda action: phase("recon", action),
+                cancel_token=live_run.token,
+            )
+            live_run.checkpoint()
+            briefing = report.as_briefing()
+            planning_context = (
+                f"{context}\n\n{briefing}" if context and briefing
+                else briefing or context
+            )
+            # One clone, kept: lane() mints a fresh provider each call, so
+            # reading usage off a second one would report a provider that never
+            # ran.
+            orchestrator = lane(ORCHESTRATOR)
             session, reply = self._cascade_planning_turn(
-                cli_app, prompt, lane(ORCHESTRATOR), context, live_run,
+                cli_app, prompt, orchestrator, planning_context, live_run,
                 roles[ORCHESTRATOR].provider,
             )
             live_run.checkpoint()
@@ -994,8 +1024,17 @@ class MainScreen(Screen):
                 # no dock, nothing spent beyond this one conversation.
                 if hasattr(cli_app, "record_turn"):
                     cli_app.record_turn(provider_name, prompt, reply)
+                usage = getattr(orchestrator, "last_usage", None)
+                live_run.finish(
+                    RunOutcome.SUCCEEDED,
+                    input_tokens=getattr(usage, "prompt_total", 0) or 0,
+                    output_tokens=getattr(usage, "output", 0) or 0,
+                    cost=getattr(usage, "cost", 0.0) or 0.0,
+                )
                 self._emit_for_run(
-                    run, self._on_stream_done, provider_name, reply, 0, 0,
+                    run, self._on_stream_done, provider_name, reply,
+                    getattr(usage, "prompt_total", 0) or 0,
+                    getattr(usage, "output", 0) or 0,
                     (), (), terminal=True,
                 )
                 return

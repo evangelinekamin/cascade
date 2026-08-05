@@ -31,7 +31,18 @@ class OpenRouterProvider(BaseProvider):
     def __init__(self, config: ProviderConfig):
         super().__init__(config)
         self.base_url = config.base_url or "https://openrouter.ai/api/v1"
-        self.client = httpx.Client(timeout=60.0)
+        # Connect fast, read patiently. A flat 60s killed orchestrator turns
+        # mid-generation: a frontier model reasoning over a 50k-token planning
+        # context routinely takes longer than that to produce its first byte of
+        # a non-streamed response. Each kill then retried from scratch, paying a
+        # full prefill per attempt, and surfaced as provider_unavailable several
+        # minutes later -- a timeout presenting as a network fault.
+        #
+        # A ceiling is not a wait: a fast call still returns fast, so raising it
+        # only changes the behaviour of calls that would otherwise have died.
+        self.client = httpx.Client(
+            timeout=httpx.Timeout(connect=15.0, read=300.0, write=60.0, pool=15.0),
+        )
         self._last_generation_id: Optional[str] = None
         # Which model the derived metadata below was computed for; None until
         # the first request. Re-derived whenever config.model changes.
