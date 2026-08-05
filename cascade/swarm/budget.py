@@ -25,6 +25,13 @@ class Budget:
     max_retries: int
     max_parallel: int
     max_cost: float
+    # Tool-calling rounds one worker gets per attempt. A cascade task is a whole
+    # unit of work -- "build this package", "refactor that module" -- and a
+    # read-heavy one spends its first several rounds just reading. At the
+    # chat-scale default of 15 such a task ran out of rounds before writing
+    # anything and was reported, accurately but uselessly, as having changed
+    # nothing.
+    max_rounds: int = 40
 
     def exceeded_by(self, spent: float) -> bool:
         return self.max_cost > 0 and spent >= self.max_cost
@@ -35,9 +42,11 @@ class Budget:
 TIERS: dict[str, Budget] = {
     "quick": Budget(
         tier="quick", max_tasks=3, max_retries=1, max_parallel=3, max_cost=1.0,
+        max_rounds=25,
     ),
     "standard": Budget(
         tier="standard", max_tasks=6, max_retries=2, max_parallel=4, max_cost=4.0,
+        max_rounds=40,
     ),
     # 24, not 12: a real decomposition of a multi-package repository runs to
     # fifteen or twenty tasks, and the ceiling that should stop a runaway run is
@@ -46,6 +55,7 @@ TIERS: dict[str, Budget] = {
     # unrelated work into one task, which is worse on every axis.
     "thorough": Budget(
         tier="thorough", max_tasks=24, max_retries=3, max_parallel=6, max_cost=12.0,
+        max_rounds=80,
     ),
 }
 

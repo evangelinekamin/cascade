@@ -363,6 +363,7 @@ def run_cascade(
                         bulk_model=worker_model,
                         frontier_model=escalation_model or worker_model,
                         max_iterations=budget.max_retries + 1,
+                        max_rounds=budget.max_rounds,
                         escalate=bool(escalation_provider or escalation_model),
                         escalate_after=1,
                         escalation_provider=_clone(escalation_provider),

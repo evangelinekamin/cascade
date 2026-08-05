@@ -470,3 +470,22 @@ def test_a_failed_task_keeps_its_worktree_for_inspection(tmp_path):
     assert Path(integration.path).exists()
     assert Path(failed.path).exists(), "the failure's only evidence was deleted"
     assert not Path(landed.path).exists()
+
+
+def test_a_worker_gets_a_round_budget_sized_to_the_tier():
+    """15 rounds is a chat default, not a "build this package" budget.
+
+    A read-heavy task spends its first several rounds reading, and at 15 it ran
+    out before writing anything -- reported, accurately but uselessly, as
+    having changed nothing.
+    """
+    from cascade.swarm.budget import budget_for
+
+    assert budget_for("quick").max_rounds >= 25
+    assert budget_for("standard").max_rounds >= 40
+    assert budget_for("thorough").max_rounds >= 80
+    assert (
+        budget_for("quick").max_rounds
+        < budget_for("standard").max_rounds
+        < budget_for("thorough").max_rounds
+    )
