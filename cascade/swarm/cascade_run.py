@@ -122,7 +122,12 @@ def run_cascade(
     cancel_token: Optional[CancellationToken] = None,
     run_context=None,
     context: str = "",
-    timeout: int = 300,
+    # 900, not 300. A worker's worktree starts with no dependencies installed,
+    # so the project's test command pays a cold install before it runs a single
+    # test -- and up to `max_parallel` of them do it at once. At 300s that times
+    # out, the timeout text is fed back to the model as a test failure it cannot
+    # fix, and the task escalates to the expensive model to fail again.
+    timeout: int = 900,
     clock: Optional[Callable[[], float]] = None,
 ) -> CascadeResult:
     """Execute *orchestrator_plan* wave by wave and return the merged result."""
