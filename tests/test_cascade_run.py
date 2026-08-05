@@ -489,3 +489,52 @@ def test_a_worker_gets_a_round_budget_sized_to_the_tier():
         < budget_for("standard").max_rounds
         < budget_for("thorough").max_rounds
     )
+
+
+def test_a_task_still_lands_when_a_file_it_never_claimed_collides(tmp_path):
+    """Verification regenerates lockfiles, and they collide between tasks.
+
+    Running the tests rewrites package-lock.json (and build outputs), so those
+    appear in the diff of every task that ran them. The first task integrates,
+    the second collides on a file no task ever declared, and its entire
+    contribution is discarded -- a complete package and twelve dependent tasks
+    lost to a lockfile. Ownership already records which files are the task's.
+    """
+    import subprocess
+
+    from cascade.swarm.worktree import WorktreeManager
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args, cwd=repo):
+        subprocess.run(("git", *args), cwd=cwd, check=True, capture_output=True)
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.invalid")
+    git("config", "user.name", "T")
+    (repo / "package-lock.json").write_text('{"lockfileVersion": 1}\n')
+    git("add", "-A")
+    git("commit", "-qm", "base")
+
+    manager = WorktreeManager(cwd=str(repo))
+    integration = manager.prepare("_integration")
+    first = Path(manager.prepare("w1_t01").path)
+    second = Path(manager.prepare("w1_t02").path)
+
+    (first / "scripts").mkdir()
+    (first / "scripts" / "parse.mjs").write_text("// first\n")
+    (first / "package-lock.json").write_text('{"lockfileVersion": 1, "by": "first"}\n')
+    (second / "core").mkdir()
+    (second / "core" / "index.ts").write_text("export {}\n")
+    (second / "package-lock.json").write_text('{"lockfileVersion": 1, "by": "second"}\n')
+
+    assert manager.apply_patch(integration.path, manager.diff_patch(str(first)))
+    # The whole-patch apply is what used to throw the task away.
+    assert not manager.apply_patch(integration.path, manager.diff_patch(str(second)))
+
+    owned = manager.diff_patch(str(second), only=("core/**",))
+
+    assert manager.apply_patch(integration.path, owned)
+    assert (Path(integration.path) / "core" / "index.ts").exists()
+    assert (Path(integration.path) / "scripts" / "parse.mjs").exists()

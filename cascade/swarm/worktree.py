@@ -99,7 +99,7 @@ class WorktreeManager:
             diff_excerpt=self._clip_text(diff_text.strip()),
         )
 
-    def diff_patch(self, worktree_path: str) -> str:
+    def diff_patch(self, worktree_path: str, only: "tuple[str, ...]" = ()) -> str:
         """Full (unclipped) binary diff of a worktree vs its baseline.
 
         Unlike ``capture_snapshot``'s clipped excerpt, this is a re-appliable patch
@@ -109,7 +109,10 @@ class WorktreeManager:
         baseline_ref = self._baseline_refs.get(worktree_path, "HEAD")
         self._discard_untracked_generated_artifacts(worktree_path, baseline_ref)
         self._git(["add", "-N", "."], cwd=worktree_path, check=False)
-        return self._git(["diff", "--binary", baseline_ref], cwd=worktree_path, check=False)
+        args = ["diff", "--binary", baseline_ref]
+        if only:
+            args += ["--", *_as_pathspecs(only)]
+        return self._git(args, cwd=worktree_path, check=False)
 
     def apply_patch(self, worktree_path: str, patch: str) -> bool:
         """Apply *patch* into a worktree. Returns True on success, False on conflict.
@@ -430,6 +433,25 @@ class WorktreeManager:
         if result.stderr and not output:
             output = _decode(result.stderr)
         return output
+
+
+def _as_pathspecs(owns: "tuple[str, ...]") -> list[str]:
+    """Turn declared ownership into git pathspecs.
+
+    A plan writes ownership the way a person would -- ``core/**``,
+    ``docs/har-notes/**`` -- so the trailing wildcards become the directory
+    itself, and anything still containing a wildcard is handed to git as an
+    explicit glob rather than a literal path.
+    """
+    specs: list[str] = []
+    for raw in owns:
+        cleaned = (raw or "").strip().rstrip("/")
+        while cleaned.endswith("/**") or cleaned.endswith("/*"):
+            cleaned = cleaned.rsplit("/", 1)[0]
+        if not cleaned:
+            continue
+        specs.append(f":(glob){cleaned}" if "*" in cleaned else cleaned)
+    return list(dict.fromkeys(specs))
 
 
 def _decode(raw: bytes) -> str:

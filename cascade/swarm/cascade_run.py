@@ -420,9 +420,21 @@ def run_cascade(
                 integrated = False
                 error = result.error
                 if result.passed:
-                    integrated = manager.apply_patch(
-                        integration_path, manager.diff_patch(result.worktree_path),
-                    )
+                    whole = manager.diff_patch(result.worktree_path)
+                    integrated = manager.apply_patch(integration_path, whole)
+                    if not integrated and result.task.owns:
+                        # The conflict is usually not over the task's work. Running
+                        # the tests regenerates lockfiles and build outputs, and
+                        # those land in the diff of every task that ran them --
+                        # so the second task to integrate collides on a file no
+                        # task ever claimed, and its entire contribution is
+                        # thrown away. Ownership already says which files are
+                        # this task's; retry with just those.
+                        owned = manager.diff_patch(
+                            result.worktree_path, only=result.task.owns,
+                        )
+                        if owned.strip() and owned != whole:
+                            integrated = manager.apply_patch(integration_path, owned)
                     if not integrated:
                         error = error or "integration conflict"
                 outcomes.append(TaskOutcome(
