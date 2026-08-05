@@ -146,3 +146,20 @@ def test_the_schema_requires_the_fields_a_worker_cannot_work_without():
     task_schema = session.build_tool().parameters["properties"]["tasks"]["items"]
 
     assert set(task_schema["required"]) == {"id", "description", "prompt"}
+
+
+def test_the_orchestrator_is_told_how_the_run_it_starts_behaves():
+    """The plan has to fit the machine, so the machine has to be described.
+
+    Every clause here was learned from a run that failed for want of it: a task
+    that gated twelve others, a package that passed a test command which never
+    reached it, and work discarded on a merge because the file was never
+    declared.
+    """
+    system = planning_system().lower()
+
+    assert "owns" in system and "declared" in system
+    assert "downstream" in system and "skipped" in system
+    assert "test command" in system
+    assert "only write inside its own worktree" in system
+    assert "git ignores" in system
