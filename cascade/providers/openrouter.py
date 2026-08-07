@@ -411,6 +411,7 @@ class OpenRouterProvider(BaseProvider):
                 provider_preferences=self._prefs_for(self.config.model),
                 session_id=session_id,
                 check_cancelled=self.raise_if_cancelled,
+                stream=self.config.stream_tool_loop,
             )
         except RuntimeError as exc:
             fallback_model = self.get_fallback_model()
@@ -443,6 +444,7 @@ class OpenRouterProvider(BaseProvider):
                     provider_preferences=self._prefs_for(self.config.model),
                     session_id=session_id,
                     check_cancelled=self.raise_if_cancelled,
+                    stream=self.config.stream_tool_loop,
                 )
             raise
 

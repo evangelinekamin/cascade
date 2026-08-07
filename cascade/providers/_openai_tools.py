@@ -778,6 +778,7 @@ def openai_ask_with_tools(
     provider_preferences: Optional[dict] = None,
     session_id: Optional[str] = None,
     check_cancelled: Optional[Callable[[], None]] = None,
+    stream: bool = False,
 ) -> tuple[str, list[dict]]:
     """OpenAI-compatible tool calling loop.
 
@@ -857,6 +858,15 @@ def openai_ask_with_tools(
     # Text this round owes the caller; rebound per round once the round's
     # narration is either published to the event stream or kept for the return.
     carry = ""
+    # Whether the CURRENT round published its content incrementally as
+    # text_delta events. Set by the streaming delta emitter, reset each round.
+    # When true, _emit_text(content) must not re-publish the same prose -- the
+    # stream already carried it -- yet must still report "published" so `carry`
+    # drains to "" and the return value is unchanged. Never set on the headless
+    # lanes (on_tool_event is None), so their return stays bit-identical.
+    round_streamed = False
+    # Rebuilt each round; the delta emitter reads whichever coalescer is current.
+    round_coalescer = ChunkCoalescer()
 
     # Per-model tuning: cheap coders want near-0 sampling and narration bounces.
     settings = settings_for(model)
@@ -889,7 +899,15 @@ def openai_ask_with_tools(
         Returns whether it was published. A caller with no event stream
         (the headless CLI, agent runners) gets False and must therefore
         still carry the text out through the return value.
+
+        When the current round already streamed its content (text_delta events
+        fired), the prose is on the stream; report published WITHOUT re-emitting
+        so `carry` still drains to "" and the same paragraph is not rendered
+        twice. round_streamed is only ever true when there is a listener, so the
+        headless path (on_tool_event is None) never reaches this short-circuit.
         """
+        if round_streamed:
+            return True
         if on_tool_event is None or not text.strip():
             return False
         on_tool_event(ToolEvent(
@@ -917,6 +935,21 @@ def openai_ask_with_tools(
             max_rounds=max_rounds,
             text=text,
         ))
+
+    def _round_delta(fragment: str) -> None:
+        """Publish one streamed prose fragment during the current round.
+
+        Coalesced provider-side (the one shared 30ms/1024-char policy, same as
+        the wrap-up path) before crossing into the UI thread, so a per-token
+        stream cannot flood ``call_from_thread``. Marks the round as streamed so
+        the later ``_emit_text(content)`` becomes a no-op and ``carry`` drains
+        without a double render. Reads the round's current coalescer/number.
+        """
+        nonlocal round_streamed
+        round_streamed = True
+        batch = round_coalescer.push(fragment)
+        if batch:
+            _emit_delta(batch, round_num)
 
     def _on_retry(attempt: int, delay: float, reason: str) -> None:
         """Make a retry visible. An invisible wait is indistinguishable from a hang."""
@@ -985,10 +1018,28 @@ def openai_ask_with_tools(
         # every round without one. A no-op for every other family.
         payload = apply_cache_breakpoints(payload)
 
+        # Fresh per-round streaming state: the delta emitter reads these, and
+        # round_streamed must start false so a round that streams nothing (or
+        # the blocking transport) leaves the carry logic exactly as it was.
+        round_streamed = False
+        round_coalescer = ChunkCoalescer()
+
         try:
-            data = _post_with_retry(
-                client, url, payload, headers, check_cancelled, _on_retry,
-            )
+            if stream:
+                # Same return contract as _post_with_retry -- a synthesized
+                # blocking-shaped dict -- so every read below is untouched. The
+                # payload (host pinning, provider prefs, cache breakpoints) is
+                # copied, not rebuilt, inside _stream_round. With no listener
+                # on_delta is None: nothing streams and the return stays
+                # bit-identical to the blocking path.
+                data = _stream_round(
+                    client, url, payload, headers, check_cancelled, _on_retry,
+                    _round_delta if on_tool_event is not None else None,
+                )
+            else:
+                data = _post_with_retry(
+                    client, url, payload, headers, check_cancelled, _on_retry,
+                )
             _capture_usage(data)
         except httpx.HTTPStatusError as exc:
             raise RuntimeError(_http_error_text(exc)) from exc
@@ -998,6 +1049,13 @@ def openai_ask_with_tools(
             raise
         except Exception as exc:
             raise RuntimeError(str(exc)) from exc
+
+        # Flush the coalesced prose tail held back during the round so the last
+        # fragment reaches the stream before any tool row or the return value.
+        if round_streamed:
+            tail = round_coalescer.flush()
+            if tail:
+                _emit_delta(tail, round_num)
 
         _checkpoint()
 

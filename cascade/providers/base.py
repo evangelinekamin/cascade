@@ -71,6 +71,12 @@ class ProviderConfig:
     # CascadeCore after all providers are built.
     fallback_provider: Optional[str] = None
     first_token_deadline: Optional[float] = None
+    # Stream the MAIN tool loop over SSE instead of a blocking POST per round.
+    # Default OFF: the blocking transport is the proven path. Turning it on
+    # closes the 524 window and puts prose on screen within a second, but the
+    # flag must also be set in the live config (~/.config/cascade/config.yaml
+    # overrides repo defaults, so a code default alone is inert on a real box).
+    stream_tool_loop: bool = False
 
 
 class BaseProvider(ABC):

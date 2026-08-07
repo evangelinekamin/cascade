@@ -718,6 +718,7 @@ class OpenAIProvider(BaseProvider):
                 "openai", self.config.model, self.config.context_window,
             ),
             check_cancelled=self.raise_if_cancelled,
+            stream=self.config.stream_tool_loop,
         )
 
     def compare(self, prompt: str, system: Optional[str] = None) -> dict:

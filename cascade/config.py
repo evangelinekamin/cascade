@@ -318,6 +318,7 @@ class ConfigManager:
             provider_preferences=provider_data.get("provider_preferences"),
             fallback_provider=provider_data.get("fallback_provider"),
             first_token_deadline=provider_data.get("first_token_deadline"),
+            stream_tool_loop=provider_data.get("stream_tool_loop", False),
         )
 
     def _resolve_api_key(self, value: str) -> str:
