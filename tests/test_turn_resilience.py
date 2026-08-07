@@ -19,6 +19,10 @@ from cascade.providers._openai_tools import (
 from cascade.providers.base import ToolEvent
 from cascade.tools.schema import callable_to_tool_def
 
+# Wrap-up now streams (Stage 1), so the fake client speaks SSE for that call by
+# serializing the same blocking body the round loop would have received.
+from tests.test_stream_tool_assembly import to_sse
+
 
 def _tools():
     def write_file(path: str, content: str = "") -> str:
@@ -66,8 +70,45 @@ class _Response:
         return self._data
 
 
+class _StreamCtx:
+    """The context manager client.stream() returns, serializing a body as SSE."""
+
+    def __init__(self, body=None, exc=None):
+        self._body = body
+        self._exc = exc
+        self.status_code = 200
+        self.headers = {}
+        self.closed = False
+
+    def __enter__(self):
+        # A queued Exception models a connect failure before any byte streams.
+        if self._exc is not None:
+            raise self._exc
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.closed = True
+        return False
+
+    def read(self):
+        return b""
+
+    def raise_for_status(self):
+        return None
+
+    def close(self):
+        self.closed = True
+
+    def iter_lines(self):
+        yield from to_sse(self._body, split="whole")
+
+
 class _Client:
-    """Yields queued items; an Exception instance is raised instead of returned."""
+    """Yields queued items; an Exception instance is raised instead of returned.
+
+    Speaks both transports: ``post`` for the blocking round loop, ``stream`` for
+    the streamed wrap-up, so one queued body drives whichever the loop uses.
+    """
 
     def __init__(self, items):
         self._items = list(items)
@@ -79,6 +120,13 @@ class _Client:
         if isinstance(item, Exception):
             raise item
         return _Response(item)
+
+    def stream(self, method, url, json=None, headers=None):
+        self.calls += 1
+        item = self._items.pop(0)
+        if isinstance(item, Exception):
+            return _StreamCtx(exc=item)
+        return _StreamCtx(body=item)
 
 
 def _call(client, **kw):
@@ -458,9 +506,10 @@ def test_the_wrap_up_call_withholds_tools():
     captured = {}
 
     class _Recording(_Client):
-        def post(self, url, json=None, headers=None):
+        # Wrap-up streams, so capture the payload handed to client.stream().
+        def stream(self, method, url, json=None, headers=None):
             captured["last"] = json
-            return super().post(url, json=json, headers=headers)
+            return super().stream(method, url, json=json, headers=headers)
 
     client = _Recording(
         [_round("working", "c0", "read_file", {"path": "a.py"})]

@@ -13,6 +13,7 @@ import httpx
 
 from .base import ToolEvent, ToolEventCallback
 from .model_settings import settings_for
+from ..stream_coalesce import ChunkCoalescer
 from ._anthropic_cache import apply_cache_breakpoints
 from .usage import Usage
 from ..tools.permissions import PermissionAbort
@@ -374,6 +375,126 @@ def _post_with_retry(
             # Deterministic per-attempt jitter (no RNG: a seeded test must stay
             # reproducible). Spreads retries so concurrent lanes recovering from
             # one upstream blip do not re-collide on the same second.
+            spread = 1.0 + 0.25 * ((id(client) >> 4) % 4) / 3.0
+            delay = _RETRY_BASE_DELAY * (2 ** attempt) * spread
+        delay = min(delay, _RETRY_MAX_DELAY)
+        if on_retry is not None:
+            on_retry(attempt + 2, delay, reason)
+        _sleep_cancellably(delay, check_cancelled)
+    raise last_exc  # unreachable: the last attempt re-raises
+
+
+def _stream_round(
+    client, url, payload, headers, check_cancelled, on_retry, on_delta,
+    retry_statuses: frozenset = _RETRY_STATUSES,
+) -> dict:
+    """Stream one round over SSE and synthesize the blocking ``response.json()``.
+
+    A sibling to ``_post_with_retry`` with the same return contract -- a dict
+    shaped exactly like a non-streaming chat completion -- so every caller
+    downstream is untouched. It does NOT build the payload: it receives the dict
+    ``openai_ask_with_tools`` already assembled (host pinning, provider prefs,
+    cache breakpoints) and adds only ``stream``/``stream_options`` to a COPY, so
+    those markers survive identically.
+
+    Text fragments are handed to ``on_delta`` as they arrive; the whole stream is
+    also folded into a ``_ToolCallAccumulator`` whose ``finalize()`` becomes the
+    synthesized ``choices[0].message``.
+
+    Retry is from birth only: a non-200 status, a connect error, or a read
+    timeout BEFORE the first ``data:`` byte is retried (reusing the shared
+    backoff), because nothing was billed or shown yet. Once a byte has streamed,
+    any failure raises -- replaying a partially-billed, partially-displayed
+    generation is never safe. ``RunCancelled`` propagates unwrapped.
+    """
+    # Copy, never mutate: the caller's payload carries session_id / provider /
+    # cache_control that must stay bit-identical across the loop's rounds.
+    stream_payload = {
+        **payload,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    last_exc = None
+    for attempt in range(_RETRY_ATTEMPTS):
+        if check_cancelled is not None:
+            check_cancelled()
+        started = False
+        try:
+            acc = _ToolCallAccumulator()
+            generation_id = None
+            chunk_id = None
+            with client.stream(
+                "POST", url, json=stream_payload, headers=headers,
+            ) as response:
+                # On an error status the body carries the provider's real reason;
+                # read it before raising so it is not lost with the unread stream.
+                if getattr(response, "status_code", 200) >= 400:
+                    try:
+                        response.read()
+                    except Exception:
+                        pass
+                    response.raise_for_status()
+                generation_id = (getattr(response, "headers", None) or {}).get(
+                    "X-Generation-Id"
+                )
+                for line in response.iter_lines():
+                    if check_cancelled is not None:
+                        check_cancelled()
+                    # Lenient parse: tolerate a missing space and skip comment /
+                    # keep-alive lines (e.g. ": OPENROUTER PROCESSING").
+                    if not line.startswith("data:"):
+                        continue
+                    started = True
+                    body = line[len("data:"):].lstrip()
+                    if body == "[DONE]":
+                        break
+                    try:
+                        data = json.loads(body)
+                    except json.JSONDecodeError:
+                        continue
+                    error = data.get("error")
+                    if error:
+                        # A mid-stream failure under HTTP 200: raise so it is
+                        # never recorded as a merely-short success. Not retried
+                        # -- output may already have been billed and shown.
+                        raise RuntimeError(_api_error_text(error))
+                    if chunk_id is None and data.get("id"):
+                        chunk_id = data["id"]
+                    acc.add_chunk(data)
+                    if on_delta is not None:
+                        for choice in data.get("choices") or []:
+                            fragment = (choice.get("delta") or {}).get("content")
+                            if fragment:
+                                on_delta(fragment)
+            message = acc.finalize()
+            return {
+                "choices": [
+                    {"message": message, "finish_reason": acc.finish_reason}
+                ],
+                "usage": acc.usage or {},
+                "id": generation_id or chunk_id,
+            }
+        except RunCancelled:
+            raise
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if (
+                started
+                or status not in retry_statuses
+                or attempt == _RETRY_ATTEMPTS - 1
+            ):
+                raise
+            delay = _retry_after_seconds(exc.response)
+            last_exc = exc
+            reason = f"HTTP {status}"
+        except httpx.RequestError as exc:
+            if started or attempt == _RETRY_ATTEMPTS - 1:
+                raise
+            delay, last_exc = None, exc
+            reason = type(exc).__name__
+        if delay is None:
+            # Deterministic per-attempt jitter, identical to _post_with_retry so
+            # concurrent lanes recovering from one blip do not re-collide.
             spread = 1.0 + 0.25 * ((id(client) >> 4) % 4) / 3.0
             delay = _RETRY_BASE_DELAY * (2 ** attempt) * spread
         delay = min(delay, _RETRY_MAX_DELAY)
@@ -779,6 +900,23 @@ def openai_ask_with_tools(
             text=text,
         ))
         return True
+
+    def _emit_delta(text: str, round_num: int) -> None:
+        """Publish one coalesced prose fragment on the ordered event stream.
+
+        The live counterpart of ``_emit_text``: where that ships a whole round's
+        narration at once, this ships it as it streams. Same channel, so the UI
+        appends to one open widget; silent when there is no listener.
+        """
+        if on_tool_event is None or not text:
+            return
+        on_tool_event(ToolEvent(
+            kind="text_delta",
+            tool_name="",
+            round_num=round_num,
+            max_rounds=max_rounds,
+            text=text,
+        ))
 
     def _on_retry(attempt: int, delay: float, reason: str) -> None:
         """Make a retry visible. An invisible wait is indistinguishable from a hang."""
@@ -1215,7 +1353,6 @@ def openai_ask_with_tools(
         if steer_after_round:
             api_messages.append({"role": "user", "content": steer_after_round})
 
-    _finalize_usage()
     # Only reachable by exhausting the round budget -- a turn that finishes
     # normally returns from the tool-less branch above. So the model was still
     # working when the budget ran out, and whatever narration the last round
@@ -1223,10 +1360,30 @@ def openai_ask_with_tools(
     # end: it says work happened but not WHAT, so the only way to find out is
     # to re-prompt, which re-sends the entire context. Ask for a close-out
     # instead, with tools withheld so it cannot start more work.
+    #
+    # Wrap-up streams: coalesce its prose fragments provider-side (one policy,
+    # shared with the streaming chat path) before they cross into the UI thread,
+    # then flush the tail once the round returns. on_delta is None with no
+    # listener, so a headless caller's return stays byte-identical to a POST.
+    coalescer = ChunkCoalescer()
+
+    def _wrap_delta(fragment: str) -> None:
+        batch = coalescer.push(fragment)
+        if batch:
+            _emit_delta(batch, max_rounds)
+
     summary = _wrap_up(
         client, url, headers, model, api_messages, temperature, max_tokens,
         provider_preferences, session_id, max_rounds, check_cancelled,
+        on_delta=(_wrap_delta if on_tool_event is not None else None),
+        capture_usage=_capture_usage,
     )
+    tail = coalescer.flush()
+    if tail:
+        _emit_delta(tail, max_rounds)
+    # After wrap-up, so its usage (captured above) reaches on_usage -- this path
+    # historically finalized before the wrap-up round and lost those tokens.
+    _finalize_usage()
     # `carry`, not `content`: the last round's narration is already published to
     # the event stream when there is a listener, and re-returning it there would
     # render the same paragraph twice.
@@ -1244,13 +1401,21 @@ _WRAP_UP_PROMPT = (
 def _wrap_up(
     client, url, headers, model, api_messages, temperature, max_tokens,
     provider_preferences, session_id, max_rounds, check_cancelled,
+    on_delta=None, capture_usage=None,
 ) -> str:
     """One tools-withheld request so an exhausted turn still ends in an answer.
 
     Withholding ``tools`` is what makes this safe: the model cannot begin more
-    work it has no budget to finish, so the round can only produce prose.
+    work it has no budget to finish, so the round can only produce prose -- which
+    is also why it is the first slice to stream, with zero tool-assembly surface.
     Falls back to the old note if the call fails -- a failed summary must not
     also lose the turn.
+
+    ``on_delta`` receives prose fragments as they stream (``None`` for a headless
+    caller, which keeps this round's return contract identical to a blocking
+    POST). ``capture_usage`` is handed the synthesized response so the wrap-up
+    round's tokens -- historically invisible, since this path never counted them
+    -- are folded into the turn's total.
     """
     note = (
         f"[Paused after {max_rounds} tool steps -- send another message to keep "
@@ -1271,9 +1436,11 @@ def _wrap_up(
         payload["session_id"] = session_id
     payload = apply_cache_breakpoints(payload)
     try:
-        data = _post_with_retry(
-            client, url, payload, headers, check_cancelled, None,
+        data = _stream_round(
+            client, url, payload, headers, check_cancelled, None, on_delta,
         )
+        if capture_usage is not None:
+            capture_usage(data)
         summary = (
             (data.get("choices") or [{}])[0].get("message", {}).get("content") or ""
         )

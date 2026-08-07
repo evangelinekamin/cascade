@@ -32,7 +32,10 @@ class ToolEvent:
     # prose with tool rows in true order, and history can persist the whole
     # turn instead of only its final sentence.
     # "notice" is transient status (a retry, a wait) -- shown, never persisted.
-    kind: str  # "tool_start" | "tool_done" | "assistant_text" | "notice"
+    # "text_delta" carries a coalesced prose fragment as it streams (same channel
+    # as "assistant_text", but incremental): the UI appends it to one open live
+    # widget rather than mounting a fresh block per fragment.
+    kind: str  # "tool_start" | "tool_done" | "assistant_text" | "notice" | "text_delta"
     tool_name: str
     round_num: int
     max_rounds: int

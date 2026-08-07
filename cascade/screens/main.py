@@ -18,6 +18,11 @@ from textual.app import ComposeResult
 from textual.widgets import Static
 
 from ..episodes import generate_episode
+from ..stream_coalesce import (
+    STREAM_BATCH_INTERVAL_SECONDS,
+    STREAM_BATCH_MAX_CHARS,
+    coalesce_stream_chunks,
+)
 from ..transcript import bound, narration, text_part, to_context, tool_part
 from ..providers.base import ToolEvent
 from ..providers.usage import Usage
@@ -51,8 +56,9 @@ def summarize_user_prompt(prompt: str) -> str:
 class MainScreen(Screen):
     """The core chat interface."""
 
-    _STREAM_BATCH_INTERVAL_SECONDS = 0.03
-    _STREAM_BATCH_MAX_CHARS = 1024
+    # The one coalescing policy, shared with the provider's text_delta path.
+    _STREAM_BATCH_INTERVAL_SECONDS = STREAM_BATCH_INTERVAL_SECONDS
+    _STREAM_BATCH_MAX_CHARS = STREAM_BATCH_MAX_CHARS
     # A stream pause longer than this, right after a sentence, becomes a paragraph
     # break -- a model that pauses between thoughts then reads as separate paragraphs.
     _PAUSE_NEWLINE_SECONDS = 0.8
@@ -109,6 +115,9 @@ class MainScreen(Screen):
         self._activity_provider = None
         self._last_seen_activity = None
         self._active_run: RunContext | None = None
+        # The one live widget that streamed text_delta fragments append to, open
+        # between the first delta and the next non-delta event (or turn end).
+        self._live_narration: StreamMessage | None = None
         self._last_route_decision = None
         self._input_hook_pending = False
         self._exit_armed = False
@@ -206,6 +215,13 @@ class MainScreen(Screen):
             except Exception:
                 pass
             self._stream_msg = None
+        live = self._live_narration
+        if live is not None:
+            self._live_narration = None
+            try:
+                live.remove()
+            except Exception:
+                pass
 
     def _call_for_run(
         self,
@@ -1447,36 +1463,10 @@ class MainScreen(Screen):
 
         This preserves fast first-token feedback while reducing `call_from_thread`
         traffic and expensive StreamMessage re-layouts for providers that emit
-        many tiny fragments.
+        many tiny fragments. The batching rule lives in ``stream_coalesce`` so the
+        provider's text_delta path shares one policy with this generator.
         """
-        pending: list[str] = []
-        pending_chars = 0
-        last_emit = -cls._STREAM_BATCH_INTERVAL_SECONDS
-
-        for chunk in chunks:
-            if not chunk:
-                continue
-
-            now = time.monotonic()
-            if not pending and (now - last_emit) >= cls._STREAM_BATCH_INTERVAL_SECONDS:
-                yield chunk
-                last_emit = now
-                continue
-
-            pending.append(chunk)
-            pending_chars += len(chunk)
-
-            if (
-                pending_chars >= cls._STREAM_BATCH_MAX_CHARS
-                or (now - last_emit) >= cls._STREAM_BATCH_INTERVAL_SECONDS
-            ):
-                yield "".join(pending)
-                pending.clear()
-                pending_chars = 0
-                last_emit = now
-
-        if pending:
-            yield "".join(pending)
+        yield from coalesce_stream_chunks(chunks)
 
     def _tool_worker(
         self,
@@ -1774,11 +1764,19 @@ class MainScreen(Screen):
 
     def _on_tool_event(self, event: ToolEvent) -> None:
         """Handle tool progress events on the main thread."""
+        if event.kind == "text_delta":
+            # A prose fragment as it streams. Append it to the one open live
+            # widget so a summary that arrives in many pieces renders as a
+            # single growing block, not a stack of one-line messages.
+            self._append_narration(event.text)
+            return
         if event.kind == "assistant_text":
             # Narration from a round that then called tools. Rendering it here
             # (rather than folding it into the final answer) keeps the
             # scrollback in true order: what it planned, what it ran, what it
             # found -- instead of every tool row followed by a wall of prose.
+            # A whole-round text event also seals any open streamed narration.
+            self._close_narration()
             self._mount_narration(event.text)
         elif event.kind == "notice":
             # Transient status -- a retry wait, a cache break. Shown, never
@@ -1796,9 +1794,13 @@ class MainScreen(Screen):
             except Exception:
                 pass
         elif event.kind == "tool_start":
+            # A tool begins: seal any open streamed narration above it so the
+            # scrollback reads narration -> tool, not tool interleaved into prose.
+            self._close_narration()
             if self._thinking:
                 self._thinking.set_label(f"calling {event.tool_name}...")
         elif event.kind == "tool_done":
+            self._close_narration()
             if self._thinking:
                 self._thinking.set_label(f"{event.tool_name} done")
             chat = self.query_one(ChatHistory)
@@ -1826,7 +1828,11 @@ class MainScreen(Screen):
             prune(cwd, session_id, keep=100)
 
     def _mount_narration(self, text: str, provider: str = "") -> None:
-        """Render one round's prose at the bottom of the scrollback."""
+        """Render one whole round's prose at the bottom of the scrollback.
+
+        The one-shot path, for narration that arrives complete (``assistant_
+        text``). Streamed narration uses open/append/close instead.
+        """
         if not text or not text.strip():
             return
         try:
@@ -1840,6 +1846,55 @@ class MainScreen(Screen):
             body.finish()
             if follow:
                 self._scroll_chat_end(chat, force=True)
+        except Exception:
+            pass
+
+    def _open_narration(self, provider: str = "") -> "StreamMessage | None":
+        """The live widget streamed fragments append to, mounting it once.
+
+        Opened lazily on the first fragment so a round that streams nothing
+        leaves no empty block. Kept open until ``_close_narration`` seals it.
+        """
+        if self._live_narration is not None:
+            return self._live_narration
+        try:
+            chat = self.query_one(ChatHistory)
+            body = StreamMessage(provider or self._active_provider)
+            chat.mount(body)
+            self._live_narration = body
+            return body
+        except Exception:
+            return None
+
+    def _append_narration(self, text: str) -> None:
+        """Feed one streamed fragment to the open live narration widget."""
+        if not text:
+            return
+        body = self._open_narration()
+        if body is None:
+            return
+        try:
+            body.feed(text)
+            chat = self.query_one(ChatHistory)
+            if self._should_follow_chat(chat):
+                self._scroll_chat_end(chat, force=True)
+        except Exception:
+            pass
+
+    def _close_narration(self) -> None:
+        """Seal the open live narration, leaving it on screen.
+
+        Called when a non-delta event or a new round arrives: the streamed
+        prose becomes a finished block so the next thing renders after it. The
+        turn-final open narration is instead REMOVED in ``_on_tool_done``,
+        because the return value re-renders it as the answer.
+        """
+        body = self._live_narration
+        if body is None:
+            return
+        self._live_narration = None
+        try:
+            body.finish()
         except Exception:
             pass
 
@@ -1880,6 +1935,16 @@ class MainScreen(Screen):
             except Exception:
                 pass
             self._stream_msg = None
+        # A live narration still open at turn end holds the turn's final streamed
+        # prose (the wrap-up summary), which ``full_text`` re-renders below --
+        # drop it so the answer is not shown twice.
+        live = self._live_narration
+        if live is not None:
+            self._live_narration = None
+            try:
+                live.remove()
+            except Exception:
+                pass
         try:
             chat = self.query_one(ChatHistory)
             if full_text.strip():
