@@ -24,7 +24,7 @@ from cascade.swarm.lifecycle import RunCancelled
 from cascade.tools.schema import callable_to_tool_def
 
 # Reuse the Stage 2 corpus serializer so one body replays as any fragmentation.
-from tests.test_stream_tool_assembly import to_sse
+from tests.test_stream_tool_assembly import load_body, to_sse
 
 
 # --------------------------------------------------------------------------- #
@@ -389,6 +389,156 @@ async def _boot(tmp_path, monkeypatch):
 def _delta(text):
     return ToolEvent(kind="text_delta", tool_name="", round_num=1,
                      max_rounds=1, text=text)
+
+
+# --------------------------------------------------------------------------- #
+# Stage 4: tool_pending -- announce a tool the moment its name is known, while
+# its arguments (for a write, the file body) still stream.
+# --------------------------------------------------------------------------- #
+
+def test_stream_round_reports_tool_name_once_before_return():
+    """Name in the first fragment, arguments across later ones -> fires once."""
+    body = _tool_call_body(
+        "c1", "write_file", {"path": "big.py", "content": "x" * 40}
+    )
+    client = _FakeStreamClient(
+        stream_contexts=[_sse_context(body, split="per_char")]
+    )
+    pending = []
+    result = _stream_round(
+        client, "http://x", {"model": "m", "messages": []}, {}, None, None, None,
+        on_tool_pending=pending.append,
+    )
+    # Fired exactly once with the name, even though arguments spanned many
+    # fragments -- and by return time it has already been reported.
+    assert pending == ["write_file"]
+    assert result["choices"][0]["message"]["tool_calls"][0]["function"][
+        "name"
+    ] == "write_file"
+
+
+def test_stream_round_reports_each_parallel_call_once():
+    """Two interleaved calls report once per distinct index, each with its name."""
+    body = load_body("two_parallel_calls.json")
+    names = [c["function"]["name"]
+             for c in body["choices"][0]["message"]["tool_calls"]]
+    client = _FakeStreamClient(
+        stream_contexts=[_sse_context(body, split="interleaved")]
+    )
+    pending = []
+    _stream_round(
+        client, "http://x", {"model": "m", "messages": []}, {}, None, None, None,
+        on_tool_pending=pending.append,
+    )
+    # One announcement per index (not per arguments fragment), in index order.
+    assert pending == names
+
+
+def test_stream_round_headless_no_pending_and_return_unchanged():
+    """No listener (on_tool_pending default None): nothing fires, return identical."""
+    body = _tool_call_body("c1", "write_file", {"path": "a.py"})
+    listened = _FakeStreamClient(stream_contexts=[_sse_context(body)])
+    headless = _FakeStreamClient(stream_contexts=[_sse_context(body)])
+    seen = []
+    with_listener = _stream_round(
+        listened, "http://x", {"model": "m", "messages": []}, {}, None, None,
+        None, on_tool_pending=seen.append,
+    )
+    without = _stream_round(
+        headless, "http://x", {"model": "m", "messages": []}, {}, None, None, None,
+    )
+    assert with_listener == without           # return is listener-independent
+    assert seen == ["write_file"]             # the listener still saw the name
+
+
+def test_streamed_tool_round_emits_tool_pending_before_tool_start():
+    """End to end: a streamed tool round fires tool_pending, then tool_start."""
+    call_body = _tool_call_body("c1", "read_file", {"path": "a.py"})
+    final = _text_body(content="Done reading a.py.")
+    client = _FakeStreamClient(stream_contexts=[
+        _sse_context(call_body, split="per_char"),
+        _sse_context(final, split="per_char"),
+    ])
+    events = []
+    calls = []
+    text, _log = openai_ask_with_tools(
+        client=client, url="http://x/v1/chat/completions", headers={},
+        model="deepseek", temperature=0.0, max_tokens=None,
+        messages=[{"role": "user", "content": "read a.py"}],
+        tools=_tools(calls), system="SYS", max_rounds=3,
+        on_tool_event=events.append, stream=True,
+    )
+    assert calls == ["a.py"]
+    kinds = [e.kind for e in events]
+    # Exactly one tool_pending for the single streamed call, carrying the name...
+    assert kinds.count("tool_pending") == 1
+    pend = next(e for e in events if e.kind == "tool_pending")
+    assert pend.tool_name == "read_file"
+    # ...and it precedes the tool_start that fires when the call executes.
+    pend_i = kinds.index("tool_pending")
+    start_i = kinds.index("tool_start")
+    assert pend_i < start_i
+
+
+def test_streamed_tool_round_headless_has_no_tool_pending():
+    """No listener: the streamed tool round runs but emits no tool_pending."""
+    call_body = _tool_call_body("c1", "read_file", {"path": "a.py"})
+    final = _text_body(content="Done.")
+    client = _FakeStreamClient(stream_contexts=[
+        _sse_context(call_body, split="per_char"),
+        _sse_context(final, split="per_char"),
+    ])
+    calls = []
+    text, _log = openai_ask_with_tools(
+        client=client, url="http://x/v1/chat/completions", headers={},
+        model="deepseek", temperature=0.0, max_tokens=None,
+        messages=[{"role": "user", "content": "read a.py"}],
+        tools=_tools(calls), system="SYS", max_rounds=3,
+        on_tool_event=None, stream=True,
+    )
+    assert calls == ["a.py"]
+    assert "Done." in text
+
+
+def _pending(tool_name):
+    return ToolEvent(kind="tool_pending", tool_name=tool_name, round_num=1,
+                     max_rounds=1)
+
+
+@pytest.mark.asyncio
+async def test_tool_pending_labels_thinking_and_keeps_narration_open(
+    tmp_path, monkeypatch
+):
+    """tool_pending sets the verb label and does NOT seal an open narration."""
+    from cascade.widgets.message import ChatHistory
+    from cascade.widgets.stream_message import StreamMessage
+
+    app = await _boot(tmp_path, monkeypatch)
+    async with app.run_test(size=(140, 30)) as pilot:
+        for _ in range(6):
+            await pilot.pause()
+        screen = app.screen
+        chat = screen.query_one(ChatHistory)
+        assert screen._thinking is not None
+
+        # Open a live narration widget with a streamed fragment.
+        screen._on_tool_event(_delta("Writing the file now: "))
+        assert screen._live_narration is not None
+        assert len(chat.query(StreamMessage)) == 1
+
+        # A pending write: the label maps to the friendly verb, and the open
+        # narration widget is untouched (pre-tool, not a result).
+        screen._on_tool_event(_pending("write_file"))
+        await pilot.pause()
+        assert screen._thinking._label == "writing file..."
+        assert screen._live_narration is not None
+        assert len(chat.query(StreamMessage)) == 1
+
+        # An unmapped tool falls back to "preparing <name>".
+        screen._on_tool_event(_pending("some_tool"))
+        await pilot.pause()
+        assert screen._thinking._label == "preparing some_tool..."
+        assert screen._live_narration is not None
 
 
 @pytest.mark.asyncio

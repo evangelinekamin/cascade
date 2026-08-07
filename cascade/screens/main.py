@@ -53,6 +53,22 @@ def summarize_user_prompt(prompt: str) -> str:
     return prompt
 
 
+# Friendlier "preparing" verbs for the tools whose argument stream is the wait
+# worth naming: a file write/edit or a command is what streams over seconds.
+# Anything unmapped falls back to a plain "preparing <name>".
+_TOOL_PENDING_VERBS = {
+    "write_file": "writing file",
+    "replace_in_file": "editing file",
+    "run_command": "running command",
+}
+
+
+def _tool_pending_label(tool_name: str) -> str:
+    """Thinking-line label shown while a streamed tool's arguments arrive."""
+    verb = _TOOL_PENDING_VERBS.get(tool_name)
+    return f"{verb}..." if verb else f"preparing {tool_name}..."
+
+
 class MainScreen(Screen):
     """The core chat interface."""
 
@@ -1793,6 +1809,14 @@ class MainScreen(Screen):
                     self._scroll_chat_end(chat, force=True)
             except Exception:
                 pass
+        elif event.kind == "tool_pending":
+            # A streamed tool call's name is known but its arguments (for a
+            # write, the whole file body) are still arriving. Label which tool
+            # is being prepared so a long write does not look idle. Pre-tool, not
+            # a result: it must NOT close an open narration widget -- tool_start
+            # does that when the call executes, overwriting this label.
+            if self._thinking:
+                self._thinking.set_label(_tool_pending_label(event.tool_name))
         elif event.kind == "tool_start":
             # A tool begins: seal any open streamed narration above it so the
             # scrollback reads narration -> tool, not tool interleaved into prose.

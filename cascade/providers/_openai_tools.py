@@ -386,6 +386,7 @@ def _post_with_retry(
 
 def _stream_round(
     client, url, payload, headers, check_cancelled, on_retry, on_delta,
+    on_tool_pending: Optional[Callable[[str], None]] = None,
     retry_statuses: frozenset = _RETRY_STATUSES,
 ) -> dict:
     """Stream one round over SSE and synthesize the blocking ``response.json()``.
@@ -399,7 +400,11 @@ def _stream_round(
 
     Text fragments are handed to ``on_delta`` as they arrive; the whole stream is
     also folded into a ``_ToolCallAccumulator`` whose ``finalize()`` becomes the
-    synthesized ``choices[0].message``.
+    synthesized ``choices[0].message``. ``on_tool_pending`` (optional) is called
+    with a tool's name the moment the accumulator first learns it -- once per
+    call -- so the UI can show which tool is being prepared while its arguments
+    still stream. Both callbacks are listener-only: neither touches the payload
+    or the return, so a headless lane passing both None is bit-identical.
 
     Retry is from birth only: a non-200 status, a connect error, or a read
     timeout BEFORE the first ``data:`` byte is retried (reusing the shared
@@ -460,7 +465,13 @@ def _stream_round(
                         raise RuntimeError(_api_error_text(error))
                     if chunk_id is None and data.get("id"):
                         chunk_id = data["id"]
-                    acc.add_chunk(data)
+                    learned = acc.add_chunk(data)
+                    # Announce each tool the moment its name is known, before its
+                    # arguments finish streaming, so a long write does not look
+                    # idle. None-safe: headless lanes pass None and nothing fires.
+                    if on_tool_pending is not None:
+                        for name in learned:
+                            on_tool_pending(name)
                     if on_delta is not None:
                         for choice in data.get("choices") or []:
                             fragment = (choice.get("delta") or {}).get("content")
@@ -547,8 +558,17 @@ class _ToolCallAccumulator:
         self._finish_reason: Optional[str] = None
         self._usage: Optional[dict] = None
 
-    def add_chunk(self, chunk: dict) -> None:
-        """Fold one parsed SSE ``data:`` object into the running message."""
+    def add_chunk(self, chunk: dict) -> list[str]:
+        """Fold one parsed SSE ``data:`` object into the running message.
+
+        Returns the tool NAMES first learned in this chunk -- one entry per
+        ``index`` that just captured its ``function.name``. A streaming caller
+        uses this to announce which tool is being prepared while its arguments
+        (for a whole-file write, the file body itself) still stream. Empty for
+        every chunk that teaches no new name: content deltas, later argument
+        fragments, the terminal usage chunk. A given index reports its name at
+        most once over the whole stream, so the announcement never repeats.
+        """
         # The terminal chunk carries usage and an empty ``choices`` list. Capture
         # the usage and stop -- it has no delta and must not disturb the message.
         usage = chunk.get("usage")
@@ -556,19 +576,23 @@ class _ToolCallAccumulator:
             self._usage = usage
         choices = chunk.get("choices") or []
         if not choices:
-            return
+            return []
         choice = choices[0]
         delta = choice.get("delta") or {}
         content = delta.get("content")
         if content:
             self._content_parts.append(content)
+        learned: list[str] = []
         for fragment in delta.get("tool_calls") or []:
-            self._absorb_fragment(fragment)
+            name = self._absorb_fragment(fragment)
+            if name is not None:
+                learned.append(name)
         finish_reason = choice.get("finish_reason")
         if finish_reason is not None:
             self._finish_reason = finish_reason
+        return learned
 
-    def _absorb_fragment(self, fragment: dict) -> None:
+    def _absorb_fragment(self, fragment: dict) -> Optional[str]:
         index = fragment.get("index")
         if index is None:
             # The protocol always stamps an index; a host that omits it leaves us
@@ -585,12 +609,17 @@ class _ToolCallAccumulator:
             bucket["id"] = fragment["id"]
         if bucket["type"] is None and fragment.get("type") is not None:
             bucket["type"] = fragment["type"]
+        # A newly-learned name is reported to the caller (return value); a bare
+        # continuation fragment leaves the name set and reports nothing.
+        learned_name = None
         function = fragment.get("function") or {}
         if bucket["name"] is None and function.get("name") is not None:
             bucket["name"] = function["name"]
+            learned_name = function["name"]
         arguments = function.get("arguments")
         if arguments:
             bucket["args_parts"].append(arguments)
+        return learned_name
 
     @property
     def content(self) -> str:
@@ -951,6 +980,26 @@ def openai_ask_with_tools(
         if batch:
             _emit_delta(batch, round_num)
 
+    def _round_pending(name: str) -> None:
+        """Announce which tool is being prepared while its arguments stream.
+
+        A tool call's name arrives on its first fragment; its ``arguments``
+        (for a whole-file write, the file itself) then stream over seconds with
+        nothing shown. Emit one ``tool_pending`` per newly-named call so the UI
+        can label the wait ("preparing write_file") instead of looking idle.
+        Deliberately carries no arguments: a fragment is invalid mid-stream JSON
+        and is never surfaced. Silent with no listener; the later ``tool_start``
+        overwrites the label with "calling ..." when the call actually executes.
+        """
+        if on_tool_event is None:
+            return
+        on_tool_event(ToolEvent(
+            kind="tool_pending",
+            tool_name=name,
+            round_num=round_num,
+            max_rounds=max_rounds,
+        ))
+
     def _on_retry(attempt: int, delay: float, reason: str) -> None:
         """Make a retry visible. An invisible wait is indistinguishable from a hang."""
         if on_tool_event is None:
@@ -1035,6 +1084,9 @@ def openai_ask_with_tools(
                 data = _stream_round(
                     client, url, payload, headers, check_cancelled, _on_retry,
                     _round_delta if on_tool_event is not None else None,
+                    on_tool_pending=(
+                        _round_pending if on_tool_event is not None else None
+                    ),
                 )
             else:
                 data = _post_with_retry(

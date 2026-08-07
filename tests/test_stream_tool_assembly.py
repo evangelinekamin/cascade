@@ -345,6 +345,37 @@ def test_call_only_content_is_none():
     assert acc.finalize()["content"] is None
 
 
+def test_add_chunk_reports_name_once_per_index():
+    """add_chunk returns a newly-learned name only on the chunk that first sets it.
+
+    This is the hook Stage 4 announces on: the name lands with the first
+    fragment; every later arguments fragment for that index returns nothing, so
+    the UI is told which tool is coming exactly once.
+    """
+    acc = _ToolCallAccumulator()
+    first = acc.add_chunk({"choices": [{"index": 0, "delta": {"tool_calls": [
+        {"index": 0, "id": "c", "type": "function",
+         "function": {"name": "write_file", "arguments": '{"pa'}}]},
+        "finish_reason": None}]})
+    rest = acc.add_chunk({"choices": [{"index": 0, "delta": {"tool_calls": [
+        {"index": 0, "function": {"arguments": 'th":"a.py"}'}}]},
+        "finish_reason": None}]})
+    assert first == ["write_file"]   # named on the opening fragment
+    assert rest == []                # a bare arguments fragment names nothing
+
+
+def test_add_chunk_reports_each_index_name_when_a_chunk_opens_two():
+    """A single chunk opening two indices returns both names, in fragment order."""
+    acc = _ToolCallAccumulator()
+    learned = acc.add_chunk({"choices": [{"index": 0, "delta": {"tool_calls": [
+        {"index": 0, "id": "a", "type": "function",
+         "function": {"name": "read_file", "arguments": ""}},
+        {"index": 1, "id": "b", "type": "function",
+         "function": {"name": "run_command", "arguments": ""}}]},
+        "finish_reason": None}]})
+    assert learned == ["read_file", "run_command"]
+
+
 def test_no_json_loads_of_fragments():
     """Fragments are only concatenated: a lone '{' fragment must not be parsed."""
     acc = _ToolCallAccumulator()

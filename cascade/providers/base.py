@@ -35,7 +35,12 @@ class ToolEvent:
     # "text_delta" carries a coalesced prose fragment as it streams (same channel
     # as "assistant_text", but incremental): the UI appends it to one open live
     # widget rather than mounting a fresh block per fragment.
-    kind: str  # "tool_start" | "tool_done" | "assistant_text" | "notice" | "text_delta"
+    # "tool_pending" fires the moment a streamed tool call's name is known, while
+    # its arguments (for a write, the file body) are still arriving: the UI labels
+    # which tool is being prepared so a long write does not look idle. Pre-tool,
+    # not a result -- it must not seal an open narration widget. The later
+    # "tool_start" overwrites the label when the call actually executes.
+    kind: str  # "tool_start" | "tool_done" | "assistant_text" | "notice" | "text_delta" | "tool_pending"
     tool_name: str
     round_num: int
     max_rounds: int
