@@ -1,0 +1,23 @@
+{
+  "id": "gen-1",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "call_l0",
+            "type": "function",
+            "function": {
+              "name": "run_command",
+              "arguments": "{\"cmd\": \"rm -rf /nonexistent/really/long/pa\"}"
+            }
+          }
+        ]
+      },
+      "finish_reason": "length"
+    }
+  ]
+}

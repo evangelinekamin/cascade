@@ -383,6 +383,157 @@ def _post_with_retry(
     raise last_exc  # unreachable: the last attempt re-raises
 
 
+# A streamed tool call is never sealed under these finish reasons: the output
+# was cut off, so any accumulated `arguments` is a prefix of the real JSON. The
+# non-streaming loop can afford to inspect a length-truncated batch (:743-767)
+# because it has the whole, if short, arguments in hand; a stream only has a
+# fragment, and executing a half-streamed `rm` path is the catastrophe this
+# guards against. Refuse rather than hand back a plausible-looking half object.
+_UNSEALABLE_FINISH_REASONS = frozenset({"length", "content_filter"})
+
+
+class StreamAssemblyError(RuntimeError):
+    """A streamed completion could not be assembled into a complete message.
+
+    Subclasses RuntimeError so the loop's existing ``except Exception -> raise
+    RuntimeError`` funnel (:710-711) keeps treating it as a normal round
+    failure, while callers that care can still catch it by type. Raised, never
+    returned: a truncated stream must not masquerade as a finished turn.
+    """
+
+
+class _ToolCallAccumulator:
+    """Reassemble an OpenAI streaming chat completion into its non-streaming message.
+
+    The streaming protocol scatters a tool call across chunks: ``id``, ``type``
+    and ``function.name`` arrive only on the first fragment for a given
+    ``index``, while ``function.arguments`` streams as raw string pieces to
+    concatenate. Buckets are keyed by ``index`` -- never list position, never
+    ``id`` -- because parallel calls interleave and a later index can open
+    before an earlier one emits its next fragment. Arguments fragments are only
+    ever concatenated, never parsed: a fragment is by definition incomplete
+    JSON, and the whole payload is validated downstream.
+
+    Pure and unwired: it consumes already-parsed SSE data objects and produces
+    the exact ``choices[0].message`` dict a blocking ``response.json()`` carries.
+    """
+
+    def __init__(self) -> None:
+        self._content_parts: list[str] = []
+        # index -> {"id", "type", "name", "args_parts"}. A dict (not a list)
+        # because indices need not be contiguous or arrive in order.
+        self._calls: dict[int, dict] = {}
+        self._finish_reason: Optional[str] = None
+        self._usage: Optional[dict] = None
+
+    def add_chunk(self, chunk: dict) -> None:
+        """Fold one parsed SSE ``data:`` object into the running message."""
+        # The terminal chunk carries usage and an empty ``choices`` list. Capture
+        # the usage and stop -- it has no delta and must not disturb the message.
+        usage = chunk.get("usage")
+        if usage:
+            self._usage = usage
+        choices = chunk.get("choices") or []
+        if not choices:
+            return
+        choice = choices[0]
+        delta = choice.get("delta") or {}
+        content = delta.get("content")
+        if content:
+            self._content_parts.append(content)
+        for fragment in delta.get("tool_calls") or []:
+            self._absorb_fragment(fragment)
+        finish_reason = choice.get("finish_reason")
+        if finish_reason is not None:
+            self._finish_reason = finish_reason
+
+    def _absorb_fragment(self, fragment: dict) -> None:
+        index = fragment.get("index")
+        if index is None:
+            # The protocol always stamps an index; a host that omits it leaves us
+            # arrival order as the only key. Better than collapsing every call
+            # into one bucket.
+            index = len(self._calls)
+        bucket = self._calls.get(index)
+        if bucket is None:
+            bucket = {"id": None, "type": None, "name": None, "args_parts": []}
+            self._calls[index] = bucket
+        # id/type/name land only on the first fragment; take the first non-null
+        # and never let a later bare fragment blank them back out.
+        if bucket["id"] is None and fragment.get("id") is not None:
+            bucket["id"] = fragment["id"]
+        if bucket["type"] is None and fragment.get("type") is not None:
+            bucket["type"] = fragment["type"]
+        function = fragment.get("function") or {}
+        if bucket["name"] is None and function.get("name") is not None:
+            bucket["name"] = function["name"]
+        arguments = function.get("arguments")
+        if arguments:
+            bucket["args_parts"].append(arguments)
+
+    @property
+    def content(self) -> str:
+        return "".join(self._content_parts)
+
+    @property
+    def finish_reason(self) -> Optional[str]:
+        return self._finish_reason
+
+    @property
+    def usage(self) -> Optional[dict]:
+        return self._usage
+
+    @property
+    def has_tool_calls(self) -> bool:
+        return bool(self._calls)
+
+    def finalize(self) -> dict:
+        """Return the assistant message in non-streaming shape, or raise.
+
+        Raises ``StreamAssemblyError`` rather than returning a half object when
+        the stream ended without a ``finish_reason`` (a truncated transport --
+        no ``[DONE]``, no seal) or when it was cut off at the output limit with
+        tool calls in flight. The seal itself is lenient the other way: any
+        ``finish_reason`` with calls present seals them, since some OpenRouter
+        upstreams end a tool-emitting turn with ``"stop"`` rather than
+        ``"tool_calls"``.
+        """
+        if self._finish_reason is None:
+            raise StreamAssemblyError(
+                "stream ended with no finish_reason and no [DONE]; the transport "
+                "was truncated and the message is incomplete"
+            )
+        if self._finish_reason in _UNSEALABLE_FINISH_REASONS and self._calls:
+            raise StreamAssemblyError(
+                f"stream truncated (finish_reason={self._finish_reason!r}) with "
+                f"tool calls in flight; their arguments are incomplete and must "
+                f"not be executed"
+            )
+        # Empty accumulated content becomes None, matching the non-streaming
+        # shape where a pure tool-call message carries content: null. Downstream
+        # reads coerce with `... or ""`, so the two are interchangeable there,
+        # but None is the honest wire form for a call-only turn.
+        message: dict = {"role": "assistant", "content": self.content or None}
+        if self._calls:
+            # Emit in index order so a parallel batch matches the non-streaming
+            # body regardless of the order fragments arrived in.
+            message["tool_calls"] = [
+                self._call_dict(index) for index in sorted(self._calls)
+            ]
+        return message
+
+    def _call_dict(self, index: int) -> dict:
+        bucket = self._calls[index]
+        return {
+            "id": bucket["id"],
+            "type": bucket["type"] or "function",
+            "function": {
+                "name": bucket["name"],
+                "arguments": "".join(bucket["args_parts"]),
+            },
+        }
+
+
 def _parallel_call_records(tool_calls, executor, seen_reads, doom_sig):
     """Decode a round that is safe to execute as one concurrent batch.
 

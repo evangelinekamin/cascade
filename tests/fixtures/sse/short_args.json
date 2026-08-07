@@ -1,0 +1,23 @@
+{
+  "id": "gen-1",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "call_sh",
+            "type": "function",
+            "function": {
+              "name": "ls",
+              "arguments": "{\"p\": \"x\"}"
+            }
+          }
+        ]
+      },
+      "finish_reason": "tool_calls"
+    }
+  ]
+}
