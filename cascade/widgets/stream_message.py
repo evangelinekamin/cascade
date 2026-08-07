@@ -72,6 +72,14 @@ class StreamMessage(Widget):
         self._body_column: Vertical | None = None
         # Segments produced before the DOM exists; flushed by on_mount.
         self._pending_mounts: list = []
+        # Prose completed ahead of the first fence while the DOM did not yet
+        # exist. Its pre-mount refresh was a no-op and the code block then
+        # cleared it, so on_mount restores it into compose's prose body.
+        self._pre_mount_prose: list[str] = []
+        # Whether finish() has already run. When a caller mounts, feeds and
+        # finishes in one tick, that happens before compose creates the prose
+        # widget, so on_mount must replay the block-aware finalize.
+        self._finished = False
         self._started_at = time.monotonic()
 
     def compose(self) -> ComposeResult:
@@ -84,6 +92,12 @@ class StreamMessage(Widget):
 
     def on_mount(self) -> None:
         self._body_column = self._resolve_body()
+        # Pre-fence prose belongs at the top, in compose's prose body -- which
+        # sits above the pending code block. Restore it before that block
+        # mounts so the order stays prose, code, then post-fence prose.
+        if self._pre_mount_prose and self._prose_widget is not None:
+            self._prose_widget.append_lines(self._pre_mount_prose)
+            self._pre_mount_prose = []
         # Anything produced before the DOM existed waited for this moment.
         pending, self._pending_mounts = self._pending_mounts, []
         if self._body_column is not None:
@@ -92,6 +106,24 @@ class StreamMessage(Widget):
                     self._body_column.mount(widget)
                 except Exception:
                     pass
+        # A caller that mounts, feeds and finishes in one tick produced its
+        # prose before compose created _prose_widget, so feed()'s refresh was a
+        # no-op and the lines never reached a widget. Flush them now that it
+        # exists. Streaming that began after compose already flushed as it fed,
+        # leaving nothing here to do.
+        if self._prose_widget is not None and (
+            self._flushed_lines < len(self._prose_lines) or self._line_buf
+        ):
+            self._refresh_prose(include_partial=not self._finished)
+        # finish() ran before any prose body was mounted, so its block-aware
+        # finalize found nothing to format. Replay it now that they exist.
+        if self._finished:
+            try:
+                for body in self.query(_ProseBody):
+                    body.finalize()
+            except Exception:
+                pass
+            self._refresh_layout()
         self._apply_grid()
 
     def _resolve_body(self) -> "Vertical | None":
@@ -187,6 +219,7 @@ class StreamMessage(Widget):
         except Exception:
             pass
         self._refresh_layout()
+        self._finished = True
 
     def _process_char(self, ch: str) -> None:
         if self._state == _StreamState.PROSE:
@@ -248,6 +281,11 @@ class StreamMessage(Widget):
             return
         block = CodeBlock(code, language=language or "text", provider=self._provider)
         self._mount_in_body(block)
+        # Prose completed but never handed to a live widget -- only possible
+        # for the segment before the first fence, pre-mount -- would be lost to
+        # the reset below. Hand it to on_mount instead of dropping it.
+        if self._flushed_lines < len(self._prose_lines):
+            self._pre_mount_prose = self._pre_mount_prose + self._prose_lines[self._flushed_lines:]
         # Start a new prose widget after the code block
         self._prose_lines = []
         self._flushed_lines = 0
