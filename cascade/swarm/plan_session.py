@@ -70,6 +70,13 @@ run with it. Prefer a wide graph to a deep one, and when something genuinely \
 must be shared, keep it small, specific and certain, then let the rest fan out \
 from it.
 
+On a hard design call -- an architecture you are unsure of, a decomposition with \
+a real tradeoff, a plan worth pressure-testing -- you can `consult` other model \
+families for an independent second opinion. They see only the question you write, \
+not this conversation, so make it self-contained. Use it where a diverse opinion \
+would catch what you might miss, not for facts you can read out of the repository; \
+weigh what comes back, it is advice, not instruction.
+
 Call `launch_cascade` when, and only when, the plan is settled and you would be \
 comfortable walking away while it runs. Everything the workers know comes from \
 the prompts you write, so write them to stand alone -- each worker sees its own \
@@ -253,12 +260,20 @@ def planning_system(extra: str = "") -> str:
     return f"{_PLANNING_SYSTEM}\n\n{extra}".strip() if extra else _PLANNING_SYSTEM
 
 
-def planning_tools(workspace_tools: dict, session: PlanSession) -> dict:
-    """Read-only repository tools plus the launch tool.
+def planning_tools(
+    workspace_tools: dict,
+    session: PlanSession,
+    consult_tool: "ToolDef | None" = None,
+) -> dict:
+    """Read-only repository tools, the launch tool, and optionally consult.
 
     Deliberately read-only: the planning conversation reads to ground itself and
     never edits. Everything that changes a file happens inside a worker's own
     worktree, where a failed attempt is discarded rather than left in the user's
-    checkout.
+    checkout. ``consult`` is read-only in the same spirit -- it asks other models
+    a question, it does not touch the repository.
     """
-    return {**workspace_tools, LAUNCH_TOOL: session.build_tool()}
+    tools = {**workspace_tools, LAUNCH_TOOL: session.build_tool()}
+    if consult_tool is not None:
+        tools[consult_tool.name] = consult_tool
+    return tools
