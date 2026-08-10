@@ -63,6 +63,15 @@ _TOOL_PENDING_VERBS = {
 }
 
 
+_PARALLEL_TOOLS_GUIDANCE = (
+    "When you intend to call several tools and the calls do not depend on each "
+    "other -- reading three files, running two independent checks -- issue them "
+    "in one batch rather than one at a time. They run concurrently, so a batch "
+    "returns in the time of its slowest call instead of the sum. Calls that "
+    "depend on an earlier call's result must still wait for it."
+)
+
+
 def _tool_pending_label(tool_name: str) -> str:
     """Thinking-line label shown while a streamed tool's arguments arrive."""
     verb = _TOOL_PENDING_VERBS.get(tool_name)
@@ -620,6 +629,14 @@ class MainScreen(Screen):
         prov = getattr(cli_app, "providers", {}).get(provider_name)
         if prov is not None and self._should_use_tools(prov):
             from ..swarm.solve import worker_guidance_for
+
+            # Universal, not per-model: the loop already executes independent
+            # calls concurrently (_parallel_call_records), but a model only emits
+            # a batch if asked to. Without this line most models call one tool at
+            # a time and the concurrency machinery idles.
+            pipeline = pipeline.add_layer(
+                "parallel_tools", _PARALLEL_TOOLS_GUIDANCE, PRIORITY_MODE,
+            )
 
             model_id = getattr(getattr(prov, "config", None), "model", "") or ""
             # Filter to the chat tool-set so guidance never names a tool the chat

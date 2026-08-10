@@ -1056,6 +1056,12 @@ def openai_ask_with_tools(
             payload["temperature"] = temperature
         if max_tokens:
             payload["max_tokens"] = max_tokens
+        # Ask a reasoning-capable model to think between tool calls rather than
+        # chain them blindly. Gated per-model (settings_for) because with
+        # require_parameters a model that does not support it would filter out
+        # every endpoint -- the same reason temperature is omitted above.
+        if settings.reasoning is not None:
+            payload["reasoning"] = settings.reasoning
         if provider_preferences:
             payload["provider"] = provider_preferences
         # Pin the whole conversation to one upstream host so its prompt cache stays
