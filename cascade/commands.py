@@ -2419,25 +2419,101 @@ class CommandHandler:
             self._post_system(f"Could not open log viewer: {e}")
 
     def _cmd_apply(self, args: list[str]) -> None:
-        """Land the most recent passing /solve's changes on the real working tree.
+        """Land a finished cascade run, or the most recent /solve, on the tree.
 
-        Uses a plain ``git apply`` (atomic: it changes nothing on conflict),
-        so a failed apply leaves the tree exactly as it was.
+        ``/apply <run-id>`` always lands that cascade run's merged diff. ``/apply``
+        alone prefers a solve patch produced this session -- a fresh, explicit
+        intent -- over the latest cascade run, which may be from an earlier
+        session; only when there is no pending solve does it fall back to the
+        latest run. Either way the apply is a plain ``git apply`` (atomic: it
+        changes nothing on conflict), so a failed apply leaves the tree exactly
+        as it was.
         """
         import os
 
+        from .swarm.run_log import latest_run_id, load_run
+
+        cwd = os.getcwd()
+        arg = args[0].strip() if args else ""
+
+        # An explicit argument is a run id (or its 8-char prefix from the exit
+        # screen), and always targets that cascade run.
+        if arg:
+            run = load_run(arg)
+            if run is None:
+                self._post_system(
+                    f"No cascade run found matching '{arg}'. Check the id shown "
+                    "on the exit screen, or run /apply with no id."
+                )
+                return
+            if run.get("integration_patch"):
+                self._apply_cascade_run(run, cwd)
+            else:
+                self._post_system(
+                    f"Run '{arg}' produced no merged changes to apply."
+                )
+            return
+
+        # No argument: a solve patch from this session is the most recent, most
+        # explicit thing the user did, so it wins over a run sitting in the log.
+        if self._last_solve_patch:
+            self._apply_solve_patch(cwd)
+            return
+
+        run_id = latest_run_id()
+        run = load_run(run_id) if run_id else None
+        if run is not None and run.get("integration_patch"):
+            self._apply_cascade_run(run, cwd)
+            return
+
+        self._apply_solve_patch(cwd)
+
+    def _apply_cascade_run(self, run: dict, cwd: str) -> None:
+        """Land a finished cascade run's merged diff on the working tree.
+
+        Warns when the run's base commit no longer matches HEAD -- the patch was
+        built on a different tree and may not apply -- but still attempts it,
+        because ``apply_to_tree`` is atomic and reports its own clean failure.
+        """
+        from .swarm.run_log import git_head
+        from .swarm.worktree import WorktreeManager
+
+        patch = run.get("integration_patch") or ""
+        base_sha = str(run.get("base_sha") or "")
+        head = git_head(cwd)
+        warning = ""
+        if base_sha and head and base_sha != head:
+            warning = (
+                f"Warning: this run was built on {base_sha[:8]}, your tree is at "
+                f"{head[:8]}; the patch may not apply cleanly. Attempting anyway.\n"
+            )
+
+        applied, message = WorktreeManager.apply_to_tree(cwd, patch)
+        run_ref = str(run.get("run_id") or "")[:8]
+        if applied:
+            files = ", ".join(WorktreeManager._patched_paths(patch)[:8]) or "changes"
+            self._post_system(
+                f"{warning}Applied cascade run {run_ref} to your working tree: {files}"
+            )
+        else:
+            guidance = (
+                " Re-run /cascade on the current HEAD, or apply the run's "
+                "integration.diff manually."
+            )
+            self._post_system(f"{warning}Apply failed: {message}.{guidance}")
+
+    def _apply_solve_patch(self, cwd: str) -> None:
+        """Land the most recent passing /solve or /compete-code patch."""
         from .swarm.worktree import WorktreeManager
 
         if not self._last_solve_patch:
             self._post_system(
-                "Nothing to apply. Run /solve or /compete-code first; /apply "
-                "lands the verified change (or the competition winner) here."
+                "Nothing to apply. Run /cascade, /solve, or /compete-code first; "
+                "/apply lands the finished run (or verified change) here."
             )
             return
 
-        applied, message = WorktreeManager.apply_to_tree(
-            os.getcwd(), self._last_solve_patch,
-        )
+        applied, message = WorktreeManager.apply_to_tree(cwd, self._last_solve_patch)
         if applied:
             files = ", ".join(self._last_solve_changed[:8]) or "changes"
             self._post_system(f"Applied to your working tree: {files}")

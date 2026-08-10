@@ -242,6 +242,17 @@ class RunLog:
         path (or '' on failure) for a record to reference."""
         return self._write_sidecar(Path("patches") / f"{task_id}.diff", diff)
 
+    def write_run_patch(self, diff: str) -> str:
+        """Write the whole run's merged integration diff to ``integration.diff``;
+        return its relative path (or '' on failure).
+
+        The task sidecars record what each task produced in isolation; this one
+        records what the run actually merged. It is the durable copy of the
+        integration worktree's diff -- the worktree is cleaned up after the run,
+        but the run-log dir is kept, so ``/apply`` lands from here rather than
+        depending on a worktree that may already be gone. Mirrors write_patch."""
+        return self._write_sidecar(Path("integration.diff"), diff)
+
     def write_attempt(self, task_id: str, n: int, text: str) -> str:
         """Write one attempt's test output to ``attempts/<task_id>-<n>.txt``;
         return its relative path (or '' on failure)."""
@@ -258,6 +269,88 @@ class RunLog:
             return str(rel)
         except Exception:
             return ""
+
+
+def _resolve_run_dir(run_id: str) -> Optional[Path]:
+    """The run dir for *run_id*, resolving an unambiguous prefix.
+
+    The exit screen advertises ``/apply <id[:8]>`` -- the first 8 chars of the
+    16-char run id -- so a user types the prefix they were shown. Resolve an
+    exact id first, then a unique prefix; an ambiguous or absent prefix is None
+    so the caller reports 'no such run' rather than landing the wrong one.
+    """
+    run_id = (run_id or "").strip()
+    if not run_id:
+        return None
+    root = runs_root()
+    exact = root / run_id
+    if exact.is_dir():
+        return exact
+    try:
+        matches = [
+            p for p in root.iterdir() if p.is_dir() and p.name.startswith(run_id)
+        ]
+    except OSError:
+        return None
+    return matches[0] if len(matches) == 1 else None
+
+
+def load_run(run_id: str) -> Optional[dict[str, Any]]:
+    """Read back one run's durable facts, or None if the run dir is absent.
+
+    Returns what ``/apply`` needs to land a finished run without the (already
+    cleaned-up) integration worktree: the merged ``integration_patch`` text, the
+    ``base_sha`` the run started on so staleness can be judged, and the plan /
+    objective / per-task landed records for context. Never raises -- a run whose
+    log is corrupt reads as an empty run rather than taking the command down.
+    """
+    run_dir = _resolve_run_dir(run_id)
+    if run_dir is None:
+        return None
+    try:
+        records = records_from(run_dir / "log.jsonl")
+        started = next((r for r in records if r.get("kind") == "run_started"), {})
+        finished = next(
+            (r for r in reversed(records) if r.get("kind") == "run_finished"), {}
+        )
+        landed = [
+            (r.get("data") or {}) for r in records if r.get("kind") == "landed"
+        ]
+        started_data = started.get("data") or {}
+        finished_data = finished.get("data") or {}
+        try:
+            patch_text: Optional[str] = (run_dir / "integration.diff").read_text(
+                encoding="utf-8"
+            )
+        except OSError:
+            patch_text = None
+        return {
+            "run_id": run_dir.name,
+            "base_sha": started_data.get("base_sha", ""),
+            "plan_path": started_data.get("plan_path", ""),
+            "objective": started_data.get("objective", "") or started.get("body", ""),
+            "integration_patch": patch_text,
+            "outcome": finished_data.get("outcome", ""),
+            "landed": landed,
+        }
+    except Exception:
+        return None
+
+
+def latest_run_id() -> str:
+    """The newest run's id (by dir mtime), or '' when no run has been logged.
+
+    Lets ``/apply`` with no argument target the run the user just finished --
+    the same 'most recent' order _prune keeps runs by.
+    """
+    root = runs_root()
+    try:
+        run_dirs = [p for p in root.iterdir() if p.is_dir()]
+    except OSError:
+        return ""
+    if not run_dirs:
+        return ""
+    return max(run_dirs, key=lambda p: p.stat().st_mtime).name
 
 
 def _prune(root: Path) -> None:
@@ -282,4 +375,6 @@ __all__ = [
     "records_from",
     "event_record",
     "event_from_record",
+    "load_run",
+    "latest_run_id",
 ]

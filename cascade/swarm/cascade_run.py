@@ -171,6 +171,7 @@ def run_cascade(
         diff_stat: str = "", changed: tuple[str, ...] = (), error: str = "",
         started: float = 0.0, verify: "tuple[int, int]" = (0, 0),
         outcomes: tuple[TaskOutcome, ...] = (),
+        integration_patch: str = "",
     ) -> CascadeResult:
         emit(RunFinished(
             seconds=max(0.0, now() - started),
@@ -181,6 +182,10 @@ def run_cascade(
             land_command=f"git -C {worktree} diff HEAD" if worktree else "",
             error=error,
         ))
+        # The merged diff, saved to a sidecar so /apply can land the run after
+        # the integration worktree is cleaned up. The record references it plus
+        # the base_sha the run started on, which is what staleness is judged by.
+        patch_path = run_log.write_run_patch(integration_patch) if integration_patch else ""
         # A closing summary record carrying the spend totals the events do not.
         run_log.append(
             kind="run_finished",
@@ -191,6 +196,8 @@ def run_cascade(
                 "seconds": max(0.0, now() - started),
                 "diff_stat": diff_stat,
                 "worktree": worktree,
+                "base_sha": base_sha,
+                "integration_patch": patch_path,
                 "verify_passed": verify[0],
                 "verify_total": verify[1],
                 "input_tokens": spend.input_tokens if spend else 0,
@@ -228,6 +235,11 @@ def run_cascade(
     started_at = now()
     plan = orchestrator_plan
 
+    # The commit the run starts from, captured once: recorded on run_started and
+    # again on run_finished, and later compared to the repo's HEAD by /apply to
+    # decide whether the merged patch is stale.
+    base_sha = git_head()
+
     # The log's opening record, and the recon findings that produced the plan --
     # both facts the event list never held. Written before the first event so
     # run_started is genuinely seq 0.
@@ -238,7 +250,7 @@ def run_cascade(
             "objective": objective,
             "plan_path": plan_path,
             "session_id": getattr(run_context, "session_id", "") if run_context else "",
-            "base_sha": git_head(),
+            "base_sha": base_sha,
             "budget_tier": budget.tier,
         },
     )
@@ -295,6 +307,21 @@ def run_cascade(
     outcomes: list[TaskOutcome] = []
     failed_ids: set[str] = set()
     skipped_ids: set[str] = set()
+
+    def merged_patch() -> str:
+        """The run's merged diff vs HEAD, re-appliable and lockfile-free.
+
+        Uses diff_patch (not a raw ``git diff HEAD``) so the same generated-file
+        excludes that kept verification churn out of each task's diff also keep
+        it out of the patch /apply lands. Never raises: a run must finish even if
+        the diff cannot be read, in which case /apply simply has nothing to land.
+        """
+        if not integration_path:
+            return ""
+        try:
+            return manager.diff_patch(integration_path)
+        except Exception:
+            return ""
 
     try:
         if cancel_token is not None:
@@ -655,13 +682,14 @@ def run_cascade(
             # a different population (it also holds tasks that never produced an
             # outcome), could report a negative count of passing tasks.
             verify=(sum(1 for o in outcomes if o.integrated), len(outcomes)),
-            error=run_error,
+            error=run_error, integration_patch=merged_patch(),
         )
     except RunCancelled as exc:
         close_out("cancelled")
         return finish(
             passed=False, outcome=RunOutcome.CANCELLED, worktree=integration_path,
             started=started_at, outcomes=tuple(outcomes), error=str(exc) or "cancelled",
+            integration_patch=merged_patch(),
         )
     except Exception as exc:  # noqa: BLE001 - the run ends, but it ends properly
         # Anything raised between waves -- a worktree that could not be created,
@@ -673,6 +701,7 @@ def run_cascade(
         return finish(
             passed=False, outcome=RunOutcome.FAILED, worktree=integration_path,
             started=started_at, outcomes=tuple(outcomes), error=str(exc),
+            integration_patch=merged_patch(),
         )
     finally:
         try:
