@@ -17,6 +17,7 @@ run that abandons nine good tasks because the tenth failed has thrown away the
 thing the user was paying for.
 """
 
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Optional
@@ -37,6 +38,7 @@ from .events import (
 )
 from .lifecycle import CancellationToken, RunCancelled, TaskStatus
 from .outcome import RunOutcome
+from .run_log import RunLog, git_head
 from .solve import (
     _annotate_verification,
     _run_tests_in,
@@ -78,6 +80,7 @@ class CascadeResult:
     events: tuple[RunEvent, ...] = ()
     spend: Optional[Spend] = None
     error: str = ""
+    run_log_path: str = ""
     _clock: Callable[[], float] = field(default=None, repr=False, compare=False)
 
 
@@ -122,6 +125,13 @@ def run_cascade(
     cancel_token: Optional[CancellationToken] = None,
     run_context=None,
     context: str = "",
+    # The run log's forensic extras. plan_path and the recon findings are known
+    # to the caller (main.py) before the run starts and are threaded in so the
+    # whole log has a single writer and run_started stays the first record.
+    plan_path: str = "",
+    recon_findings: str = "",
+    recon_rounds: int = 0,
+    recon_error: str = "",
     # 900, not 300. A worker's worktree starts with no dependencies installed,
     # so the project's test command pays a cold install before it runs a single
     # test -- and up to `max_parallel` of them do it at once. At 300s that times
@@ -138,8 +148,19 @@ def run_cascade(
     budget = budget_for(budget_tier)
     spend = Spend(budget=budget)
 
+    # The append-only log is a second sink beside `events`. It is keyed by the
+    # run id so its records tie back to the ledger, and never raises.
+    run_log = RunLog(getattr(run_context, "id", "") if run_context is not None else "")
+    # Paired under one lock so the log's order is exactly the event list's order.
+    # emit() runs from pool threads, and without this the two lists could observe
+    # a different interleaving -- which would make the log's reconstructed
+    # transcript disagree with the live one for concurrently-emitted events.
+    emit_lock = threading.Lock()
+
     def emit(event: RunEvent) -> None:
-        events.append(event)
+        with emit_lock:
+            events.append(event)
+            run_log.append_event(event)
         try:
             on_event(event)
         except Exception:
@@ -160,11 +181,28 @@ def run_cascade(
             land_command=f"git -C {worktree} diff HEAD" if worktree else "",
             error=error,
         ))
+        # A closing summary record carrying the spend totals the events do not.
+        run_log.append(
+            kind="run_finished",
+            body=error,
+            data={
+                "passed": passed,
+                "outcome": getattr(outcome, "value", str(outcome)),
+                "seconds": max(0.0, now() - started),
+                "diff_stat": diff_stat,
+                "worktree": worktree,
+                "verify_passed": verify[0],
+                "verify_total": verify[1],
+                "input_tokens": spend.input_tokens if spend else 0,
+                "output_tokens": spend.output_tokens if spend else 0,
+                "cost": spend.cost if spend else 0.0,
+            },
+        )
         return CascadeResult(
             objective=objective, plan=orchestrator_plan, outcomes=outcomes,
             passed=passed, outcome=outcome, worktree_path=worktree,
             diff_stat=diff_stat, changed_files=changed, events=tuple(events),
-            spend=spend, error=error,
+            spend=spend, error=error, run_log_path=run_log.path,
         )
 
     def close_out(reason: str) -> None:
@@ -189,6 +227,32 @@ def run_cascade(
 
     started_at = now()
     plan = orchestrator_plan
+
+    # The log's opening record, and the recon findings that produced the plan --
+    # both facts the event list never held. Written before the first event so
+    # run_started is genuinely seq 0.
+    run_log.append(
+        kind="run_started",
+        body=objective,
+        data={
+            "objective": objective,
+            "plan_path": plan_path,
+            "session_id": getattr(run_context, "session_id", "") if run_context else "",
+            "base_sha": git_head(),
+            "budget_tier": budget.tier,
+        },
+    )
+    if recon_findings or recon_error:
+        run_log.append(
+            kind="recon",
+            body=recon_findings,
+            data={
+                "rounds": recon_rounds,
+                "error": recon_error,
+                "chars": len(recon_findings),
+            },
+        )
+
     for task in plan:
         emit(TaskDeclared(
             task_id=task.id, description=task.description, depends_on=task.depends_on,
@@ -392,6 +456,23 @@ def run_cascade(
                         context=context,
                     )
                     seen_models = list(models_used or ())
+                    # The per-attempt verification history the run otherwise
+                    # discards: each iteration's pass/fail with its test output
+                    # in a sidecar, so a failed task's "why" survives the run.
+                    for attempt in getattr(result, "attempts", ()) or ():
+                        output_path = run_log.write_attempt(
+                            task.id, attempt.iteration, attempt.test_output,
+                        )
+                        run_log.append(
+                            kind="attempt",
+                            task=task.id,
+                            data={
+                                "iteration": attempt.iteration,
+                                "passed": attempt.passed,
+                                "output_path": output_path,
+                                "response_chars": len(attempt.agent_response or ""),
+                            },
+                        )
                     # Escalation is a product event: the bill just changed.
                     if len(seen_models) > 1 and seen_models[-1] != seen_models[0]:
                         emit(TaskEscalated(
@@ -435,6 +516,7 @@ def run_cascade(
                     cancel_token.checkpoint()
                 integrated = False
                 error = result.error
+                landed_dropped: list[str] = []
                 if result.passed:
                     whole = manager.diff_patch(result.worktree_path)
                     integrated = manager.apply_patch(integration_path, whole)
@@ -458,6 +540,7 @@ def run_cascade(
                                 # first sign is something downstream failing for
                                 # no visible reason. Name the dropped paths.
                                 dropped = _dropped_paths(whole, owned)
+                                landed_dropped = dropped
                                 if dropped:
                                     error = (
                                         "landed only what it owns; not merged: "
@@ -469,6 +552,21 @@ def run_cascade(
                                     )
                     if not integrated:
                         error = error or "integration conflict"
+                    # What landed, as a first-class fact rather than an error
+                    # string: the full diff to a sidecar, plus which files
+                    # actually merged and which were dropped on a partial land.
+                    patch_path = run_log.write_patch(result.task.id, whole)
+                    run_log.append(
+                        kind="landed",
+                        task=result.task.id,
+                        body=error if landed_dropped else "",
+                        data={
+                            "files": list(result.changed_files),
+                            "patch_path": patch_path,
+                            "integrated": integrated,
+                            "dropped": landed_dropped,
+                        },
+                    )
                 outcomes.append(TaskOutcome(
                     task=result.task, passed=result.passed, integrated=integrated,
                     models_used=result.models_used, changed_files=result.changed_files,

@@ -1003,6 +1003,7 @@ class MainScreen(Screen):
         from ..swarm.planner import budget_tier_of, describe_plan
         from ..swarm.recon import run_recon
         from ..swarm.roles import ORCHESTRATOR, RECON, VERIFIER, WORKER, resolve_roles
+        from ..swarm.run_log import git_head
 
         roles = resolve_roles(cli_app.config)
         prefs = cli_app.config.get_orchestration_config().get(
@@ -1142,6 +1143,12 @@ class MainScreen(Screen):
                 cancel_token=live_run.token,
                 run_context=live_run,
                 context=context,
+                # The run log's forensic extras, known here before the run:
+                # the plan that produced it and what recon read out of the repo.
+                plan_path=session.saved_path,
+                recon_findings=report.findings,
+                recon_rounds=report.rounds,
+                recon_error=report.error,
             )
             live_run.checkpoint()
 
@@ -1161,6 +1168,10 @@ class MainScreen(Screen):
                 worktree_path=result.worktree_path,
                 tasks=len(result.plan),
                 budget_tier=budget_tier_of(plan, tier),
+                # Run identity: which plan file produced this run, and the commit
+                # it started from -- so a run in the ledger links back to both.
+                plan_path=session.saved_path,
+                base_sha=git_head(self.app.state.cwd or "."),
             )
             live_run.finish(
                 result.outcome,

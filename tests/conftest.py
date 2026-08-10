@@ -54,3 +54,15 @@ def _isolated_plan_store(tmp_path_factory, monkeypatch):
     """
     root = tmp_path_factory.mktemp("plan-store")
     monkeypatch.setenv("CASCADE_PLAN_ROOT", str(root))
+
+
+@pytest.fixture(autouse=True)
+def _isolated_run_log(tmp_path_factory, monkeypatch):
+    """Keep run logs out of the user's real cache.
+
+    Every run now writes an append-only log under ~/.cache/cascade/runs; without
+    an override each test that exercises a run would leave a run dir there. Same
+    discipline as the plan-store fixture, via the CASCADE_RUN_LOG_ROOT override.
+    """
+    root = tmp_path_factory.mktemp("run-log")
+    monkeypatch.setenv("CASCADE_RUN_LOG_ROOT", str(root))
