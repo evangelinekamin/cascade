@@ -144,6 +144,27 @@ def test_the_scout_is_told_not_to_invent_paths():
     assert "guessed" in recon_system().lower()
 
 
+def test_the_default_system_is_the_change_scouting_prompt(tmp_path):
+    """Every existing caller must keep getting the change-scouting prompt."""
+    provider = _Provider()
+
+    run_recon(provider, "add a flag", root=str(tmp_path))
+
+    assert provider.seen_system == recon_system()
+
+
+def test_a_caller_can_override_the_system_prompt(tmp_path):
+    """An open-ended investigator supplies its own prompt, not the scout's."""
+    provider = _Provider()
+
+    run_recon(
+        provider, "why is it slow", root=str(tmp_path),
+        system="You are an open-ended investigator.",
+    )
+
+    assert provider.seen_system == "You are an open-ended investigator."
+
+
 @pytest.mark.parametrize("rounds", [0, 5])
 def test_rounds_are_reported(tmp_path, rounds):
     report = run_recon(

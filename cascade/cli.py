@@ -57,6 +57,14 @@ class CascadeCore:
         self.permission_engine = self._build_permission_engine()
         self._wire_provider_hooks()
         self.tool_registry = self._build_tool_registry()
+        # Read-only, so unconditionally exposed to the chat agent once providers
+        # exist: the sub-agent it spawns can only read, and it keeps the turn's
+        # context clean by investigating in its own. Injected after the registry
+        # because it closes over this app for its providers, which the plugin
+        # tool registry cannot supply. Imported here, not at module load, to
+        # match how the rest of cli.py defers the swarm import chain.
+        from .swarm.delegate import build_delegate_tool
+        self.tool_registry["delegate"] = build_delegate_tool(self)
         self.context_builder = ContextBuilder()
         self.last_response_meta: Optional[ProviderResponse] = None
         self.last_tool_log: tuple[dict, ...] = ()

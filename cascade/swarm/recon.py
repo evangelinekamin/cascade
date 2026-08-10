@@ -104,12 +104,18 @@ def run_recon(
     on_action=None,
     cancel_token=None,
     command_timeout: float = 120.0,
+    system: str = _RECON_SYSTEM,
 ) -> ReconReport:
     """Read the repository for *objective*. Never raises; degrades to empty.
 
     A failed scout is a worse plan, not a failed run -- planning without a
     briefing is exactly what the run did before this existed, so falling back to
     it is safe.
+
+    *system* defaults to the change-scouting prompt. A caller doing open-ended
+    investigation rather than scouting-for-a-change (e.g. the delegate tool)
+    passes its own prompt, so the loop is not biased toward describing a change
+    that is not being made.
     """
     if provider is None:
         return ReconReport()
@@ -157,7 +163,7 @@ def run_recon(
             response, log = provider.ask_with_tools(
                 [{"role": "user", "content": request, "provider": "openrouter"}],
                 workspace.build_read_only(),
-                system=_RECON_SYSTEM,
+                system=system,
                 max_rounds=max_rounds,
                 on_tool_event=tool_event,
             )
