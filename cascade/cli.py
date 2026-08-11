@@ -65,9 +65,18 @@ class CascadeCore:
         # match how the rest of cli.py defers the swarm import chain.
         from .swarm.delegate import build_delegate_tool
         self.tool_registry["delegate"] = build_delegate_tool(self)
+        # Single-turn task list the chat agent keeps for multi-step work. Lives
+        # here (not on the TUI's CascadeState) because the tool handler is built
+        # in this registry and can only close over CascadeCore, and the system
+        # prompt builder reads the same store to render it every turn. Lazy
+        # import mirrors the delegate one above.
+        from .tools.todo import build_todo_tool
+        self.tool_registry["todo"] = build_todo_tool(self)
         self.context_builder = ContextBuilder()
         self.last_response_meta: Optional[ProviderResponse] = None
         self.last_tool_log: tuple[dict, ...] = ()
+        # The agent's in-session task list (whole-list replace via set_todos).
+        self.todos: list[dict] = []
 
         # Agent & workflow system
         self.agents = load_agents_from_dict(self.project.agents)
@@ -78,6 +87,17 @@ class CascadeCore:
         self._workflow_runner = WorkflowRunner(
             self._agent_runner, self.agents,
         )
+
+    def set_todos(self, todos: list[dict]) -> None:
+        """Replace the in-session task list with a normalized copy.
+
+        Whole-list write semantics, like Claude Code's TodoWrite: the caller
+        sends the complete list and it replaces the previous one wholesale.
+        Normalization is applied defensively so the store is always clean.
+        """
+        from .tools.todo import normalize_todos
+
+        self.todos = normalize_todos(todos)
 
     def _apply_detected_credentials(self) -> None:
         """Auto-enable providers from detected CLI credentials."""

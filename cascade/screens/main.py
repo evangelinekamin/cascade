@@ -622,6 +622,17 @@ class MainScreen(Screen):
                 "upload_context", upload_ctx, PRIORITY_REPL_CONTEXT,
             )
 
+        # The agent's task list, rendered live so it stays visible every turn and
+        # survives compaction (the prompt is rebuilt from current state each turn,
+        # and compaction masks only raw messages). Skipped when the list is empty.
+        from ..tools.todo import render_todos
+
+        todos_block = render_todos(getattr(cli_app, "todos", None) or [])
+        if todos_block:
+            pipeline = pipeline.add_layer(
+                "task_list", todos_block, PRIORITY_REPL_CONTEXT,
+            )
+
         # Per-model steering (the same registry the solve worker uses) applies
         # wherever the model may call edit tools -- the chat tool loop included,
         # not just isolated solves. Only for tool-capable providers, since the
