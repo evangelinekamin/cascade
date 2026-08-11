@@ -29,6 +29,7 @@ from threading import Lock
 from typing import Callable, List, Optional
 
 from .lifecycle import CancellationToken, RunCancelled, RunContext, TaskStatus
+from ..context.pricing import estimate_cost
 from ..providers.usage import Usage
 from .outcome import RunOutcome
 from .solve import (
@@ -230,6 +231,7 @@ def plan_subtasks(
     on_cost: Optional[Callable[[float], None]] = None,
     cancel_token: Optional[CancellationToken] = None,
     context: str = "",
+    director_name: str = "",
 ) -> List[FanoutTask]:
     """Ask the *director* (a frontier model) to split the objective into subtasks.
 
@@ -270,7 +272,12 @@ def plan_subtasks(
         if on_tokens is not None and isinstance(usage, Usage):
             on_tokens(usage.prompt_total, usage.output)
         cost = getattr(director, "last_cost", None)
-        if on_cost is not None and isinstance(cost, (int, float)) and cost:
+        if not isinstance(cost, (int, float)):
+            # The director is usually the frontier/escalation model (e.g. Opus),
+            # which reports no per-request cost -- price its planning turn from
+            # the rate table so it is not billed at $0. A real cost still wins.
+            cost = estimate_cost(director_name, director_model, usage) if isinstance(usage, Usage) else None
+        if on_cost is not None and cost:
             on_cost(float(cost))
     except RunCancelled:
         raise
@@ -423,6 +430,8 @@ def run_fanout(
         plan_kwargs["on_cost"] = _plan_cost
     if "context" in plan_params:
         plan_kwargs["context"] = context
+    if "director_name" in plan_params:
+        plan_kwargs["director_name"] = director_name
     tasks = plan_subtasks(
         app, objective, director, director_model, **plan_kwargs,
     )

@@ -16,6 +16,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import Callable, Optional
 
+from ..context.pricing import estimate_cost
 from ..providers.usage import Usage
 from ..runtime import portable_python_command
 from .lifecycle import (
@@ -835,7 +836,15 @@ def run_verified_task(
                 if on_tokens is not None:
                     on_tokens(usage.prompt_total, usage.output)
             cost = getattr(agent, "last_cost", None)
-            if isinstance(cost, (int, float)) and cost:
+            if not isinstance(cost, (int, float)):
+                # Only OpenRouter reports a real per-request cost. For every
+                # other provider, price the tokens from the rate table -- keyed
+                # on the model that actually produced them (this iteration's
+                # model, not the run's), so a Claude/Gemini escalation is billed
+                # as itself instead of silently contributing $0 to the run. A
+                # real reported cost always wins; this is only the fallback.
+                cost = estimate_cost(label, model, usage) if isinstance(usage, Usage) else None
+            if cost:
                 cost_by_provider[label] = cost_by_provider.get(label, 0.0) + float(cost)
                 if on_cost is not None:
                     on_cost(float(cost))
