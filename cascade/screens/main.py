@@ -1020,6 +1020,7 @@ class MainScreen(Screen):
         context: str = "",
     ) -> None:
         """Plan and execute one cascade run, streaming its events to the panel."""
+        from ..context.pricing import estimate_cost
         from ..swarm.auto import _lane_provider
         from ..swarm.cascade_run import run_cascade
         from ..swarm.events import RunPhase, transcript_lines
@@ -1065,8 +1066,12 @@ class MainScreen(Screen):
             # expensive thing it can do. luna-pro does the same reading at a
             # fiftieth of the price.
             phase("recon", "reading the repository")
+            # Kept, not re-minted: run_recon spends tokens on this exact provider
+            # instance, and lane() mints a fresh one each call -- reading usage
+            # off a second one would report a scout that never ran.
+            recon_provider = lane(RECON)
             report = run_recon(
-                lane(RECON), prompt,
+                recon_provider, prompt,
                 root=self.app.state.cwd or ".",
                 max_rounds=int(
                     cli_app.config.get_orchestration_config().get(
@@ -1078,6 +1083,19 @@ class MainScreen(Screen):
                 cancel_token=live_run.token,
             )
             live_run.checkpoint()
+            # Credit recon's own token/cost to the run. It reads the repository on
+            # the cheap lane and used to contribute nothing to the ledger. Cost is
+            # priced on the recon MODEL (roles[RECON].model), deliberately NOT the
+            # run row's single `model` label -- that label stays as-is; this fixes
+            # completeness and cost, not the label, so it is correct that they
+            # differ here.
+            recon_usage = getattr(recon_provider, "last_usage", None)
+            recon_in = getattr(recon_usage, "prompt_total", 0) or 0
+            recon_out = getattr(recon_usage, "output", 0) or 0
+            recon_cost = (
+                estimate_cost(roles[RECON].provider, roles[RECON].model, recon_usage)
+                if isinstance(recon_usage, Usage) else None
+            ) or 0.0
             briefing = report.as_briefing()
             planning_context = (
                 f"{context}\n\n{briefing}" if context and briefing
@@ -1124,11 +1142,24 @@ class MainScreen(Screen):
                 if hasattr(cli_app, "record_turn"):
                     cli_app.record_turn(provider_name, prompt, reply)
                 usage = getattr(orchestrator, "last_usage", None)
+                plan_in = getattr(usage, "prompt_total", 0) or 0
+                plan_out = getattr(usage, "output", 0) or 0
+                # The orchestrator is opus, which reports no usage.cost, so the
+                # old `usage.cost or 0.0` recorded $0 for a real planning turn.
+                # Price it from the rate table on the orchestrator MODEL instead
+                # (mirrors the chat path). Recon is folded in too: it ran even on
+                # a turn that only talked.
+                plan_cost = (
+                    estimate_cost(
+                        roles[ORCHESTRATOR].provider, roles[ORCHESTRATOR].model, usage,
+                    )
+                    if isinstance(usage, Usage) else None
+                ) or 0.0
                 live_run.finish(
                     RunOutcome.SUCCEEDED,
-                    input_tokens=getattr(usage, "prompt_total", 0) or 0,
-                    output_tokens=getattr(usage, "output", 0) or 0,
-                    cost=getattr(usage, "cost", 0.0) or 0.0,
+                    input_tokens=recon_in + plan_in,
+                    output_tokens=recon_out + plan_out,
+                    cost=recon_cost + plan_cost,
                 )
                 self._emit_for_run(
                     run, self._on_stream_done, provider_name, reply,
@@ -1197,11 +1228,25 @@ class MainScreen(Screen):
                 plan_path=session.saved_path,
                 base_sha=git_head(self.app.state.cwd or "."),
             )
+            # A launched run's spend is the WORKERS'. Recon and the orchestrator's
+            # planning turn ran too and used to be dropped here -- fold them in on
+            # top so the row reflects recon + planning + workers. Planning cost is
+            # priced on the orchestrator MODEL (opus reports no usage.cost); the
+            # run row's single `model` label is left unchanged on purpose.
+            plan_usage = getattr(orchestrator, "last_usage", None)
+            plan_in = getattr(plan_usage, "prompt_total", 0) or 0
+            plan_out = getattr(plan_usage, "output", 0) or 0
+            plan_cost = (
+                estimate_cost(
+                    roles[ORCHESTRATOR].provider, roles[ORCHESTRATOR].model, plan_usage,
+                )
+                if isinstance(plan_usage, Usage) else None
+            ) or 0.0
             live_run.finish(
                 result.outcome,
-                input_tokens=spend.input_tokens if spend else 0,
-                output_tokens=spend.output_tokens if spend else 0,
-                cost=spend.cost if spend else 0.0,
+                input_tokens=(spend.input_tokens if spend else 0) + recon_in + plan_in,
+                output_tokens=(spend.output_tokens if spend else 0) + recon_out + plan_out,
+                cost=(spend.cost if spend else 0.0) + recon_cost + plan_cost,
             )
             # Orchestration ran in lane clones, so the base provider's context
             # anchor is stale for this turn. Unknown is the honest display.
