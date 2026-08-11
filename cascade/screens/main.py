@@ -949,6 +949,7 @@ class MainScreen(Screen):
         from ..conversation import state_messages_to_provider
         from ..swarm.consult import build_consult_tool
         from ..swarm.plan_session import PlanSession, planning_system, planning_tools
+        from ..swarm.run_log_tool import build_read_run_log_tool
         from ..swarm.workspace import WorkspaceTools
 
         session = PlanSession(prompt=prompt)
@@ -962,7 +963,13 @@ class MainScreen(Screen):
             getattr(cli_app, "providers", {}) or {},
             caller_provider=orchestrator_provider,
         )
-        tools = planning_tools(workspace.build_read_only(), session, consult_tool)
+        # A read-only window onto a prior run's durable log, so "continue where I
+        # left off" reasons over what a past run landed and dropped rather than
+        # diffing the tree and git. Orchestrator-only -- workers never get it.
+        read_run_log_tool = build_read_run_log_tool()
+        tools = planning_tools(
+            workspace.build_read_only(), session, consult_tool, read_run_log_tool,
+        )
 
         history = state_messages_to_provider(
             list(self.app.state.messages)[:-1],

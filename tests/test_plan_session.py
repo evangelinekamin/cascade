@@ -107,6 +107,31 @@ def test_the_launch_tool_is_added_to_the_read_only_set():
     assert set(tools) == {"read_file", "list_files", LAUNCH_TOOL}
 
 
+def test_read_run_log_joins_the_planning_set_when_passed():
+    """The orchestrator-only run-log tool is slotted in like consult is."""
+    from cascade.tools.schema import callable_to_tool_def
+
+    session = PlanSession()
+    workspace = {"read_file": object()}
+    run_log_tool = callable_to_tool_def("read_run_log", lambda: "", read_only=True)
+
+    tools = planning_tools(workspace, session, read_run_log_tool=run_log_tool)
+
+    assert "read_run_log" in tools
+    assert tools["read_run_log"] is run_log_tool
+
+
+def test_planning_tools_without_the_run_log_tool_are_unaffected():
+    """Callers that pass no run-log tool (the default) get the old set exactly."""
+    session = PlanSession()
+    workspace = {"read_file": object(), "list_files": object()}
+
+    tools = planning_tools(workspace, session)
+
+    assert "read_run_log" not in tools
+    assert set(tools) == {"read_file", "list_files", LAUNCH_TOOL}
+
+
 def test_planning_never_gets_write_tools():
     """A failed attempt belongs in a worker's worktree, not the user's checkout."""
     session = PlanSession()

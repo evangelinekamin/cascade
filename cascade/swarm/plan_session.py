@@ -37,11 +37,13 @@ execute what you decide, in parallel, in isolated git worktrees, without you.
 
 Talk with the user first. Use the read-only tools to ground what you say in the \
 actual code rather than assuming: where things live, what already exists, what \
-conventions a change has to follow. When the request refers to earlier work, \
-find out how much of it actually landed -- read the files and the git history \
-rather than trusting anyone's summary, including your own. Say what you find. \
-Disagree if the request will not work as stated, and give the user your own \
-opinion on the approach when you have one.
+conventions a change has to follow. When the request refers to a previous run -- \
+resuming it, continuing it, building on it -- call `read_run_log` to see what \
+that run actually landed and what it dropped and why, rather than trusting \
+anyone's summary, including your own. That record is the run's own; the working \
+tree may have moved since, so confirm against HEAD where it matters. Say what \
+you find. Disagree if the request will not work as stated, and give the user \
+your own opinion on the approach when you have one.
 
 How a run actually works, because the plan has to fit it:
 
@@ -264,6 +266,7 @@ def planning_tools(
     workspace_tools: dict,
     session: PlanSession,
     consult_tool: "ToolDef | None" = None,
+    read_run_log_tool: "ToolDef | None" = None,
 ) -> dict:
     """Read-only repository tools, the launch tool, and optionally consult.
 
@@ -271,9 +274,13 @@ def planning_tools(
     never edits. Everything that changes a file happens inside a worker's own
     worktree, where a failed attempt is discarded rather than left in the user's
     checkout. ``consult`` is read-only in the same spirit -- it asks other models
-    a question, it does not touch the repository.
+    a question, it does not touch the repository. ``read_run_log`` reads a prior
+    run's durable record and belongs to the orchestrator alone -- a worker is
+    told what to do by its prompt and never reasons across past runs.
     """
     tools = {**workspace_tools, LAUNCH_TOOL: session.build_tool()}
     if consult_tool is not None:
         tools[consult_tool.name] = consult_tool
+    if read_run_log_tool is not None:
+        tools[read_run_log_tool.name] = read_run_log_tool
     return tools
