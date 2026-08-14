@@ -11,12 +11,11 @@ from __future__ import annotations
 
 import subprocess
 from contextlib import nullcontext
-from fnmatch import fnmatch
 from pathlib import Path
-from pathlib import PurePosixPath
 from typing import Optional
 
 from ..tools.schema import ToolDef, callable_to_tool_def
+from ..tools.textedit import _post_edit_check, _replace_in_text, search_literal
 from .lifecycle import CancellationToken, RunCancelled, run_cancellable_shell
 
 
@@ -31,65 +30,6 @@ def _truncate_tail(text: str, cap: int = _OUTPUT_CAP) -> str:
     if len(text) <= cap:
         return text
     return f"{_TRUNCATION_MARKER}\n{text[-cap:]}"
-
-
-def _post_edit_check(path: Path) -> str:
-    """Fast, dependency-free validity check for a just-written file.
-
-    Returns "" when the file looks valid, else a one-line finding. Today this is a
-    Python syntax parse only (milliseconds, in-process, no subprocess) -- the cheap
-    first tier of "verify before moving on" that catches a broken edit immediately
-    instead of letting it surface at the far more expensive full-suite gate. Other
-    languages pass through silently.
-    """
-    if path.suffix != ".py":
-        return ""
-    try:
-        import ast
-
-        ast.parse(path.read_text(), filename=str(path))
-        return ""
-    except SyntaxError as exc:
-        where = f" (line {exc.lineno})" if exc.lineno else ""
-        return f"{exc.msg}{where}"
-    except Exception:
-        return ""
-
-
-def _replace_in_text(content: str, old: str, new: str) -> "tuple[Optional[str], str]":
-    """Replace *old* with *new* in *content* via a ladder of match strategies.
-
-    Returns ``(new_content, note)``; ``new_content`` is None when *old* cannot be
-    located uniquely. Cheap models rarely reproduce whitespace/indentation exactly,
-    so an exact-match-only edit tool wastes /solve iterations -- this first tries an
-    exact unique match, then falls back to a per-line whitespace-tolerant match.
-    """
-    if not old:
-        return None, "old_string is empty"
-
-    exact = content.count(old)
-    if exact == 1:
-        return content.replace(old, new, 1), "replaced (exact match)"
-    if exact > 1:
-        return None, f"old_string matches {exact} places -- add surrounding context to disambiguate"
-
-    # Whitespace-tolerant: compare lines with leading/trailing whitespace stripped,
-    # so the model need not reproduce indentation exactly.
-    target = [ln.strip() for ln in old.split("\n")]
-    lines = content.split("\n")
-    stripped = [ln.strip() for ln in lines]
-    span = len(target)
-    hits = [
-        i for i in range(len(stripped) - span + 1)
-        if stripped[i:i + span] == target
-    ]
-    if len(hits) == 1:
-        i = hits[0]
-        merged = lines[:i] + new.split("\n") + lines[i + span:]
-        return "\n".join(merged), "replaced (whitespace-tolerant match)"
-    if len(hits) > 1:
-        return None, f"old_string matches {len(hits)} places (whitespace-tolerant) -- add more context"
-    return None, "old_string not found in the file"
 
 
 class WorkspaceTools:
@@ -314,59 +254,25 @@ class WorkspaceTools:
         model context from generated/vendor trees and accidental huge files.
         """
         self._checkpoint()
-        if not query:
-            return ["Error: query is empty"]
-        glob_path = PurePosixPath(file_glob.replace("\\", "/"))
-        if glob_path.is_absolute() or ".." in glob_path.parts:
-            return [f"Error: unsafe file_glob: {file_glob}"]
         try:
             target = self._resolve(path)
-            limit = max(1, min(int(max_results), 200))
         except Exception as exc:
             return [f"Error: {exc}"]
-
-        needle = query.casefold()
-        matches: list[str] = []
         try:
-            candidates = target.rglob("*")
-            for candidate in candidates:
-                self._checkpoint()
-                if len(matches) >= limit:
-                    break
-                if not candidate.is_file():
-                    continue
-                try:
-                    resolved = candidate.resolve()
-                    if resolved != self._root and self._root not in resolved.parents:
-                        continue
-                    relative = resolved.relative_to(self._root)
-                    relative_text = relative.as_posix()
-                    if ".git" in relative.parts:
-                        continue
-                    if not (
-                        fnmatch(relative_text, file_glob)
-                        or fnmatch(relative.name, file_glob)
-                    ):
-                        continue
-                    if resolved.stat().st_size > 1_000_000:
-                        continue
-                    lines = resolved.read_text(errors="replace").splitlines()
-                except (OSError, UnicodeError, ValueError):
-                    continue
-                for line_number, line in enumerate(lines, start=1):
-                    if needle in line.casefold():
-                        excerpt = line.strip()
-                        if len(excerpt) > 240:
-                            excerpt = excerpt[:237] + "..."
-                        matches.append(f"{relative_text}:{line_number}: {excerpt}")
-                        if len(matches) >= limit:
-                            break
+            matches = search_literal(
+                target,
+                query,
+                file_glob,
+                max_results,
+                checkpoint=self._checkpoint,
+                display_root=self._root,
+            )
         except RunCancelled:
             raise
         except Exception as exc:
             return [f"Error: {exc}"]
         self._checkpoint()
-        return matches or ["No matches"]
+        return matches
 
     def run_command(self, command: str) -> str:
         """Run a shell command in the workspace root and return its output.

@@ -210,6 +210,9 @@ class ConfigManager:
             "tools": {
                 "reflection": True,
                 "file_ops": True,
+                # Surgical edit + code-search/glob for direct-API chat models, so a
+                # one-line change is a str_replace, not a whole-file rewrite.
+                "file_edit": True,
                 # Shell + web for direct-API chat models. On by default now
                 # that the permission engine gates every call (auto posture:
                 # transparent commands auto-approve, the rest are reviewed;
@@ -565,6 +568,7 @@ class ConfigManager:
         defaults = {
             "reflection": True,
             "file_ops": True,
+            "file_edit": True,
             # On by default; the permission engine gates every call. An
             # explicit tools.<name> in the user config still overrides.
             "exec": True,
