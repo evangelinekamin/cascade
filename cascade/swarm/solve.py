@@ -18,7 +18,7 @@ from typing import Callable, Optional
 
 from ..context.pricing import estimate_cost
 from ..providers.usage import Usage
-from ..runtime import portable_python_command
+from ..runtime import portable_python_command, python_invocation_hint
 from .lifecycle import (
     CancellationToken,
     RunCancelled,
@@ -109,6 +109,25 @@ def worker_guidance_for(model: str, available_tools: "Optional[set[str]]" = None
     if available_tools is not None and guidance:
         guidance = _filter_guidance_to_tools(guidance, set(available_tools))
     return guidance
+
+
+def worker_system_for(model: str) -> str:
+    """Assemble the solve worker's system prompt for *model*.
+
+    Layered onto the base worker contract: the environment note (use
+    ``python3`` when this box lacks ``python`` -- so the worker does not waste an
+    iteration on ``python: not found``) and any per-model steering that matches.
+    Each layer is appended only when non-empty, so with neither the result is
+    exactly ``_WORKER_SYSTEM``.
+    """
+    system = _WORKER_SYSTEM
+    hint = python_invocation_hint()
+    if hint:
+        system = f"{system}\n{hint}"
+    guidance = worker_guidance_for(model)
+    if guidance:
+        system = f"{system}\n{guidance}"
+    return system
 
 
 @dataclass(frozen=True)
@@ -843,8 +862,7 @@ def run_verified_task(
             on_progress("editing", model)
         original_model = agent.config.model
         agent.config.model = model
-        guidance = worker_guidance_for(model)
-        worker_system = f"{_WORKER_SYSTEM}\n{guidance}" if guidance else _WORKER_SYSTEM
+        worker_system = worker_system_for(model)
         try:
             agent_kwargs = {
                 "system": worker_system,

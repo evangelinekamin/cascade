@@ -158,7 +158,7 @@ class CascadeCore:
         if reviewer_cfg.get("enabled", True):
             review_handler = ModelPermissionReviewer(
                 self._new_permission_reviewer_provider,
-                timeout=float(reviewer_cfg.get("timeout", 10.0)),
+                timeout=float(reviewer_cfg.get("timeout", 25.0)),
             )
 
         return PermissionEngine(
@@ -304,9 +304,25 @@ class CascadeCore:
 
         return filtered
 
+    def default_provider_name(self) -> str:
+        """Resolve the default provider to one that is actually live this session.
+
+        ``config.get_default_provider()`` can name a provider that is disabled or
+        simply absent from this session (a stale ``defaults.provider: gemini``
+        while gemini is off). Returning that name makes every caller that trusts
+        the default raise on the next ``get_provider``. Fall back to the first
+        available provider instead, so default resolution never points at a lane
+        that does not exist. With no providers at all, the configured name is
+        returned unchanged -- that genuine misconfiguration should still surface.
+        """
+        configured = self.config.get_default_provider()
+        if configured in self.providers:
+            return configured
+        return next(iter(self.providers), configured)
+
     def get_provider(self, name: Optional[str] = None):
         """Get a provider by name or default."""
-        provider_name = name or self.config.get_default_provider()
+        provider_name = name or self.default_provider_name()
 
         if provider_name not in self.providers:
             raise click.ClickException(
@@ -591,7 +607,7 @@ class CascadeCore:
         from .prompts.default import get_mode_directive
         from .swarm.auto import WorkflowKind, execute_auto, select_workflow
 
-        provider_name = provider or self.config.get_default_provider()
+        provider_name = provider or self.default_provider_name()
         prov = self.get_provider(provider_name)
         started = time.perf_counter()
         decision = select_workflow(self, prompt, mode)

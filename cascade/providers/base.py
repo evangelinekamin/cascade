@@ -88,11 +88,15 @@ class ProviderConfig:
     fallback_provider: Optional[str] = None
     first_token_deadline: Optional[float] = None
     # Stream the MAIN tool loop over SSE instead of a blocking POST per round.
-    # Default OFF: the blocking transport is the proven path. Turning it on
-    # closes the 524 window and puts prose on screen within a second, but the
-    # flag must also be set in the live config (~/.config/cascade/config.yaml
-    # overrides repo defaults, so a code default alone is inert on a real box).
-    stream_tool_loop: bool = False
+    # Default ON: transport equivalence is differential-tested (streaming and
+    # blocking return byte-identical (final_text, tool_log) and payload
+    # sequences), so streaming is the safe default and it closes the 524 window
+    # while putting prose on screen within a second. Only the OpenAI-compatible
+    # lanes read this flag; claude/gemini ignore it in ``ask_with_tools`` (their
+    # native loops always block), so the default is transport-neutral for them.
+    # A live config (~/.config/cascade/config.yaml overrides repo defaults) can
+    # still set it False to force the blocking transport.
+    stream_tool_loop: bool = True
 
 
 class BaseProvider(ABC):

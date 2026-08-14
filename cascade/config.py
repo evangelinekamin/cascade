@@ -204,7 +204,10 @@ class ConfigManager:
                     # depend on whichever model the user happens to be running.
                     "provider": "openrouter",
                     "model": ROUTER_MODEL,
-                    "timeout": 6.0,
+                    # A full LLM round-trip; 6s was too tight and, since a
+                    # reviewer timeout fails closed, transient slowness silently
+                    # denied safe actions (a plain `git log` was blocked live).
+                    "timeout": 25.0,
                 },
             },
             "tools": {
@@ -321,7 +324,7 @@ class ConfigManager:
             provider_preferences=provider_data.get("provider_preferences"),
             fallback_provider=provider_data.get("fallback_provider"),
             first_token_deadline=provider_data.get("first_token_deadline"),
-            stream_tool_loop=provider_data.get("stream_tool_loop", False),
+            stream_tool_loop=provider_data.get("stream_tool_loop", True),
         )
 
     def _resolve_api_key(self, value: str) -> str:
@@ -536,7 +539,7 @@ class ConfigManager:
                 "enabled": True,
                 "provider": "",
                 "model": "",
-                "timeout": 10.0,
+                "timeout": 25.0,
             },
         }
         config = self.data.get("permissions", {})
@@ -556,7 +559,7 @@ class ConfigManager:
         reviewer["provider"] = str(reviewer.get("provider") or "")
         reviewer["model"] = str(reviewer.get("model") or "")
         try:
-            timeout = float(reviewer.get("timeout", 10.0))
+            timeout = float(reviewer.get("timeout", 25.0))
         except (TypeError, ValueError):
             timeout = 10.0
         reviewer["timeout"] = min(max(timeout, 0.1), 60.0)

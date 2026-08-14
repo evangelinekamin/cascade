@@ -1224,6 +1224,10 @@ def test_run_verified_task_appends_deepseek_guidance_to_the_worker_system(monkey
 
 def test_run_verified_task_omits_guidance_for_a_non_deepseek_model(monkeypatch):
     systems = _capture_worker_systems(monkeypatch)
+    # Pin `python` present so the environment note (a separate, host-dependent
+    # concern) is empty and this test isolates per-model guidance: with no
+    # matching failure modes the worker system is exactly the base prompt.
+    monkeypatch.setattr("cascade.runtime.shutil.which", lambda name: "/usr/bin/python")
 
     run_verified_task(
         _prov(),
@@ -1234,7 +1238,6 @@ def test_run_verified_task_omits_guidance_for_a_non_deepseek_model(monkeypatch):
         frontier_model="f",
     )
 
-    # no matching failure modes -> the worker system is exactly the base prompt
     assert systems == [solve_mod._WORKER_SYSTEM]
 
 

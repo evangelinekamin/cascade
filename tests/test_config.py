@@ -414,7 +414,7 @@ def test_permission_config_defaults_to_popup_free_auto():
             "enabled": True,
             "provider": "openrouter",
             "model": ROUTER_MODEL,
-            "timeout": 6.0,
+            "timeout": 25.0,
         }
 
 
@@ -487,3 +487,36 @@ def test_orchestration_config_sanitizes_modes_preferences_and_rounds():
         assert cfg["modes"] == ["build"]
         assert cfg["provider_preferences"]["order"] == ["cerebras"]
         assert cfg["recon_max_rounds"] == 40  # clamped to the ceiling
+
+
+def test_stream_tool_loop_defaults_on():
+    """The streaming tool loop is the out-of-box transport for every
+    OpenAI-compatible lane: transport equivalence is differential-tested, so
+    streaming is the safe default and it closes the 524 window."""
+    from cascade.providers.base import ProviderConfig
+
+    assert ProviderConfig(api_key="k", model="m").stream_tool_loop is True
+
+
+def test_get_provider_config_defaults_stream_tool_loop_on():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = ConfigManager(str(Path(tmpdir) / "config.yaml"))
+        # local is keyless (requires_key False); enable it so a config resolves.
+        manager.data["providers"]["local"]["enabled"] = True
+
+        cfg = manager.get_provider_config("local")
+
+        assert cfg is not None
+        assert cfg.stream_tool_loop is True
+
+
+def test_get_provider_config_honors_explicit_stream_tool_loop_off():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = ConfigManager(str(Path(tmpdir) / "config.yaml"))
+        manager.data["providers"]["local"]["enabled"] = True
+        manager.data["providers"]["local"]["stream_tool_loop"] = False
+
+        cfg = manager.get_provider_config("local")
+
+        assert cfg is not None
+        assert cfg.stream_tool_loop is False

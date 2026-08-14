@@ -107,7 +107,12 @@ class ModelPermissionReviewer:
         self,
         provider_factory: Callable[[], object | None],
         *,
-        timeout: float = 10.0,
+        # Generous enough for a real LLM round-trip on a cold/slow reviewer
+        # model. The reviewer fails CLOSED on timeout (a timed-out review
+        # denies the action), so too tight a budget silently blocks safe
+        # work under transient slowness -- a live run had a harmless
+        # `git log` denied by a 6s timeout.
+        timeout: float = 25.0,
     ) -> None:
         self._provider_factory = provider_factory
         self._timeout = max(float(timeout), 0.1)

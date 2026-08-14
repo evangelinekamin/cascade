@@ -394,7 +394,14 @@ def test_openrouter_structured_response_uses_schema_and_required_provider_params
 
 def test_openrouter_tool_loop_captures_usage_cost():
     provider = OpenRouterProvider(
-        ProviderConfig(api_key="test-key", model="openai/gpt-oss-120b")
+        # Blocking-shaped fixture + only ``post`` patched: pin the blocking
+        # transport now that streaming is the default (equivalence proven in
+        # test_transport_equivalence).
+        ProviderConfig(
+            api_key="test-key",
+            model="openai/gpt-oss-120b",
+            stream_tool_loop=False,
+        )
     )
     response = httpx.Response(
         200,

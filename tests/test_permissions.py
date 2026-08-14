@@ -745,7 +745,12 @@ class TestEscalationStopsLoop:
             return r
 
         from cascade.providers.base import ProviderConfig
-        prov = OpenAIProvider(ProviderConfig(api_key="k", model="m", max_tokens=512))
+        # This test fakes only .post, so pin the blocking transport now that the
+        # streaming tool loop is the default (equivalence is proven separately in
+        # test_transport_equivalence).
+        prov = OpenAIProvider(
+            ProviderConfig(api_key="k", model="m", max_tokens=512, stream_tool_loop=False)
+        )
         prov.permission_engine = PermissionEngine(
             posture="safe", workspace_root=str(Path.cwd()),
         )

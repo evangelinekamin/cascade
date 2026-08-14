@@ -59,11 +59,18 @@ def _make_parallel_tools(probe: _ParallelProbe):
 
 
 def _make_config():
+    # These HTTP-mock tests feed blocking-shaped responses and patch only
+    # ``client.post``, so they exercise the blocking transport. Streaming is now
+    # the default (test_transport_equivalence proves the two transports return
+    # byte-identically), so pin the blocking path here rather than re-serialize
+    # every fixture to SSE -- the guards/hooks/usage under test are transport-
+    # shared code that _stream_round feeds an identically-shaped dict.
     return ProviderConfig(
         api_key="test-key",
         model="test-model",
         temperature=0.7,
         max_tokens=1024,
+        stream_tool_loop=False,
     )
 
 
@@ -658,6 +665,7 @@ class TestOpenRouterToolCalling:
                 api_key="test-key",
                 model="qwen/qwen3.5-9b",
                 fallback_model="minimax/minimax-m2.5",
+                stream_tool_loop=False,  # blocking-shaped fixtures (see _make_config)
             )
         )
         tools = _make_tools()

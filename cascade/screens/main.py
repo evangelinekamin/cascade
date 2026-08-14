@@ -591,6 +591,18 @@ class MainScreen(Screen):
             PRIORITY_REPL_CONTEXT,
         )
 
+        # Environment grounding, same class as the working directory: when this
+        # box has no `python` on PATH, tell the model to reach for `python3` so
+        # it does not burn a tool round on `python: not found`. Conditional on
+        # detection, so it never asserts a falsehood on a box that has `python`.
+        from ..runtime import python_invocation_hint
+
+        python_hint = python_invocation_hint()
+        if python_hint:
+            pipeline = pipeline.add_layer(
+                "python_invocation", python_hint, PRIORITY_REPL_CONTEXT,
+            )
+
         # Inject mode-specific directive
         directive = get_mode_directive(self._mode)
         if directive:
