@@ -413,6 +413,25 @@ def _is_infra_failure(output: str, returncode: int) -> bool:
     return any(signature in low for signature in _INFRA_FAILURE_SIGNATURES)
 
 
+# The subset of infra signatures that mean "the runner started and collected
+# nothing" rather than "the runner could not start". On the PREFLIGHT gate this
+# is the expected state of a greenfield/create task -- the worker is supposed to
+# write the tests -- so it is NOT an abort. Post-work it stays a real fail: the
+# verified loop scores exit != 0 as unpassed, which is the hollow-green guard.
+_NO_TESTS_COLLECTED_SIGNATURES = (
+    "no tests ran",
+    "no tests were collected",
+)
+
+
+def _is_no_tests_collected(output: str, returncode: int) -> bool:
+    """True when the verify command RAN but found no tests to check yet."""
+    if returncode == 5:  # pytest's dedicated "no tests collected" exit code
+        return True
+    low = output.lower()
+    return any(signature in low for signature in _NO_TESTS_COLLECTED_SIGNATURES)
+
+
 def _preflight_gate(
     test_cmd: str,
     cwd: str,
@@ -424,12 +443,19 @@ def _preflight_gate(
     Returns a human-readable error when the command does not run at all (an
     environment/config problem the agent cannot fix); returns None when the gate
     is healthy -- whether or not its tests currently pass.
+
+    A gate that RAN but collected no tests (pytest exit 5) is healthy here: a
+    greenfield/create task starts with no tests, and the worker is supposed to
+    write them. That is distinct from an environment failure and, post-work,
+    from a hollow-green suite -- both of which are handled elsewhere.
     """
     if cancel_token is None:
         output, returncode = _run_tests_in(test_cmd, cwd, timeout)
     else:
         output, returncode = _run_tests_in(test_cmd, cwd, timeout, cancel_token)
-    if _is_infra_failure(output, returncode):
+    if _is_infra_failure(output, returncode) and not _is_no_tests_collected(
+        output, returncode
+    ):
         stripped = output.strip()
         detail = stripped.splitlines()[-1] if stripped else f"exit code {returncode}"
         return f"verify command did not run ({test_cmd!r}): {detail}"
