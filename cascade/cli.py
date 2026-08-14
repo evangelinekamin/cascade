@@ -73,6 +73,26 @@ class CascadeCore:
         # import mirrors the delegate one above.
         from .tools.todo import build_todo_tool
         self.tool_registry["todo"] = build_todo_tool(self)
+        # User-configured MCP servers, plugged in as tools. Each remote tool
+        # becomes an mcp__<server>__<tool> ToolDef whose handler forwards to the
+        # server subprocess. Injected here (after the builtins, mirroring the
+        # delegate/todo "close over the app" pattern) because the plugin
+        # registry cannot spawn subprocesses. Empty config -> nothing spawned,
+        # so this is inert by default. A bad server is skipped, never fatal.
+        # The permission engine forces every mcp__* tool through review.
+        from .mcp.registry import build_mcp_tools
+        mcp_tools, self.mcp_clients = build_mcp_tools(
+            self.config.get_mcp_servers_config()
+        )
+        self.tool_registry.update(mcp_tools)
+        if self.mcp_clients:
+            # Reap the server subprocesses at interpreter exit. atexit is the
+            # reliable seam here: the TUI teardown lives on the Textual app,
+            # and this guarantees no orphaned servers regardless of how the
+            # process ends. close_mcp() is public so the app may also call it.
+            import atexit
+
+            atexit.register(self.close_mcp)
         self.context_builder = ContextBuilder()
         self.last_response_meta: Optional[ProviderResponse] = None
         self.last_tool_log: tuple[dict, ...] = ()
@@ -99,6 +119,20 @@ class CascadeCore:
         from .tools.todo import normalize_todos
 
         self.todos = normalize_todos(todos)
+
+    def close_mcp(self) -> None:
+        """Terminate every spawned MCP server subprocess. Idempotent.
+
+        Registered with atexit when servers are spawned; also safe for the app
+        teardown to call directly. Each client's close() is best-effort so one
+        stuck server cannot block the others from being reaped.
+        """
+        for client in getattr(self, "mcp_clients", ()):
+            try:
+                client.close()
+            except Exception:
+                pass
+        self.mcp_clients = []
 
     def _apply_detected_credentials(self) -> None:
         """Auto-enable providers from detected CLI credentials."""

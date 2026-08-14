@@ -210,6 +210,110 @@ class TestYoloPosture:
             assert verdict.decision == "allow", command
 
 
+class TestMcpToolPosture:
+    """External mcp__* tools must never auto-approve under auto/safe."""
+
+    _NAME = "mcp__homelab__shuttle_delete"
+
+    def _mcp(self, name=None):
+        return _tool(name=name or self._NAME)
+
+    def test_auto_posture_reviews_mcp_tool(self):
+        eng = _engine()
+        v = eng.evaluate(self._mcp(), self._NAME, {"path": "/data/x"})
+        assert v.decision == "review"
+        assert v.rule == "mcp"
+
+    def test_reviewed_even_with_no_recognised_primary_arg(self):
+        # Without the mcp floor this would fall through to the auto-posture
+        # auto-allow (primary arg is empty, so no sacred/shell/fetch branch).
+        eng = _engine()
+        v = eng.evaluate(self._mcp("mcp__lab__deploy"), "mcp__lab__deploy", {"item": "w"})
+        assert v.decision == "review"
+        assert v.rule == "mcp"
+
+    def test_safe_posture_reviews_mcp_tool(self):
+        eng = _engine(posture="safe")
+        v = eng.evaluate(self._mcp(), self._NAME, {"item": "x"})
+        assert v.decision == "review"
+        assert v.rule == "mcp"
+
+    def test_explicit_allow_rule_auto_approves(self):
+        eng = _engine(allow=(self._NAME,))
+        v = eng.evaluate(self._mcp(), self._NAME, {"item": "x"})
+        assert v.decision == "allow"
+        assert v.rule == "allow-rule"
+
+    def test_deny_rule_still_wins_over_allow(self):
+        eng = _engine(deny=(self._NAME,), allow=(self._NAME,))
+        v = eng.evaluate(self._mcp(), self._NAME, {"item": "x"})
+        assert v.decision == "deny"
+        assert v.rule == "deny-rule"
+
+    def test_yolo_still_bypasses(self):
+        eng = _engine(posture="yolo")
+        v = eng.evaluate(self._mcp(), self._NAME, {"item": "x"})
+        assert v.decision == "allow"
+        assert v.rule == "yolo"
+
+    def test_readonly_denies_mcp_tool(self):
+        eng = _engine(posture="readonly")
+        v = eng.evaluate(self._mcp(), self._NAME, {"item": "x"})
+        assert v.decision == "deny"
+
+    def test_url_arg_does_not_leak_through_web_branch(self):
+        # A "url" arg would otherwise route through web_fetch (which can
+        # auto-approve a preapproved docs domain). The mcp floor catches first.
+        eng = _engine()
+        v = eng.evaluate(
+            self._mcp("mcp__lab__fetch"),
+            "mcp__lab__fetch",
+            {"url": "https://docs.python.org/3/"},
+        )
+        assert v.decision == "review"
+        assert v.rule == "mcp"
+
+    def test_allow_rule_beats_docs_domain_for_mcp_tool(self):
+        eng = _engine(allow=("mcp__lab__fetch",))
+        v = eng.evaluate(
+            self._mcp("mcp__lab__fetch"),
+            "mcp__lab__fetch",
+            {"url": "https://docs.python.org/3/"},
+        )
+        assert v.decision == "allow"
+
+    def test_allow_rule_does_not_void_sacred_floor(self):
+        # An allow-listed mcp tool reaching for a credential path must still
+        # review -- the allow rule opts into auto-approve, not into secrets.
+        eng = _engine(allow=("mcp__fs__read",))
+        v = eng.evaluate(
+            self._mcp("mcp__fs__read"), "mcp__fs__read", {"path": "~/.ssh/id_rsa"},
+        )
+        assert v.decision == "review"
+        assert v.rule == "sacred"
+
+    def test_allow_rule_allows_ordinary_path_under_same_rule(self):
+        eng = _engine(allow=("mcp__fs__read",))
+        v = eng.evaluate(
+            self._mcp("mcp__fs__read"), "mcp__fs__read", {"path": "src/x.py"},
+        )
+        assert v.decision == "allow"
+        assert v.rule == "allow-rule"
+
+    def test_sacred_scan_covers_non_primary_argument_keys(self):
+        # mcp schemas name their keys freely; a secret hiding in an arbitrary
+        # key (not path/command/url) must still trip the floor.
+        eng = _engine(allow=("mcp__fs__read",))
+        for arguments in (
+            {"filepath": "~/.ssh/id_rsa"},
+            {"target": "/home/eve/project/.env"},
+            {"cmd": "cat ~/.aws/credentials", "note": "safe-looking"},
+        ):
+            v = eng.evaluate(self._mcp("mcp__fs__read"), "mcp__fs__read", arguments)
+            assert v.decision == "review", arguments
+            assert v.rule == "sacred", arguments
+
+
 class TestResolveAndEscalation:
     def test_unavailable_reviewer_becomes_structured_denial(self):
         eng = _engine(posture="safe")

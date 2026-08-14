@@ -520,3 +520,24 @@ def test_get_provider_config_honors_explicit_stream_tool_loop_off():
 
         assert cfg is not None
         assert cfg.stream_tool_loop is False
+
+
+def test_mcp_servers_empty_by_default():
+    """A fresh config exposes no MCP servers -- the client stays inert."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = ConfigManager(str(Path(tmpdir) / "config.yaml"))
+        assert manager.get_mcp_servers_config() == {}
+
+
+def test_mcp_servers_returns_configured_specs():
+    """Configured servers come back as a name -> spec mapping."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = ConfigManager(str(Path(tmpdir) / "config.yaml"))
+        manager.data["mcp_servers"] = {
+            "homelab": {"command": "homelab-mcp", "args": ["--stdio"]},
+            "bogus": "not-a-dict",
+        }
+        servers = manager.get_mcp_servers_config()
+        assert servers["homelab"]["command"] == "homelab-mcp"
+        # Non-dict specs are dropped rather than handed to the registry.
+        assert "bogus" not in servers

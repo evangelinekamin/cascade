@@ -268,6 +268,11 @@ class ConfigManager:
                     "path": "",
                 },
             },
+            # User-supplied MCP servers, plugged in as tools. Empty by default:
+            # inert until the user adds one. Each entry is
+            # name -> {command, args, env, enabled, timeout}; every tool the
+            # server advertises becomes an mcp__<name>__<tool> tool.
+            "mcp_servers": {},
         }
         
         with open(self.config_path, "w") as f:
@@ -672,6 +677,22 @@ class ConfigManager:
         }
         config = self.data.get("integrations", {})
         return {**defaults, **config} if config else defaults
+
+    def get_mcp_servers_config(self) -> Dict[str, Any]:
+        """Return the configured MCP servers as a name -> spec mapping.
+
+        Empty by default so the client stays inert until the user adds a
+        server. Field-level defensive parsing lives in the MCP registry (the
+        consumer); this only guarantees a dict of dict-specs is returned.
+        """
+        raw = self.data.get("mcp_servers", {})
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(name): spec
+            for name, spec in raw.items()
+            if isinstance(spec, dict)
+        }
 
     def save(self) -> None:
         """Save configuration to file."""

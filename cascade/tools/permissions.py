@@ -202,7 +202,17 @@ PREAPPROVED_FETCH_DOMAINS = (
 # of a `>|` / `N>|` noclobber-override redirect is NOT a pipe.
 _SHELL_SPLIT = re.compile(r"(?<![|>&\d])\|(?!\|)|\|\||&&|;|\n")
 
+# External MCP tools live under this namespace. They run arbitrary code on the
+# user's own servers (shuttle_delete, deploy_server), so they can never be
+# trusted the way a builtin read/write tool is -- see _is_mcp_tool's use.
+_MCP_TOOL_PREFIX = "mcp__"
+
 _RULE_RE = re.compile(r"^\s*([A-Za-z_][\w-]*)\s*(?:\((.*)\))?\s*$")
+
+
+def _is_mcp_tool(tool_name: str) -> bool:
+    """True for an ``mcp__<server>__<tool>`` external MCP client tool."""
+    return tool_name.startswith(_MCP_TOOL_PREFIX)
 
 # Escalation bounds for deny-and-continue in unattended lanes (rtk /
 # Claude Code numbers): a compromised or confused agent grinding against
@@ -302,6 +312,19 @@ def _path_hits_sacred(path: str) -> Optional[str]:
     for pattern in SACRED_PATTERNS:
         if pattern in candidate:
             return pattern
+    return None
+
+
+def _arguments_hit_sacred(arguments: dict) -> Optional[str]:
+    """Return the sacred pattern any string-valued argument hits, if any.
+
+    MCP tool schemas use arbitrary key names (``cmd``, ``target``, ``filepath``,
+    ...), so the credential floor cannot rely on the conventional primary arg:
+    every top-level string value is checked against SACRED_PATTERNS.
+    """
+    for value in arguments.values():
+        if isinstance(value, str) and (hit := _path_hits_sacred(value)):
+            return hit
     return None
 
 
@@ -666,6 +689,38 @@ class PermissionEngine:
             return Verdict("deny", circuit_reason, "circuit-breaker")
         if self._posture == "yolo":
             return Verdict("allow", "yolo posture", "yolo")
+
+        # External MCP tools: an mcp__<server>__<tool> runs arbitrary code on
+        # the user's own servers. It classifies as a write, but its primary
+        # argument is neither a path nor a shell command, so the sacred and
+        # workspace floors never fire and it would AUTO-APPROVE under the auto
+        # posture -- unacceptable for arbitrary external code. Force every such
+        # tool through background review, unless the user has explicitly
+        # allow-listed that exact tool (the opt-in escape hatch). Deny rules and
+        # the root/home circuit breaker above still win; yolo above still
+        # bypasses. Unknown external namespace -> review, fail-safe.
+        if _is_mcp_tool(tool_name):
+            for rule in self._allow:
+                if rule.matches(tool_name, primary):
+                    # An allow rule opts a trusted tool into auto-approve, but it
+                    # must NOT void the credential floor. Scan every string
+                    # argument (not just the primary -- mcp schemas name their
+                    # keys freely) so an allow-listed mcp tool still reviews when
+                    # it reaches for ~/.ssh, ~/.env and the like.
+                    if sacred_hit := _arguments_hit_sacred(arguments):
+                        return Verdict(
+                            "review",
+                            f"touches protected path ({sacred_hit})",
+                            "sacred",
+                        )
+                    return Verdict("allow", f"allow rule {rule.tool}", "allow-rule")
+            if self._posture == "readonly":
+                return Verdict(
+                    "deny", "readonly posture blocks mutations", "posture",
+                )
+            return Verdict(
+                "review", "external MCP tool requires review", "mcp",
+            )
 
         # Secret/config paths require review before read-only auto-approval.
         if not is_fetch:
