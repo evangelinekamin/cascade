@@ -183,7 +183,8 @@ def test_local_router_short_circuits_a_clear_edit_without_calling_the_model():
 
     decision = auto.select_workflow(app, "fix the login redirect bug", "build")
 
-    assert decision.workflow == WorkflowKind.SOLVE
+    # A simple edit imperative runs in the cheap chat tool-loop, not a worktree solve.
+    assert decision.workflow == WorkflowKind.CHAT
     assert decision.router_provider == "local"
     assert decision.router_model == ""  # no model was consulted
     assert decision.cost == 0.0 and decision.input_tokens == 0
@@ -202,15 +203,16 @@ def test_local_router_can_be_disabled_by_config():
 
 def test_local_router_allowlist_routes():
     """The only three shapes the local tier will confidently route."""
-    solve = [
+    # A simple edit imperative -> the chat tool-loop edits and verifies directly.
+    edits = [
         "fix the login redirect bug",
         "add a dark-mode toggle to settings",
         "refactor this one function",
         "please add a health-check endpoint",
         "fix the errors codex found",   # referential object is fine; lane-context resolves it
     ]
-    for p in solve:
-        assert auto._local_route(p, "build").workflow == WorkflowKind.SOLVE, p
+    for p in edits:
+        assert auto._local_route(p, "build").workflow == WorkflowKind.CHAT, p
     recon = ["review the auth module", "explain the config file", "read the codebase"]
     for p in recon:
         assert auto._local_route(p, "build").workflow == WorkflowKind.RECON, p
@@ -237,14 +239,19 @@ def test_local_router_abstains_on_everything_ambiguous():
         assert auto._local_route(p, "build") is None, f"{p!r} should abstain"
 
 
-def test_local_router_is_mode_aware():
-    # In think-first modes an edit-shaped ask is more likely ideation -> defer.
-    assert auto._local_route("fix the login bug", "plan") is None
-    assert auto._local_route("create an implementation plan for OAuth", "plan") is None
-    # ...but the same command routes in build mode.
-    assert auto._local_route("fix the login bug", "build").workflow == WorkflowKind.SOLVE
-    # Recon is mode-agnostic (inspection is always safe).
+def test_local_router_is_mode_independent():
+    # A simple edit imperative routes to the chat tool-loop in every mode: the
+    # think-first modes no longer suppress it, because chat edits cheaply and
+    # directly rather than spawning a worktree solve.
+    assert auto._local_route("fix the login bug", "plan").workflow == WorkflowKind.CHAT
+    assert auto._local_route("fix the login bug", "build").workflow == WorkflowKind.CHAT
+    assert (
+        auto._local_route("create an implementation plan for OAuth", "plan").workflow
+        == WorkflowKind.CHAT
+    )
+    # Recon stays mode-agnostic (inspection is always safe).
     assert auto._local_route("review the auth module", "plan").workflow == WorkflowKind.RECON
+    assert auto._local_route("review the auth module", "build").workflow == WorkflowKind.RECON
 
 
 def test_complex_edit_prompt_defers_to_model_for_automatic_fanout_or_pipeline():
@@ -255,6 +262,27 @@ def test_complex_edit_prompt_defers_to_model_for_automatic_fanout_or_pipeline():
     assert auto._local_route(
         "build the API and then update its dependent client",
         "build",
+    ) is None
+
+
+def test_simple_multitool_prompt_routes_to_chat_not_solve():
+    # Live repro: a plain "make a file + a test + run it" ask must run in the
+    # cheap chat tool-loop (which edits and verifies directly), never a worktree
+    # solve. It matches the edit allowlist and carries no complex/parallel signal.
+    prompt = "Create a file calc.py with add(a,b) and a pytest, run it."
+    assert auto._local_route(prompt, "build").workflow == WorkflowKind.CHAT
+
+    app, _original = _app()
+    _FakeOpenRouter.last_instance = None  # the model router must never be built
+    decision = auto.select_workflow(app, prompt, "build")
+    assert decision.workflow == WorkflowKind.CHAT
+    assert decision.router_provider == "local"
+    assert _FakeOpenRouter.last_instance is None
+
+    # A genuinely complex, cross-cutting edit still abstains locally so the model
+    # router can escalate it to solve/pipeline/fanout.
+    assert auto._local_route(
+        "refactor the auth handling across every provider", "build"
     ) is None
 
 

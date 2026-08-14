@@ -144,10 +144,6 @@ _ROUTE_SCHEMA = {
     "additionalProperties": False,
 }
 
-_FAST_EDIT_RE = re.compile(
-    r"\b(typo|one[- ]line|tiny|small localized|formatting only)\b",
-    re.IGNORECASE,
-)
 _COMPLEX_EDIT_RE = re.compile(
     r"(?:"
     r"\b(?:across|throughout|end[- ]to[- ]end|multiple|several|all of|"
@@ -312,24 +308,24 @@ def _local_route(prompt: str, mode: str) -> Optional[RouteDecision]:
     """A zero-cost first tier: a confident decision only on an unambiguous
     imperative, else ``None`` to defer to the model router.
 
-    Three allowlist rules -- an edit imperative governing a concrete object ->
-    solve, a repo-scoped read imperative -> recon, a whole-prompt greeting ->
-    chat. Everything else (questions, referential or conversational phrasing, any
-    multi-part or ambiguous ask) abstains. Precision over recall by design: it
-    must never confidently mis-route, so recall is intentionally low until the
-    embedding tier lands. ``mode`` suppresses solve routing in the think-first
-    modes, where an edit-shaped ask is more likely ideation than a command.
+    Three allowlist rules -- an edit imperative on a concrete object -> chat (the
+    chat tool-loop edits and verifies directly and cheaply), a repo-scoped read
+    imperative -> recon, a whole-prompt greeting -> chat. Complex or parallel edit
+    asks and everything ambiguous (questions, referential or conversational
+    phrasing, any multi-part ask) abstain to the model router, which may escalate
+    to solve, fanout, or pipeline. Precision over recall by design: it must never
+    confidently mis-route, so recall is intentionally low until the embedding tier
+    lands.
     """
     text = prompt.strip()
     if not text or text.endswith("?"):
         return None
 
-    def _decide(workflow: WorkflowKind, reason: str, tier: str = "bulk") -> RouteDecision:
+    def _decide(workflow: WorkflowKind, reason: str) -> RouteDecision:
         return RouteDecision(
             workflow=workflow,
             reason=f"local rule: {reason}",
             confidence=0.9,
-            worker_tier=tier,
             router_provider="local",
         )
 
@@ -337,13 +333,11 @@ def _local_route(prompt: str, mode: str) -> Optional[RouteDecision]:
         return _decide(WorkflowKind.CHAT, "a bare greeting")
     if _RECON_ALLOW_RE.match(text):
         return _decide(WorkflowKind.RECON, "imperative repository inspection")
-    if (
-        mode not in ("plan", "design")
-        and _SOLVE_ALLOW_RE.match(text)
-        and not _COMPLEX_EDIT_RE.search(text)
-    ):
-        tier = "fast" if _FAST_EDIT_RE.search(text) else "bulk"
-        return _decide(WorkflowKind.SOLVE, "imperative edit command", tier)
+    if _SOLVE_ALLOW_RE.match(text) and not _COMPLEX_EDIT_RE.search(text):
+        return _decide(
+            WorkflowKind.CHAT,
+            "a simple edit imperative -- the chat tools handle it directly",
+        )
     return None
 
 
