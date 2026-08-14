@@ -41,17 +41,25 @@ def _provider(model, **flags):
 
 
 def test_guidance_drops_tools_absent_from_the_active_toolset():
-    from cascade.swarm.solve import worker_guidance_for
+    # Exercise the filter mechanism directly: a line naming a tool absent from the
+    # active set is dropped, a line naming an available tool is kept, and a line
+    # that names no tool always survives. (The registered deepseek steer is now
+    # phrased by concept and names only the universal write_file, so it is not a
+    # useful example of a dropped line -- test the mechanism itself.)
+    from cascade.swarm.solve import _filter_guidance_to_tools
 
-    chat_tools = {"read_file", "write_file", "list_files", "append_file"}
-    solve_tools = chat_tools | {"replace_in_file", "run_command"}
-    # Chat lacks replace_in_file, so the line steering toward it is dropped...
-    assert "replace_in_file" not in worker_guidance_for("deepseek/x", available_tools=chat_tools)
-    # ...but the solve worktree has it, and the unfiltered form keeps everything.
-    assert "replace_in_file" in worker_guidance_for("deepseek/x", available_tools=solve_tools)
-    assert "replace_in_file" in worker_guidance_for("deepseek/x")
-    # A universal line (names no tool) always survives the filter.
-    assert "narrate" in worker_guidance_for("deepseek/x", available_tools=chat_tools).lower()
+    guidance = (
+        "- Prefer `replace_in_file` for targeted edits.\n"
+        "- Act using the tools; do not merely narrate what you would do."
+    )
+    chat_tools = {"read_file", "write_file"}
+    filtered = _filter_guidance_to_tools(guidance, chat_tools)
+    assert "replace_in_file" not in filtered
+    assert "narrate" in filtered.lower()
+    # ...but the line is kept when its tool IS in the active set.
+    assert "replace_in_file" in _filter_guidance_to_tools(
+        guidance, chat_tools | {"replace_in_file"}
+    )
 
 
 def test_deepseek_chat_gets_guidance_but_not_the_missing_tool():

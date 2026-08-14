@@ -57,8 +57,9 @@ focused, do not ask for confirmation, and stay inside the workspace.
 
 _DEEPSEEK_GUIDANCE = """\
 Guidance tuned to this model's known failure modes:
-- Prefer the `replace_in_file` tool for targeted edits; do NOT rewrite whole files
-  with `write_file` unless necessary -- whole-file rewrites drop code and waste tokens.
+- Prefer a targeted, surgical edit over rewriting a whole file with `write_file`
+  unless a full rewrite is truly needed -- whole-file rewrites drop code and waste
+  tokens (use whichever surgical edit tool your tool list offers).
 - Do NOT modify shared helper functions or modules unless the task explicitly requires
   it -- incidental edits to shared code cause collateral test failures elsewhere.
 - When writing ngspice/SPICE decks for analog circuits, model an active regulator as a

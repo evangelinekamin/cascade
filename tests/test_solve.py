@@ -1170,13 +1170,26 @@ def test_run_solve_without_escalate_to_is_unchanged(monkeypatch):
 
 def test_worker_guidance_for_deepseek_includes_dogfooded_steers():
     guidance = worker_guidance_for("deepseek/deepseek-v4-flash")
-    # targeted-edit steer: prefer replace_in_file over whole-file write_file rewrites
-    assert "replace_in_file" in guidance
+    # targeted-edit steer: prefer a surgical edit over whole-file write_file rewrites.
+    # Named by concept (not a context-specific tool name) so it survives the tool
+    # filter in BOTH the solve worker (replace_in_file) and the chat loop (str_replace).
+    assert "surgical" in guidance
     assert "write_file" in guidance
     # blast-radius steer: leave shared helpers alone unless the task needs them
     assert "shared" in guidance
     # ngspice convergence steer: model a regulator as a behavioral CURRENT source
     assert "CURRENT source" in guidance
+
+
+def test_worker_guidance_surgical_steer_survives_the_chat_tool_filter():
+    # The chat loop has str_replace (a surgical editor) but not the worker's
+    # replace_in_file. The steer is phrased by concept and names only write_file,
+    # so the tool filter keeps it -- chat cheap-models still get "prefer a surgical
+    # edit over a whole-file rewrite" instead of losing the steer entirely.
+    chat_tools = {"str_replace", "write_file", "read_file", "run_command"}
+    guidance = worker_guidance_for("deepseek/deepseek-v4-flash", available_tools=chat_tools)
+    assert "surgical" in guidance
+    assert "write_file" in guidance
 
 
 def test_worker_guidance_for_unknown_model_is_empty():
@@ -1218,7 +1231,7 @@ def test_run_verified_task_appends_deepseek_guidance_to_the_worker_system(monkey
     assert len(systems) == 1
     # the base worker prompt is preserved, with the DeepSeek steering appended
     assert solve_mod._WORKER_SYSTEM in systems[0]
-    assert "replace_in_file" in systems[0]
+    assert "surgical" in systems[0]
     assert "CURRENT source" in systems[0]
 
 

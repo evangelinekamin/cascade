@@ -46,7 +46,7 @@ def test_worker_system_includes_hint_only_when_python_absent():
     # the environment note is gated on detection.
     assert "isolated git worktree" in with_hint
     assert "isolated git worktree" in without_hint
-    assert "replace_in_file" in without_hint  # deepseek steering, unfiltered
+    assert "surgical" in without_hint  # deepseek steering, unfiltered
 
 
 def _chat_cli_app():
