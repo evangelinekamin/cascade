@@ -47,6 +47,34 @@ def test_self_hosted_endpoints_are_free():
     usage = Usage(input=5_000_000, output=100_000)
     assert estimate_cost("deepseek", "whatever-local-model", usage) == 0.0
     assert estimate_cost("local", "qwen36", usage) == 0.0
+    assert estimate_cost("kimi", "kimi-k3", usage) == 0.0
+
+
+def test_a_free_lane_stays_free_even_if_a_cost_field_rode_along():
+    # The exo deepseek lane is an OpenAI-compatible endpoint; a stray reported
+    # cost (server-echoed or a proxy's estimate) must not make a genuinely free
+    # self-hosted lane look billed. Live bug: a one-word reply "cost" $0.00033.
+    usage = Usage(input=1_200, output=3, cost=0.00032765)
+    assert estimate_cost("deepseek", "deepseek-v4-flash", usage) == 0.0
+
+
+def test_glm_is_a_metered_lane_priced_from_the_rate_table():
+    # z.ai glm is metered, not a free exo lane. It must estimate from the rate
+    # table (a real number), never return None (untracked) or 0.0 (free).
+    usage = Usage(input=200_000, output=5_000)
+    cost = estimate_cost("glm", "glm-5.2", usage)
+    assert cost is not None and cost > 0
+
+
+def test_openrouter_deepseek_is_still_priced_as_real_money():
+    # The SAME model id on the metered OpenRouter lane must NOT be zeroed.
+    usage = Usage(input=200_000, output=5_000)
+    cost = estimate_cost("openrouter", "deepseek/deepseek-v4-flash-0731", usage)
+    assert cost is not None and cost > 0
+
+
+def test_unknown_model_on_a_metered_lane_returns_none():
+    assert estimate_cost("glm", "some-unlisted-model", Usage(input=10)) is None
 
 
 def test_unknown_model_returns_none_rather_than_guessing():

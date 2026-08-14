@@ -77,9 +77,14 @@ SUBSTRING_RATES: tuple[tuple[str, Rate], ...] = (
     ("gpt-oss", Rate(0.05, 0.25)),
 )
 
-# Endpoints that cost nothing per token: self-hosted models on hardware you
-# (or a friend) already run. Their tokens are real; their marginal price is 0.
-FREE_PROVIDERS = frozenset({"local", "deepseek", "kimi", "glm"})
+# Lanes that cost nothing per token: keyless, self-hosted models on hardware
+# you (or a friend) already run and reach over the tailnet/localhost. Their
+# tokens are real; their marginal price is 0. This is keyed on the LANE name,
+# not the model id: the same model (e.g. deepseek-v4-flash) is served both by
+# a metered OpenRouter lane and by the free exo lane, so only the lane can say
+# which one produced the tokens. ``glm`` is deliberately absent -- it is a
+# metered z.ai lane and must be priced from the rate table, not zeroed.
+FREE_PROVIDERS = frozenset({"local", "deepseek", "kimi"})
 
 
 def rate_for(model: str) -> Rate | None:
@@ -103,14 +108,17 @@ def rate_for(model: str) -> Rate | None:
 def estimate_cost(provider: str, model: str, usage: Usage) -> float | None:
     """Estimated USD for *usage*.
 
-    A provider-reported cost is authoritative and returned as-is. Self-hosted
-    endpoints are free. Otherwise the rate table prices the four token kinds
+    A self-hosted/keyless lane is free, full stop -- checked first so a cost
+    field that rode along on an OpenAI-compatible response (some inference
+    servers echo a computed price) cannot make a genuinely free lane look
+    billed. Otherwise a provider-reported cost is authoritative and returned
+    as-is. Failing both, the rate table prices the four token kinds
     separately; None means the model's price is unknown (never guess).
     """
-    if usage.cost is not None:
-        return float(usage.cost)
     if provider in FREE_PROVIDERS:
         return 0.0
+    if usage.cost is not None:
+        return float(usage.cost)
     rate = rate_for(model)
     return rate.cost(usage) if rate is not None else None
 

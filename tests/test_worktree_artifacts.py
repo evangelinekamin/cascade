@@ -47,6 +47,40 @@ def test_snapshot_discards_untracked_runtime_artifacts(tmp_path):
     manager.cleanup()
 
 
+def test_changed_files_omit_bytecode_tracked_in_the_baseline(tmp_path):
+    """A regenerated .pyc that is committed in the baseline is not a change.
+
+    The untracked-artifact sweep only removes files ABSENT from the baseline,
+    so a __pycache__/*.pyc that is tracked (committed) survives it and, once
+    the worker's run rewrites the bytecode, shows up as modified. The live bug
+    listed a run's changed files as ['__pycache__/slug.cpython-313.pyc',
+    'slug.py'] -- bytecode noise the user never wrote.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "slug.py").write_text("VALUE = 1\n")
+    cache = repo / "__pycache__"
+    cache.mkdir()
+    (cache / "slug.cpython-313.pyc").write_bytes(b"old-bytecode")
+    _git(repo, "add", "slug.py", "__pycache__/slug.cpython-313.pyc")
+    _git(repo, "commit", "-qm", "baseline")
+
+    manager = WorktreeManager(cwd=str(repo))
+    prepared = manager.prepare("worker")
+    root = Path(prepared.path)
+    # The worker edits a real file; running Python rewrites the tracked bytecode.
+    (root / "slug.py").write_text("VALUE = 2\n")
+    (root / "__pycache__" / "slug.cpython-313.pyc").write_bytes(b"new-bytecode")
+
+    snapshot = manager.capture_snapshot(prepared.path)
+
+    assert snapshot.changed_files == ("slug.py",)
+    manager.cleanup()
+
+
 def test_a_crlf_file_does_not_break_worktree_preparation(tmp_path):
     """Dirty CRLF state must survive the round trip into a worktree.
 
