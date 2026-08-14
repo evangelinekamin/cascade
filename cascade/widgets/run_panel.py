@@ -7,7 +7,7 @@ import time
 from rich.text import Text
 from textual.widgets import Static
 
-from ..theme import PALETTE, get_provider_tint
+from ..theme import PALETTE
 from ..ui.ledger import fields, fitted, section_rule, stack
 
 
@@ -17,7 +17,12 @@ def _elapsed(started_at: float) -> str:
 
 
 def progress_bar(done: int, total: int, width: int = 10, *, queued: bool = False) -> Text:
-    """A stable state bar: completed, current head, then remaining cells."""
+    """A stable state bar: completed, current head, then remaining cells.
+
+    Drawn only from a real ``done``/``total``. The run panel no longer feeds it
+    a fraction guessed from the activity label -- see ``activity_track`` for the
+    indeterminate marker a model turn actually warrants.
+    """
     if queued or total <= 0:
         return Text("░" * width, style=PALETTE.ghost)
     filled = min(width, max(0, round(done * width / total)))
@@ -25,6 +30,23 @@ def progress_bar(done: int, total: int, width: int = 10, *, queued: bool = False
     if filled < width:
         out.append("O", style=PALETTE.accent)
         out.append("░" * max(0, width - filled - 1), style=PALETTE.ghost)
+    return out
+
+
+def activity_track(width: int = 14, phase: int = 0) -> Text:
+    """An indeterminate liveness marker: one lit cell tracking across a ghost
+    rail, advancing once per second.
+
+    Deliberately not a progress bar. A model turn has no measurable percent-done,
+    so the marker asserts only that work is ongoing -- its position is driven by
+    elapsed time, never by a guessed completion fraction.
+    """
+    if width <= 0:
+        return Text()
+    pos = max(0, phase) % width
+    out = Text("░" * pos, style=PALETTE.ghost)
+    out.append("▓", style=PALETTE.accent)
+    out.append("░" * max(0, width - pos - 1), style=PALETTE.ghost)
     return out
 
 
@@ -51,10 +73,6 @@ class RunPanel(Static):
         self._run_id = ""
         self._model = ""
         self._escalation = ""
-        self._done = 0
-        self._total = 1
-        self._gate = "verify"
-        self._lanes: dict[str, dict[str, str]] = {}
         self._started_at = time.monotonic()
         self._timer = None
 
@@ -78,9 +96,6 @@ class RunPanel(Static):
         self._run_id = run_id[:4]
         self._model = model
         self._escalation = escalation
-        self._done = 0
-        self._total = 1
-        self._lanes = {}
         self._started_at = time.monotonic()
         self.add_class("active")
         if self._timer is None:
@@ -97,7 +112,6 @@ class RunPanel(Static):
     ) -> None:
         if workflow is not None:
             self._workflow = workflow
-            self.styles.height = "auto" if workflow == "fanout" else 3
         if run_id is not None:
             self._run_id = run_id[:4]
         if model is not None:
@@ -107,35 +121,11 @@ class RunPanel(Static):
         self.refresh()
 
     def set_label(self, label: str) -> None:
+        # The label is the one true fact about what the turn is doing right now.
+        # An earlier version also guessed a "1 of 2 / verify queued" meter from
+        # its prefix; that meter tracked nothing real, so it is gone.
         self._label = label.strip()
-        if self._workflow == "fanout":
-            self._record_lane_activity(self._label)
-        lowered = self._label.lower()
-        if lowered.startswith(("verify", "test", "lint")):
-            self._done, self._total, self._gate = 1, 2, "verify"
-        elif lowered.startswith(("edit", "write", "calling")):
-            self._done, self._total, self._gate = 1, 3, "verify queued"
-        else:
-            self._done, self._total, self._gate = 0, 2, "verify queued"
         self.refresh()
-
-    def _record_lane_activity(self, label: str) -> None:
-        """Keep fan-out lane order stable as concurrent callbacks arrive."""
-        stage, separator, detail = label.partition(":")
-        if not separator or stage not in {"subtask", "integrate"}:
-            return
-        detail = detail.strip()
-        lane_id, _, description = detail.partition(":")
-        lane_id = lane_id.strip() or str(len(self._lanes) + 1)
-        lane = self._lanes.setdefault(
-            lane_id,
-            {"description": description.strip(), "state": "editing"},
-        )
-        if stage == "subtask":
-            lane["description"] = description.strip() or lane["description"]
-            lane["state"] = "editing"
-        else:
-            lane["state"] = "merged" if "merged" in description.lower() else "failed"
 
     def stop(self) -> None:
         if self._timer is not None:
@@ -145,8 +135,6 @@ class RunPanel(Static):
 
     def render(self) -> Text:
         width = max(1, self.size.width or 100)
-        if self._workflow == "fanout":
-            return self._render_fanout(width)
         elapsed = _elapsed(self._started_at)
         header_label = Text("⏵ running ", style=f"bold {PALETTE.accent}")
         header = header_label + section_rule("", max(1, width - len(header_label.plain)))
@@ -162,45 +150,15 @@ class RunPanel(Static):
             (self._escalation, max(0, width - 88), PALETTE.warn, "right"),
         ], fill=width)
 
+        # The current action plus an indeterminate, time-driven liveness marker.
+        # A model turn has no real completion fraction, so none is drawn -- the
+        # marker only says "still working", and there is no fabricated gate label.
+        label_w = max(12, width - 4 - 8 - 14)
+        phase = int(time.monotonic() - self._started_at)
         activity = fields([
             ("", 4, None, "left"),
             (self._label.split(":", 1)[0][:8], 8, PALETTE.text_dim, "left"),
-            (self._label, max(12, min(52, width - 66)), PALETTE.text, "left"),
-            (progress_bar(self._done, self._total), 14, None, "left"),
-            (self._gate, max(0, width - 4 - 8 - max(12, min(52, width - 66)) - 14), PALETTE.faint, "right"),
+            (self._label, label_w, PALETTE.text, "left"),
+            (activity_track(14, phase), 14, None, "left"),
         ], fill=width)
         return stack([header, lane, activity])
-
-    def _render_fanout(self, width: int) -> Text:
-        elapsed = _elapsed(self._started_at)
-        lanes = list(self._lanes.items())
-        summary = f"{len(lanes) or 1} lanes · disjoint file sets"
-        left = Text("⏵ fan-out  ", style=f"bold {PALETTE.accent}")
-        left.append(summary, style=PALETTE.text_dim)
-        tail = f"{elapsed}   $0.00"
-        header = fitted(left, max(0, width - len(tail) - 1))
-        header.append(f" {tail}", style=PALETTE.text_dim)
-
-        rows = [header]
-        if not lanes:
-            lanes = [("1", {"description": "director decomposing task", "state": "planning"})]
-        for index, (lane_id, lane) in enumerate(lanes, 1):
-            state = lane["state"]
-            row = fields([
-                (f"  {index}", 4, PALETTE.text_dim, "left"),
-                ("▌", 2, get_provider_tint(self._provider), "left"),
-                (progress_bar(4 if state == "editing" else 1, 10), 14, None, "left"),
-                (state, 12, f"bold {PALETTE.bright}", "left"),
-                (lane["description"], 40 if width >= 80 else 0, PALETTE.text, "left"),
-                ("—", 16, PALETTE.text_dim, "left"),
-                ("verify queued", 20, PALETTE.faint, "left"),
-                (f"{self._model or self._provider} · {elapsed}", max(0, width - 108), PALETTE.faint, "right"),
-            ], fill=width)
-            rows.append(row)
-        rows.append(fields([
-            ("", 6, None, "left"),
-            ("integration", 14, PALETTE.text_dim, "left"),
-            ("isolated worktree", max(0, width - 44), PALETTE.text_dim, "left"),
-            ("waiting for lanes", 24, PALETTE.faint, "right"),
-        ], fill=width))
-        return stack(rows)

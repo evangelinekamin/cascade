@@ -42,6 +42,20 @@ def _shorten_path(path: str) -> str:
     return "~" + path[len(home):] if path.startswith(home) else path
 
 
+def _compact_tokens(total: int) -> str:
+    """A compact, tabular-friendly token count.
+
+    Below ten thousand it is exact; above, it is an explicitly abbreviated form
+    (``12.3k``, ``1.24M``) -- an approximation of a real number, never an
+    invented one.
+    """
+    if total < 10_000:
+        return f"{total:,}"
+    if total < 1_000_000:
+        return f"{total / 1000:.1f}k"
+    return f"{total / 1_000_000:.2f}M"
+
+
 class StatusBar(Static):
     """Mode, model, context, spend, and worktree location in one row."""
 
@@ -68,8 +82,9 @@ class StatusBar(Static):
         self._cwd = cwd or _shorten_path(os.getcwd())
         self._branch = branch
         self._dirty = False
-        # Retained for compatibility with session accounting callers. The live
-        # status intentionally shows occupancy, not cumulative provider spend.
+        # Per-provider cumulative token counts. Summed, they are the session's
+        # running token total, which the status row draws beside spend and the
+        # context occupancy bar.
         self._provider_tokens = dict(provider_tokens or {})
         self._mode = mode
         self._provider = provider
@@ -126,7 +141,7 @@ class StatusBar(Static):
                 style=PALETTE.warn if self._dirty else PALETTE.text_dim,
             )
 
-        fixed = 2 + 6 + 26 + 18 + 12
+        fixed = 2 + 6 + 26 + 18 + 12 + 10
         remaining = width
 
         def take(preferred: int) -> int:
@@ -137,18 +152,47 @@ class StatusBar(Static):
 
         lead_w = take(2)
         mode_w = take(6)
-        model_w = take(26)
+        identity_w = take(26)
         context_w = take(18)
-        cost_w = take(12)
+        tokens_w = take(12)
+        cost_w = take(10)
         location_w = max(0, width - min(width, fixed))
         return fields([
             ("", lead_w, None, "left"),
             (self._mode, mode_w, f"bold {PALETTE.bright}", "left"),
-            (self._model, model_w, PALETTE.text_dim, "left"),
+            (self._render_identity(), identity_w, None, "left"),
             (self._render_context(), context_w, None, "left"),
+            (self._render_tokens(), tokens_w, None, "left"),
             (f"${self._cost:.2f}", cost_w, PALETTE.text_dim, "left"),
             (location, location_w, None, "right"),
         ], fill=width)
+
+    def _render_identity(self) -> Text:
+        """The active provider lane and its model.
+
+        The provider name was stored but never drawn, so the bar showed a model
+        id with no lane label. Both are real, so both are shown, joined compactly.
+        """
+        out = Text()
+        if self._provider:
+            out.append(self._provider, style=PALETTE.text_dim)
+        if self._model:
+            if self._provider:
+                out.append(" · ", style=PALETTE.faint)
+            out.append(self._model, style=PALETTE.text_dim)
+        return out
+
+    def _render_tokens(self) -> Text:
+        """The session's running token total, summed across providers.
+
+        Honest by construction: it renders ``sum(provider_tokens)`` -- the same
+        number state accumulates -- and shows a neutral placeholder rather than
+        a fabricated ``0`` before any turn has been accounted.
+        """
+        total = sum(int(v) for v in self._provider_tokens.values())
+        if total <= 0:
+            return Text("—", style=PALETTE.ghost)
+        return Text(f"{_compact_tokens(total)} tok", style=PALETTE.text_dim)
 
     def _render_context(self) -> Text:
         """Render a stable ten-cell occupancy bar plus percentage."""
