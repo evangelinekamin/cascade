@@ -123,7 +123,7 @@ def build_delegate_tool(app, *, provider_name: str = "") -> ToolDef:
 
         Prefer delegating over reading five or more files yourself. You can call this several times in one
         turn to investigate independent areas in parallel. The sub-agent is READ-ONLY: it cannot edit, run
-        shell commands, or change anything. For work that changes code, do it yourself or use /solve.
+        shell commands, or change anything. For work that changes code, do it yourself.
 
         Args:
             task: The investigation to carry out, phrased as a clear goal. Be specific about what to find and what to report back.

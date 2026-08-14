@@ -14,6 +14,17 @@ if TYPE_CHECKING:
     from ..tools.schema import ToolDef
 
 
+# The chat tool-loop's round ceiling: a runaway backstop, NOT a work budget.
+# Real loops are caught by the doom-loop guard (consecutive-identical calls) and
+# the denial limit, both of which fire on behaviour rather than a step count. A
+# lower cap (tried at 50) stopped genuine ports mid-file and forced "continue"
+# every few minutes -- each resume re-sends the whole context, strictly worse
+# than letting the turn finish. The interactive, headless, and sub-agent paths
+# all pass this one value so they behave identically -- the base default of 5 on
+# ``ask_with_tools`` is only for a caller that does not opt into a full turn.
+CHAT_TOOL_MAX_ROUNDS = 400
+
+
 class Message(TypedDict, total=False):
     """A single conversation message passed to providers."""
 

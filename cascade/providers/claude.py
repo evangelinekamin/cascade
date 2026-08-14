@@ -832,10 +832,12 @@ class ClaudeProvider(BaseProvider):
         # last round ended in tool calls, so it is almost always "". Say so,
         # the way the OpenAI loop does.
         tail = "".join(text_parts).strip()
+        # A neutral pause marker, not a "/solve" nag -- this loop has no
+        # tools-withheld synthesis, so the note still carries the pause even
+        # when the last round left some narration behind.
         note = (
             f"[Paused after {max_rounds} tool steps -- send another message to "
-            f"keep going, or /solve if you want it done in an isolated, "
-            f"test-verified worktree.]"
+            f"continue.]"
         )
         return (f"{tail}\n\n{note}" if tail else note), tool_log
 

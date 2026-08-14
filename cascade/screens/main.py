@@ -24,7 +24,7 @@ from ..stream_coalesce import (
     coalesce_stream_chunks,
 )
 from ..transcript import bound, narration, text_part, to_context, tool_part
-from ..providers.base import ToolEvent
+from ..providers.base import CHAT_TOOL_MAX_ROUNDS, ToolEvent
 from ..providers.usage import Usage
 from ..widgets.header import WelcomeHeader
 from ..widgets.message import (
@@ -87,17 +87,9 @@ class MainScreen(Screen):
     # A stream pause longer than this, right after a sentence, becomes a paragraph
     # break -- a model that pauses between thoughts then reads as separate paragraphs.
     _PAUSE_NEWLINE_SECONDS = 0.8
-    # Tool-using chat should just finish the task, not dead-end into "use
-    # /solve". A high ceiling here is a runaway backstop, not a productivity
-    # limit -- the doom-loop guard catches genuine loops. /solve stays distinct
-    # by being verified + worktree-isolated, not by round budget.
-    # A runaway backstop, NOT a work budget. At 50 a genuine port stopped
-    # mid-file and had to be nursed along with "continue" every few minutes,
-    # which costs a full context re-send per resume -- strictly worse than
-    # letting the turn finish. Real loops are caught by the doom-loop guard
-    # (consecutive-identical calls) and the denial limit, both of which fire
-    # on behaviour rather than on a step count.
-    _CHAT_TOOL_MAX_ROUNDS = 400
+    # Interactive, headless, and sub-agent turns share one ceiling (see
+    # CHAT_TOOL_MAX_ROUNDS in providers.base) so they behave identically.
+    _CHAT_TOOL_MAX_ROUNDS = CHAT_TOOL_MAX_ROUNDS
     # Ctrl+C on an empty input arms exit; a second press within this window
     # confirms it, so a stray Ctrl+C never quits mid-session.
     _EXIT_HINT = "press ctrl+c again to exit"

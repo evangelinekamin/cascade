@@ -498,7 +498,7 @@ def test_an_exhausted_turn_ends_with_a_real_answer():
         tools=_read_tools(), system="SYS", max_rounds=3,
     )
     assert "I rewrote src/index.ts" in text
-    assert "Paused after 3 tool steps" in text  # the pointer is still there
+    assert "Paused after" not in text  # a real close-out needs no dead-end note
 
 
 def test_the_wrap_up_call_withholds_tools():

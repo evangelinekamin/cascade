@@ -1533,10 +1533,12 @@ def _wrap_up(
     round's tokens -- historically invisible, since this path never counted them
     -- are folded into the turn's total.
     """
+    # Only the FALLBACK: reached when the wrap-up call fails or returns nothing.
+    # A successful close-out already states what is outstanding and the next
+    # step, so it stands alone -- no note, and no "/solve" nag on a plain turn.
     note = (
-        f"[Paused after {max_rounds} tool steps -- send another message to keep "
-        f"going, or /solve if you want it done in an isolated, test-verified "
-        f"worktree.]"
+        f"[Paused after {max_rounds} tool steps -- send another message to "
+        f"continue.]"
     )
     payload = {
         "model": model,
@@ -1565,4 +1567,4 @@ def _wrap_up(
     except Exception:
         return note
     summary = summary.strip()
-    return f"{summary}\n\n{note}" if summary else note
+    return summary if summary else note

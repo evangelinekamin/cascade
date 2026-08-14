@@ -20,6 +20,7 @@ from .prompts.layers import (
     PRIORITY_USER_OVERRIDE,
     PRIORITY_REPL_CONTEXT,
 )
+from .providers.base import CHAT_TOOL_MAX_ROUNDS
 from .providers.registry import discover_providers, get_registry
 from .providers.response import ProviderResponse
 from .providers.usage import Usage
@@ -526,8 +527,11 @@ class CascadeCore:
         tool_log = []
         try:
             if self.tool_registry and not stream:
+                # Same full-turn ceiling as the TUI -- a headless task that needs
+                # more than the base default of 5 tool rounds must not be cut off.
                 response, tool_log = prov.ask_with_tools(
                     messages, self.tool_registry, system=final_system,
+                    max_rounds=CHAT_TOOL_MAX_ROUNDS,
                 )
             elif stream:
                 response = stream_response(prov.stream(messages, final_system), prov.name)

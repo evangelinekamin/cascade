@@ -5,6 +5,7 @@ from typing import Any, Iterator, Optional, TYPE_CHECKING
 
 from ..hooks import HookContext, HookEvent
 from ..prompts.layers import PRIORITY_USER_OVERRIDE
+from ..providers.base import CHAT_TOOL_MAX_ROUNDS
 
 if TYPE_CHECKING:
     from ..cli import CascadeCore
@@ -44,7 +45,10 @@ class AgentRunner:
         tool_log = []
         try:
             if tools:
-                response, tool_log = prov.ask_with_tools(messages, tools, system=system)
+                response, tool_log = prov.ask_with_tools(
+                    messages, tools, system=system,
+                    max_rounds=CHAT_TOOL_MAX_ROUNDS,
+                )
             elif messages == [{"role": "user", "content": prompt}]:
                 response = prov.ask_single(prompt, system)
             else:

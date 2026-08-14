@@ -260,8 +260,8 @@ def test_wrap_up_streams_same_summary_and_captures_usage():
         on_delta=deltas.append, capture_usage=captured.append,
     )
 
-    assert content in summary            # the streamed prose is the answer
-    assert "[Paused after 5 tool steps" in summary  # plus the close-out note
+    assert summary == content            # a real close-out stands alone
+    assert "Paused after" not in summary  # no dead-end note, no "/solve" nag
     assert "".join(deltas) == content    # streamed the whole thing
     assert len(deltas) >= 2
     assert captured and captured[0]["usage"] == body["usage"]
