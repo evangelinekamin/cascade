@@ -455,6 +455,7 @@ class CascadeTUI(App):
         content: str,
         token_count: int = 0,
         parts: "list[dict] | None" = None,
+        metadata: "dict | None" = None,
     ) -> None:
         """Record a message to the history database.
 
@@ -462,6 +463,9 @@ class CascadeTUI(App):
         :mod:`cascade.transcript`). ``content`` stays the turn's prose, which
         is what a resumed conversation replays to the model; the parts carry
         the steps behind it so the scrollback can be rebuilt in true order.
+        ``metadata`` carries extra per-message facts (e.g. attached image
+        references) merged onto the stored row; image bytes are never stored,
+        only the path/url references.
         """
         session = self.ensure_session()
         branching = self.get_branching_session()
@@ -475,6 +479,7 @@ class CascadeTUI(App):
             content=content,
             provider=provider,
             token_count=token_count,
+            metadata=metadata,
         )
         if parts:
             self.db.add_message_parts(message_id, list(parts))

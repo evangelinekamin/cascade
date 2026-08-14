@@ -12,6 +12,7 @@ import shutil
 import httpx
 from .base import BaseProvider, ProviderConfig, Message, ToolEvent, ToolEventCallback
 from ._cli_proxy import CLIProxyConfig, GeminiEventHandler, stream_cli_proxy
+from ._image_parts import parts_for_gemini
 from ._openai_tools import (
     _CHARS_PER_TOKEN,
     _CONTEXT_BUDGET_FRACTION,
@@ -205,7 +206,7 @@ class GeminiProvider(BaseProvider):
             contents.append({"role": "model", "parts": [{"text": "Understood."}]})
         for msg in messages:
             gemini_role = "model" if msg["role"] == "assistant" else "user"
-            contents.append({"role": gemini_role, "parts": [{"text": msg["content"]}]})
+            contents.append({"role": gemini_role, "parts": parts_for_gemini(msg)})
         return contents
 
     def _stream_via_cli(

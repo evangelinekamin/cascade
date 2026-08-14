@@ -138,6 +138,10 @@ class CascadeState:
         # the planning conversation and runs that plan instead; it is cleared
         # as soon as it is picked up, so a replay happens once.
         self.pending_plan_path: str = ""
+        # Image references (kind/ref/mime) attached via /image, queued to ride
+        # the next user message's metadata. One-shot, like pending_plan_path:
+        # cleared as soon as the dispatch picks them up.
+        self.pending_images: List[dict] = []
         self._app: Optional["App"] = None
 
     @staticmethod
@@ -190,6 +194,17 @@ class CascadeState:
         self.compaction_summary = ""
         self.is_thinking = False
         self.current_thought = ""
+        self.pending_images = []
+
+    def take_pending_images(self) -> List[dict]:
+        """Return the queued image refs and clear them (one-shot handoff).
+
+        Mirrors the pending_plan_path pattern: the refs ride exactly one
+        message, so reading them also consumes them.
+        """
+        images = self.pending_images
+        self.pending_images = []
+        return images
 
     def add_message(self, role: str, content: str, tokens: int = 0,
                     msg_type: str = "text", metadata: Optional[Dict] = None,

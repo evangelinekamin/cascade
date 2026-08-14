@@ -12,6 +12,7 @@ from typing import Optional, Iterator, TYPE_CHECKING
 import httpx
 from .base import BaseProvider, ProviderConfig, Message, ToolEventCallback
 from ._cli_proxy import CLIProxyConfig, CodexEventHandler, stream_cli_proxy
+from ._image_parts import content_for_openai
 from .usage import Usage
 from ..context.budget import window_for
 from ._openai_tools import openai_ask_with_tools
@@ -636,7 +637,7 @@ class OpenAIProvider(BaseProvider):
             if system:
                 api_messages.append({"role": "system", "content": system})
             api_messages.extend(
-                {"role": m["role"], "content": m["content"]}
+                {"role": m["role"], "content": content_for_openai(m)}
                 for m in messages
             )
 

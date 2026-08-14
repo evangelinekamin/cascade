@@ -5,6 +5,7 @@ import json
 from typing import Optional, Iterator, TYPE_CHECKING
 import httpx
 from ._anthropic_cache import apply_cache_breakpoints
+from ._image_parts import content_for_openai
 from .base import BaseProvider, ProviderConfig, Message, ToolEventCallback
 from .registry import register_provider
 from ._openai_tools import openai_ask_with_tools, _http_error_text
@@ -177,7 +178,7 @@ class OpenRouterProvider(BaseProvider):
         if system:
             api_messages.append({"role": "system", "content": system})
         api_messages.extend(
-            {"role": m["role"], "content": m["content"]}
+            {"role": m["role"], "content": content_for_openai(m)}
             for m in messages
         )
         return api_messages

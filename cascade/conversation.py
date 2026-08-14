@@ -224,7 +224,13 @@ def state_messages_to_provider(
         )
         emitted = True
         if msg.role == "you":
-            result.append({"role": "user", "content": marker + msg.content})
+            user_msg = {"role": "user", "content": marker + msg.content}
+            # Image references ride alongside the string content; the wire seam
+            # resolves them to native parts (content stays a str everywhere).
+            images = msg.metadata.get("images")
+            if images:
+                user_msg["images"] = images
+            result.append(user_msg)
         elif msg.role == target_provider:
             result.append({"role": "assistant", "content": marker + msg.content})
         elif msg.role == "system":

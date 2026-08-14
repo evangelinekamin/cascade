@@ -105,6 +105,7 @@ COMMANDS: tuple[CommandDef, ...] = (
     CommandDef("shannon", "/shannon <url>", "Launch Shannon pentesting"),
     CommandDef("init", "/init [type]", "Initialize .cascade/ project config"),
     CommandDef("upload", "/upload [stop|status]", "Start drag-and-drop upload server"),
+    CommandDef("image", "/image <path-or-url>", "Attach an image to send with your next message"),
     CommandDef("context", "/context [clear]", "Show or clear uploaded context"),
     CommandDef("status", "/status", "Show model, context, permissions, route, and last run"),
     CommandDef("doctor", "/doctor [refresh]", "Check local CLI and provider capabilities"),
@@ -154,6 +155,7 @@ _PRIMARY_COMMAND_NAMES = frozenset({
     "model",
     "mode",
     "fast",
+    "image",
     "context",
     "login",
     "doctor",
@@ -285,6 +287,7 @@ class CommandHandler:
             "shannon": self._cmd_shannon,
             "init": self._cmd_init,
             "upload": self._cmd_upload,
+            "image": self._cmd_image,
             "context": self._cmd_context,
             "status": self._cmd_status,
             "doctor": self._cmd_doctor,
@@ -1394,6 +1397,70 @@ class CommandHandler:
         self._upload_server = FileUploaderServer(ctx, host=host, port=port)
         url = self._upload_server.start()
         self._post_system(f"Upload server started at {url}")
+
+    def _cmd_image(self, args: list[str]) -> None:
+        """Queue an image (local path or http(s) url) for the next message.
+
+        Validates the reference cheaply here (extension/scheme, existence,
+        size) and guards the active lane: a lane that cannot see images (a
+        text-only model, or a subscription CLI proxy that flattens the turn to
+        text) drops the attachment with a visible notice rather than sending it
+        as silent text-only. The bytes are resolved later, at the wire seam.
+        """
+        import mimetypes
+        from urllib.parse import urlparse
+
+        from .providers._image_parts import IMAGE_EXTENSIONS, MAX_IMAGE_BYTES
+        from .models import lane_supports_vision
+
+        arg = " ".join(args).strip()
+        if not arg:
+            self._post_system("Usage: /image <path-or-url>")
+            return
+
+        if arg.startswith(("http://", "https://")):
+            parsed = urlparse(arg)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                self._post_system(f"Not a valid http(s) image url: {arg}")
+                return
+            mime = mimetypes.guess_type(parsed.path)[0] or "image/png"
+            ref = {"kind": "url", "ref": arg, "mime": mime}
+            name = parsed.path.rsplit("/", 1)[-1] or parsed.hostname
+        else:
+            path = Path(arg).expanduser()
+            if path.suffix.lower() not in IMAGE_EXTENSIONS:
+                allowed = ", ".join(sorted(IMAGE_EXTENSIONS))
+                self._post_system(
+                    f"'{arg}' is not a recognized image (expected one of: {allowed})."
+                )
+                return
+            if not path.is_file():
+                self._post_system(f"Image not found: {arg}")
+                return
+            size = path.stat().st_size
+            if size > MAX_IMAGE_BYTES:
+                self._post_system(
+                    f"Image too large ({size:,} bytes; max {MAX_IMAGE_BYTES:,})."
+                )
+                return
+            mime = mimetypes.guess_type(str(path))[0] or "image/png"
+            ref = {"kind": "path", "ref": str(path.resolve()), "mime": mime}
+            name = path.name
+
+        cli_app = getattr(self.app, "cli_app", None)
+        prov = (
+            cli_app.providers.get(self.app.state.active_provider)
+            if cli_app else None
+        )
+        if not lane_supports_vision(prov):
+            self._post_system(
+                "This lane can't see images -- switch to an API-key vision lane "
+                "(claude, gemini, or a gpt-5 model). Not attached."
+            )
+            return
+
+        self.app.state.pending_images.append(ref)
+        self._post_system(f"Attached {name} -- will be sent with your next message.")
 
     def _context_occupancy_lines(self, cli_app) -> list[str]:
         """Window-occupancy breakdown, reconciled to the budget authority."""

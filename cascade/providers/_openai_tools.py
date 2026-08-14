@@ -12,6 +12,7 @@ from typing import Callable, Optional, TYPE_CHECKING
 import httpx
 
 from .base import ToolEvent, ToolEventCallback
+from ._image_parts import content_for_openai
 from .model_settings import settings_for
 from ..stream_coalesce import ChunkCoalescer
 from ._anthropic_cache import apply_cache_breakpoints
@@ -862,7 +863,7 @@ def openai_ask_with_tools(
     if system:
         api_messages.append({"role": "system", "content": system})
     api_messages.extend(
-        {"role": m["role"], "content": m["content"]}
+        {"role": m["role"], "content": content_for_openai(m)}
         for m in messages
     )
 

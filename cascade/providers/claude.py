@@ -8,6 +8,7 @@ import httpx
 from dataclasses import replace
 from .base import BaseProvider, ProviderConfig, Message, ToolEvent, ToolEventCallback
 from ._cli_proxy import CLIProxyConfig, ClaudeEventHandler, stream_cli_proxy
+from ._image_parts import content_for_anthropic
 from ._openai_tools import (
     _CHARS_PER_TOKEN,
     _post_with_retry,
@@ -421,7 +422,7 @@ class ClaudeProvider(BaseProvider):
         try:
             url = f"{self.base_url}/messages"
             api_messages = [
-                {"role": m["role"], "content": m["content"]}
+                {"role": m["role"], "content": content_for_anthropic(m)}
                 for m in messages
             ]
             payload = {

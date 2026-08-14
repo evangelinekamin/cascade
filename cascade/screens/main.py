@@ -499,9 +499,24 @@ class MainScreen(Screen):
             except Exception:
                 pass
 
-        # Record user message in state + history DB
-        self.app.state.add_message("you", prompt)
-        self.app.record_message("user", prompt)
+        # Record user message in state + history DB. Images attached via /image
+        # ride this turn's metadata (one-shot), then are cleared. A final lane
+        # check here is the backstop for a lane switched between attach and send:
+        # a lane that cannot see images drops them with a visible notice rather
+        # than sending silent text-only.
+        images = self.app.state.take_pending_images()
+        if images:
+            from ..models import lane_supports_vision
+
+            if not lane_supports_vision(self._providers.get(self._active_provider)):
+                images = []
+                self._post_system_message(
+                    "This lane can't see images -- switch to an API-key vision "
+                    "lane. Sent as text only."
+                )
+        metadata = {"images": images} if images else None
+        self.app.state.add_message("you", prompt, metadata=metadata)
+        self.app.record_message("user", prompt, metadata=metadata)
 
         # Mount user message widget and trim overflow
         chat = self.query_one(ChatHistory)

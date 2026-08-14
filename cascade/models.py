@@ -78,3 +78,40 @@ MODE_BINDINGS: dict[str, dict[str, str]] = {
 # our loop.
 ROUTER_MODEL = "openai/gpt-5.6-luna-pro"
 RECON_MODEL = "openai/gpt-5.6-luna-pro"
+
+
+# Vision-capable model families. A model whose id contains one of these tags
+# can accept image inputs; everything else (deepseek, local qwen, kimi, glm,
+# gpt-oss) is treated as text-only. An allowlist, not a denylist: sending an
+# image to a text-only model wastes tokens or errors, so the default when a
+# family is unconfirmed is OFF. glm/kimi are deliberately excluded until their
+# current chat models are confirmed multimodal.
+VISION_MODEL_TAGS: tuple[str, ...] = (
+    "claude",   # every modern Claude (opus/sonnet/fable) is multimodal
+    "gpt-5",    # gpt-5.x terra/luna families
+    "gemini",   # gemini 3.x pro/flash
+)
+
+
+def model_supports_vision(model: str) -> bool:
+    """True when *model* names a known vision-capable family (substring match)."""
+    if not model:
+        return False
+    lowered = model.lower()
+    return any(tag in lowered for tag in VISION_MODEL_TAGS)
+
+
+def lane_supports_vision(provider_obj) -> bool:
+    """True when this live provider lane can actually deliver an image.
+
+    Two ways a lane cannot: the model is text-only (see model_supports_vision),
+    or the lane proxies through a subscription CLI (``claude -p`` / ``gemini
+    -p`` / codex), which flattens the whole turn to a text prompt and silently
+    drops any attached image. Duck-typed so it needs no provider import.
+    """
+    if provider_obj is None:
+        return False
+    if getattr(provider_obj, "_use_cli_proxy", False):
+        return False
+    model = getattr(getattr(provider_obj, "config", None), "model", "") or ""
+    return model_supports_vision(model)

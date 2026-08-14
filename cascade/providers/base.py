@@ -31,6 +31,12 @@ class Message(TypedDict, total=False):
     role: str       # "user" | "assistant" | "system"
     content: str
     provider: str   # which provider generated this (for cross-model context)
+    # Optional image attachments as provider-agnostic REFERENCES, resolved to
+    # native image parts only at the wire seam (see providers._image_parts).
+    # Each entry: {"kind": "path"|"url", "ref": <abspath-or-url>, "mime": <str>}.
+    # `content` stays a plain string everywhere; images ride alongside it so the
+    # ~10 sites that assume str content are untouched.
+    images: list[dict]
 
 
 @dataclass(frozen=True)
