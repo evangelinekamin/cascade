@@ -122,6 +122,25 @@ class ConfigManager:
                     "model": DEFAULT_MODELS["kimi"],
                     "temperature": 0.7,
                 },
+                "vercel": {
+                    # Vercel AI Gateway: one key fronting Anthropic, OpenAI,
+                    # Google, Bedrock and Vertex at list rate with no markup --
+                    # including Bedrock without an AWS account of your own.
+                    # Model ids are the gateway's OWN creator/model slugs, which
+                    # differ from OpenRouter's (anthropic/claude-opus-5 here vs
+                    # z-ai/glm-5.2 there), so set one explicitly; there is no
+                    # default, and a wrong-catalogue guess fails at request time.
+                    "enabled": False,
+                    "api_key": "${AI_GATEWAY_API_KEY}",
+                    "base_url": "https://ai-gateway.vercel.sh/v1",
+                    "model": "anthropic/claude-opus-5",
+                    "temperature": 0.7,
+                    # The gateway ranks live providers itself. "cost" takes the
+                    # cheapest; "ttft" the lowest latency; "tps" the highest
+                    # throughput. `only`/`order` accept provider slugs
+                    # (e.g. ["bedrock", "anthropic"]) to pin or prioritize.
+                    "provider_preferences": {"sort": "cost"},
+                },
                 "local": {
                     # Keyless OpenAI-compatible model on THIS machine (fast tier).
                     # Flip enabled to true to use it -- no API key required.

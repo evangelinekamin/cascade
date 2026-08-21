@@ -846,6 +846,7 @@ def openai_ask_with_tools(
     context_window: int = 128000,
     provider_preferences: Optional[dict] = None,
     session_id: Optional[str] = None,
+    extra_payload: Optional[dict] = None,
     check_cancelled: Optional[Callable[[], None]] = None,
     stream: bool = False,
 ) -> tuple[str, list[dict]]:
@@ -1120,6 +1121,10 @@ def openai_ask_with_tools(
             payload["reasoning"] = settings.reasoning
         if provider_preferences:
             payload["provider"] = provider_preferences
+        # Gateway extensions (e.g. Vercel's top-level `models` failover array).
+        # Applied before the cache breakpoints so it cannot clobber them.
+        if extra_payload:
+            payload.update(extra_payload)
         # Pin the whole conversation to one upstream host so its prompt cache stays
         # warm across the tool loop's growing rounds (OpenRouter sticky sessions).
         if session_id:

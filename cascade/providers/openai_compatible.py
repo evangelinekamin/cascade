@@ -101,6 +101,21 @@ class OpenAICompatibleProvider(BaseProvider):
         """Keyless endpoint: a model is all we require (base_url is defaulted)."""
         return bool(self.model)
 
+    def _routing_preferences(self) -> Optional[dict]:
+        """Upstream routing hint sent as the request's ``provider`` field.
+
+        None (the default) omits it: a plain self-hosted endpoint has one
+        upstream and nothing to route between. A gateway lane overrides this.
+        """
+        return None
+
+    def _extra_payload(self) -> Optional[dict]:
+        """Extra top-level request keys for gateway extensions, or None.
+
+        The default endpoint speaks plain OpenAI, so there is nothing to add.
+        """
+        return None
+
     @staticmethod
     def _build_api_messages(
         messages: list[Message],
@@ -188,6 +203,14 @@ class OpenAICompatibleProvider(BaseProvider):
         }
         if self.config.max_tokens:
             payload["max_tokens"] = self.config.max_tokens
+        # A gateway lane routes its plain streaming turns the same way it routes
+        # tool rounds; a direct endpoint contributes nothing here.
+        routing = self._routing_preferences()
+        if routing:
+            payload["provider"] = routing
+        extra = self._extra_payload()
+        if extra:
+            payload.update(extra)
 
         try:
             with self.client.stream(
@@ -292,6 +315,8 @@ class OpenAICompatibleProvider(BaseProvider):
                 context_window=window_for(
                     "", self.model, self.config.context_window,
                 ),
+                provider_preferences=self._routing_preferences(),
+                extra_payload=self._extra_payload(),
                 check_cancelled=self.raise_if_cancelled,
                 stream=self.config.stream_tool_loop,
             )
