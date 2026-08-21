@@ -22,6 +22,7 @@ class _FakeFallback:
         self.tool_calls = 0
         self.last_usage = Usage(output=7)
         self.last_round_usage = Usage(output=7)
+        self.last_rounds = 1
 
     def stream(self, messages, system=None):
         self.stream_calls += 1

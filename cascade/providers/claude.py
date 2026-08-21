@@ -493,6 +493,7 @@ class ClaudeProvider(BaseProvider):
             return self.ask(messages, system), []
         self._last_usage = None
         self._last_round_usage = None
+        self._last_rounds = None
 
         from ..tools.executor import ConcurrentToolExecutor
         from ..tools.permissions import (
@@ -552,6 +553,7 @@ class ClaudeProvider(BaseProvider):
         truncation_streak = 0
         truncation_streak = 0
         for round_num in range(max_rounds):
+            self._last_rounds = round_num + 1
             self.raise_if_cancelled()
             _before = api_messages
             api_messages = _compact_anthropic_tool_results(

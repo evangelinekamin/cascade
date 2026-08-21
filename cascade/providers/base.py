@@ -8,6 +8,7 @@ from typing import Optional, Iterator, Callable, TypedDict, TYPE_CHECKING
 from dataclasses import dataclass, field
 
 from .usage import Usage
+from ..context.cache_probe import CacheProbe
 
 if TYPE_CHECKING:
     from ..hooks import HookRunner
@@ -115,6 +116,14 @@ class BaseProvider(ABC):
         self.name = self.__class__.__name__
         self._last_usage: Optional[Usage] = None
         self._last_round_usage: Optional[Usage] = None
+        # How many tool-loop rounds the last call took. A turn-count cost
+        # metric reads this; None until a tool loop has run.
+        self._last_rounds: Optional[int] = None
+        # Spans turns on purpose: the classic prefix-cache break is a tool
+        # description or system edit made BETWEEN turns, invisible within one.
+        # Claude overrides this in its own __init__; the OpenAI family threads
+        # it into openai_ask_with_tools.
+        self._cache_probe = CacheProbe()
         # Who ACTUALLY served the last request, as (provider name, model).
         # None means this provider served it itself. A latency fallback sets
         # this so cost and on-screen attribution follow the endpoint that did
@@ -152,6 +161,15 @@ class BaseProvider(ABC):
         ``last_usage`` (which re-counts the prompt once per tool round).
         """
         return self._last_round_usage
+
+    @property
+    def last_rounds(self) -> Optional[int]:
+        """Number of tool-loop rounds the last call took, or None.
+
+        A native single-shot response (no tool calls) is one round. The
+        turn-count cost metric reads this to price a turn by its round trips.
+        """
+        return self._last_rounds
 
     @property
     def last_activity(self) -> Optional[str]:

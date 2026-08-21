@@ -697,6 +697,7 @@ class OpenAIProvider(BaseProvider):
             return self.ask(messages, system), []
         self._last_usage = None
         self._last_round_usage = None
+        self._last_rounds = None
 
         return openai_ask_with_tools(
             client=self.client,
@@ -713,6 +714,8 @@ class OpenAIProvider(BaseProvider):
             on_pending_message=on_pending_message,
             on_usage=lambda usage: setattr(self, "_last_usage", usage),
             on_round_usage=lambda usage: setattr(self, "_last_round_usage", usage),
+            on_rounds=lambda n: setattr(self, "_last_rounds", n),
+            cache_probe=self._cache_probe,
             hook_runner=self.hook_runner,
                 permissions=self.permission_engine,
             context_window=window_for(

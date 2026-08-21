@@ -243,6 +243,7 @@ class OpenAICompatibleProvider(BaseProvider):
         """
         self._last_usage = None
         self._last_round_usage = None
+        self._last_rounds = None
         self._last_served_by = None
         fallback = self.latency_fallback
         if fallback is not None and self._circuit_open():
@@ -257,6 +258,7 @@ class OpenAICompatibleProvider(BaseProvider):
             )
             self._last_usage = fallback.last_usage
             self._last_round_usage = fallback.last_round_usage
+            self._last_rounds = fallback.last_rounds
             return result
         progressed = {"any": False}
 
@@ -283,6 +285,8 @@ class OpenAICompatibleProvider(BaseProvider):
                 on_pending_message=on_pending_message,
                 on_usage=lambda usage: setattr(self, "_last_usage", usage),
                 on_round_usage=lambda usage: setattr(self, "_last_round_usage", usage),
+                on_rounds=lambda n: setattr(self, "_last_rounds", n),
+                cache_probe=self._cache_probe,
                 hook_runner=self.hook_runner,
                 permissions=self.permission_engine,
                 context_window=window_for(
@@ -310,6 +314,7 @@ class OpenAICompatibleProvider(BaseProvider):
             )
             self._last_usage = fallback.last_usage
             self._last_round_usage = fallback.last_round_usage
+            self._last_rounds = fallback.last_rounds
             return result
 
     def compare(self, prompt: str, system: Optional[str] = None) -> dict:

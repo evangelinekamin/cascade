@@ -387,6 +387,7 @@ class OpenRouterProvider(BaseProvider):
         self._apply_meta()
         self._last_usage = None
         self._last_round_usage = None
+        self._last_rounds = None
         session_id = self._session_key(system, messages)
         try:
             return openai_ask_with_tools(
@@ -404,6 +405,8 @@ class OpenRouterProvider(BaseProvider):
                 on_pending_message=on_pending_message,
                 on_usage=lambda usage: setattr(self, "_last_usage", usage),
                 on_round_usage=lambda usage: setattr(self, "_last_round_usage", usage),
+                on_rounds=lambda n: setattr(self, "_last_rounds", n),
+                cache_probe=self._cache_probe,
                 hook_runner=self.hook_runner,
                 permissions=self.permission_engine,
                 context_window=window_for(
@@ -437,6 +440,7 @@ class OpenRouterProvider(BaseProvider):
                     on_pending_message=on_pending_message,
                     on_usage=lambda usage: setattr(self, "_last_usage", usage),
                 on_round_usage=lambda usage: setattr(self, "_last_round_usage", usage),
+                on_rounds=lambda n: setattr(self, "_last_rounds", n),
                 hook_runner=self.hook_runner,
                 permissions=self.permission_engine,
                     context_window=window_for(

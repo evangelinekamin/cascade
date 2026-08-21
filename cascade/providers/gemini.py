@@ -352,6 +352,7 @@ class GeminiProvider(BaseProvider):
             return self.ask(messages, system), []
         self._last_usage = None
         self._last_round_usage = None
+        self._last_rounds = None
 
         from ..tools.executor import ConcurrentToolExecutor
         from ..tools.permissions import (
@@ -400,6 +401,7 @@ class GeminiProvider(BaseProvider):
 
         text_parts = []
         for round_num in range(max_rounds):
+            self._last_rounds = round_num + 1
             self.raise_if_cancelled()
             _before = contents
             contents = _compact_gemini_tool_results(

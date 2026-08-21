@@ -17,6 +17,7 @@ from .model_settings import settings_for
 from ..stream_coalesce import ChunkCoalescer
 from ._anthropic_cache import apply_cache_breakpoints
 from .usage import Usage
+from ..context.cache_probe import CacheProbe
 from ..tools.permissions import PermissionAbort
 from ..swarm.lifecycle import RunCancelled
 
@@ -194,6 +195,42 @@ def _compact_messages_to_budget(
         result[idx] = {**message, "content": stub}
 
     return result
+
+
+_REASONING_KEYS = ("reasoning", "reasoning_content")
+
+
+def _strip_stale_reasoning(
+    api_messages: list[dict], keep_recent: int = 1
+) -> list[dict]:
+    """Drop reasoning from all but the last *keep_recent* assistant messages.
+
+    A reasoning-enabled model (payload carries ``reasoning``) returns an
+    assistant message whose raw dict includes ``reasoning``/``reasoning_content``.
+    The blocking loop re-appends that raw dict and re-POSTs the growing history
+    every round, so stale reasoning is replayed quadratically -- inflating each
+    request, feeding the model its own prior thinking (induced reasoning), and
+    decaying the prefix cache. Unlike Anthropic thinking blocks, OpenAI and
+    OpenRouter never require reasoning be echoed back, so dropping it is safe.
+
+    Keeps the most recent round's reasoning for working continuity and strips
+    every older assistant message's. Pure: returns the same list when there is
+    nothing to strip, else a new list copying only the rewritten dicts.
+    """
+    assistant_indices = [
+        i for i, m in enumerate(api_messages) if m.get("role") == "assistant"
+    ]
+    if keep_recent > 0:
+        stale = set(assistant_indices[:-keep_recent])
+    else:
+        stale = set(assistant_indices)
+    stale = {i for i in stale if any(k in api_messages[i] for k in _REASONING_KEYS)}
+    if not stale:
+        return api_messages
+    return [
+        {k: v for k, v in m.items() if k not in _REASONING_KEYS} if i in stale else m
+        for i, m in enumerate(api_messages)
+    ]
 
 
 _SUPERSEDED_STUB = "[superseded by a newer read of {path} below]"
@@ -802,6 +839,8 @@ def openai_ask_with_tools(
     on_pending_message: Optional[Callable[[], Optional[str]]] = None,
     on_usage: Optional[Callable[[Usage], None]] = None,
     on_round_usage: Optional[Callable[[Usage], None]] = None,
+    on_rounds: Optional[Callable[[int], None]] = None,
+    cache_probe: Optional[CacheProbe] = None,
     hook_runner=None,
     permissions=None,
     context_window: int = 128000,
@@ -871,6 +910,15 @@ def openai_ask_with_tools(
     content = ""
     total_usage = Usage()
     round_usage = None
+    # How many rounds this turn actually took, reported to on_rounds at finalize.
+    rounds_used = 0
+    # Attributes a collapsed prefix-cache read to whatever request component
+    # changed. cached_tokens live in this family's usage (parsed by
+    # Usage.from_openai), so the break-detector belongs here too. A provider
+    # passes its own probe so a tool-description or model edit made BETWEEN turns
+    # is caught -- the classic invisible break -- exactly as claude.py does; a
+    # bare call (tests, one-shots) gets a fresh, harmless per-call probe.
+    probe = cache_probe if cache_probe is not None else CacheProbe()
     budget = int(context_window * _CONTEXT_BUDGET_FRACTION)
     # dedup_key -> the tool_call_id whose result holds that read. When budget
     # compaction later ELIDES that result, the key is dropped so a repeat read
@@ -918,6 +966,8 @@ def openai_ask_with_tools(
             on_usage(total_usage)
         if on_round_usage is not None and round_usage is not None:
             on_round_usage(round_usage)
+        if on_rounds is not None:
+            on_rounds(rounds_used)
 
     def _checkpoint() -> None:
         if check_cancelled is not None:
@@ -1017,6 +1067,7 @@ def openai_ask_with_tools(
         ))
 
     for round_num in range(max_rounds):
+        rounds_used = round_num + 1
         _checkpoint()
         # Land a prompt the user queued mid-turn at this round boundary
         # (codex-style), so a follow-up steers the very next model call instead
@@ -1046,6 +1097,10 @@ def openai_ask_with_tools(
                 seen_reads = {
                     key: cid for key, cid in seen_reads.items() if cid not in elided_ids
                 }
+        # Never re-send more than the last round's reasoning: a reasoning model's
+        # raw assistant message carries its thinking, and replaying every prior
+        # round's is quadratic, induces reasoning, and decays the prefix cache.
+        api_messages = _strip_stale_reasoning(api_messages, keep_recent=1)
         payload = {
             "model": model,
             "messages": api_messages,
@@ -1135,6 +1190,21 @@ def openai_ask_with_tools(
         if choices[0].get("finish_reason") == "error" or choice_error:
             _finalize_usage()
             raise RuntimeError(_api_error_text(choice_error))
+
+        # Attribute a collapsed prefix-cache read to whatever request component
+        # changed. Both transports funnel usage into this same `data`, so one
+        # seam covers the blocking and streaming paths. Skip rounds that report
+        # no usage so a missing count never corrupts the probe's baseline.
+        _round_usage_dict = data.get("usage")
+        if isinstance(_round_usage_dict, dict) and _round_usage_dict:
+            broke = probe.observe(
+                payload, Usage.from_openai(_round_usage_dict).cache_read
+            )
+            if broke and on_tool_event is not None:
+                on_tool_event(ToolEvent(
+                    kind="notice", tool_name="", round_num=round_num,
+                    max_rounds=max_rounds, text=broke,
+                ))
 
         message = choices[0].get("message", {})
         tool_calls = message.get("tool_calls", [])
