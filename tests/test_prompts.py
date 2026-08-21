@@ -26,6 +26,10 @@ class TestDefaultPrompt:
         prompt = build_default_prompt(include_design_language=False)
         assert "Cascade" in prompt
         assert "elegant solution" in prompt
+        # The aspirational mark is deliberate, and kept deliberately: it states
+        # the quality bar, and a model told it is trusted works better than one
+        # addressed as a suspect.
+        assert "capable and trusted" in prompt
 
     def test_quality_gates_present(self):
         prompt = build_default_prompt(include_design_language=False)
@@ -42,7 +46,19 @@ class TestDefaultPrompt:
     def test_tool_use_section(self):
         prompt = build_default_prompt(include_design_language=False)
         assert "repeat the same failed action" in prompt.lower()
-        assert "proactively" in prompt.lower()
+        assert "never fabricate output" in prompt.lower()
+        # The honesty rule was stated in three sections; it now lives here only.
+        assert prompt.lower().count("never claim success") == 1
+
+    def test_output_style_directive_present(self):
+        # The one thing the prompt never said: how to write BACK. Without it a
+        # model falls back to its chat register and pads the terminal.
+        prompt = build_default_prompt(include_design_language=False)
+        assert "Output style" in prompt
+        assert "No preamble" in prompt
+        assert "Cut hedges" in prompt
+        # The guard clause: terseness must not truncate a real explanation.
+        assert "Match the depth the request" in prompt
 
     def test_conventions_present(self):
         prompt = build_default_prompt(include_design_language=False)
