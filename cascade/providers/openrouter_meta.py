@@ -27,16 +27,26 @@ _QUANTIZED = {"fp8", "fp6", "fp4", "int8", "int4", "int3", "int2", "gptq", "awq"
 # fraction subtracted from the faithfulness axis (0 = indistinguishable). Anything
 # not listed here -- bf16, fp16, "unknown", unreported -- carries no penalty, so a
 # host is only docked for degradation it actually declares.
+#
+# Recalibrated 2026-08-19 against the localqwen board's own evidence. fp8 was
+# carrying a 0.30 penalty on no data: every broken-quant artifact that board ever
+# recorded came from a local Q4_K_M GGUF (the mistral4 single-token corruption
+# faking a 2/9, Solar's reasoning leak), never from an fp8 serving endpoint.
+# Meanwhile first-party fp8 hosts ran perfectly clean -- Z.AI fp8 27/27, Tencent
+# hy3 fp8 27/27 with zero truncation, Moonshot and Xiaomi likewise. fp8 is what
+# production inference actually ships; penalizing it 0.30 was pricing good hosts
+# out of the ranking. int4/fp4 keep a real penalty: it is a genuinely lossier
+# format and no clean result on this board vouches for it yet.
 _QUANT_SEVERITY = {
-    "fp8": 0.30,
-    "int8": 0.30,
-    "fp6": 0.45,
-    "bnb": 0.45,
-    "gptq": 0.40,
-    "awq": 0.40,
-    "fp4": 0.60,
-    "int4": 0.60,
-    "int3": 0.75,
+    "fp8": 0.05,
+    "int8": 0.05,
+    "fp6": 0.15,
+    "gptq": 0.30,
+    "awq": 0.30,
+    "bnb": 0.35,
+    "fp4": 0.45,
+    "int4": 0.45,
+    "int3": 0.70,
     "int2": 0.85,
 }
 
@@ -48,12 +58,15 @@ _MIX_CACHE_READ = 0.948
 _MIX_FRESH_INPUT = 0.035
 _MIX_OUTPUT = 0.017
 
-# Relative pull of the three ranking axes. Cost leads because at ~11B tokens/mo it
-# dwarfs a speed tier; faithfulness (quantization) is a real but bounded penalty,
-# so a markedly cheaper, faster quantized host can still win on balance.
-_COST_WEIGHT = 0.55
-_SPEED_WEIGHT = 0.20
-_QUANT_WEIGHT = 0.25
+# Relative pull of the three ranking axes. Measured 2026-08-19 across 1,707 local
+# transcripts: 37.5B tokens/mo, not the ~11B this was first calibrated against, and
+# 95.9% of it cache reads. At that volume a cache-read price difference dwarfs any
+# speed tier, so cost takes more of the weight and the now-smaller quantization
+# penalties free the remainder for speed -- which is a real cost too when a fleet of
+# subagents is waiting on it.
+_COST_WEIGHT = 0.65
+_SPEED_WEIGHT = 0.25
+_QUANT_WEIGHT = 0.10
 
 # Neutral speed score when an endpoint reports no throughput -- it neither gains
 # nor loses on an axis we can't measure for it.
