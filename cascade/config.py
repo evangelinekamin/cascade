@@ -36,6 +36,21 @@ _CLI_CREDENTIAL_SENTINELS = {
     "gemini": "@gemini-cli",
 }
 
+# Lanes that can carry their own upstream-routing block, as
+# ``<lane>_provider_preferences`` in the orchestration config. They want
+# genuinely different things: a router or verifier round emits a few dozen
+# tokens, so time-to-first-token dominates and a latency sort wins; a recon or
+# worker round emits hundreds, so throughput does. Round latency is
+# ``ttft + tokens / tps``, which puts the crossover near 60 output tokens per
+# round on typical hosts -- and because a tool loop pays ttft EVERY round, a
+# slow-to-start host taxes the whole turn.
+#
+# The exception is cache stickiness: prompt caches are per-host, so a lane whose
+# prompt grows across rounds (worker, orchestrator) is usually better pinned to
+# one host -- via ``order``/``only`` -- than re-sorted per request, since a host
+# change re-pays full input price on a mostly-cached prompt.
+ROUTING_LANES = ("router", "recon", "escalation", "orchestrator", "worker", "verifier")
+
 
 class ConfigManager:
     """Manage Cascade configuration from YAML."""
@@ -255,8 +270,30 @@ class ConfigManager:
                 "modes": ["plan", "build", "test"],
                 "router_provider": "openrouter",
                 "router_model": ROUTER_MODEL,
+                # Per-lane upstream routing. Unset lanes inherit
+                # provider_preferences below, so name a lane only to differ.
+                # A router round emits a few dozen tokens: time-to-first-token
+                # IS its latency, and a tool loop pays that again every round --
+                # so sort for latency here, and for throughput on lanes that
+                # emit hundreds of tokens per round (recon, worker).
+                #
+                # The sort vocabulary belongs to the gateway, not to Cascade:
+                # OpenRouter takes price/throughput/latency, the Vercel gateway
+                # takes cost/tps/ttft. Set the one your lane's provider speaks;
+                # the Vercel lane drops a value it does not recognise rather
+                # than failing the request.
+                "router_provider_preferences": {
+                    "sort": "latency",
+                    "allow_fallbacks": True,
+                    "require_parameters": True,
+                },
                 "recon_provider": "openrouter",
                 "recon_model": RECON_MODEL,
+                "recon_provider_preferences": {
+                    "sort": "throughput",
+                    "allow_fallbacks": True,
+                    "require_parameters": True,
+                },
                 # Empty = fall back to the test mode binding. Set it to
                 # decouple "what takes over when the worker fails" from
                 # "what model do I want in test mode".
@@ -619,8 +656,20 @@ class ConfigManager:
             "modes": ["plan", "build", "test"],
             "router_provider": "openrouter",
             "router_model": ROUTER_MODEL,
+            # See ROUTING_LANES: latency for the short lanes, throughput for the
+            # long ones. Unset lanes inherit provider_preferences.
+            "router_provider_preferences": {
+                "sort": "latency",
+                "allow_fallbacks": True,
+                "require_parameters": True,
+            },
             "recon_provider": "openrouter",
             "recon_model": RECON_MODEL,
+            "recon_provider_preferences": {
+                "sort": "throughput",
+                "allow_fallbacks": True,
+                "require_parameters": True,
+            },
             "escalation_provider": "",
             "escalation_model": "",
             "fast_provider": "openrouter",
@@ -675,6 +724,27 @@ class ConfigManager:
         if not isinstance(fast_preferences, dict):
             fast_preferences = defaults["fast_provider_preferences"]
         merged["fast_provider_preferences"] = dict(fast_preferences)
+
+        # Per-lane routing, resolved most-specific-first: this lane's own block,
+        # else an explicit global one, else Cascade's built-in lane default.
+        # A configured global outranks the built-in lane default on purpose --
+        # setting provider_preferences and having a lane quietly ignore it is
+        # exactly the surprise that costs an afternoon.
+        raw_orchestration = raw if isinstance(raw, dict) else {}
+        user_global = isinstance(raw_orchestration.get("provider_preferences"), dict)
+        for lane in ROUTING_LANES:
+            key = f"{lane}_provider_preferences"
+            lane_block = raw_orchestration.get(key)
+            if isinstance(lane_block, dict):
+                merged[key] = dict(lane_block)
+            elif user_global:
+                merged[key] = dict(merged["provider_preferences"])
+            else:
+                built_in = merged.get(key)
+                merged[key] = dict(
+                    built_in if isinstance(built_in, dict)
+                    else merged["provider_preferences"]
+                )
 
         try:
             rounds = int(merged.get("recon_max_rounds", 16))

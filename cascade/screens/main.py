@@ -1049,12 +1049,16 @@ class MainScreen(Screen):
         from ..swarm.run_log import git_head
 
         roles = resolve_roles(cli_app.config)
-        prefs = cli_app.config.get_orchestration_config().get(
-            "provider_preferences", {},
-        ) or {}
+        orchestration = cli_app.config.get_orchestration_config()
 
         def lane(role_name: str):
+            # Each role routes on its own block, which inherits the global one
+            # unless named: a recon round wants throughput, an orchestrator
+            # round wants its host to stay put so the prompt cache survives.
             role = roles[role_name]
+            prefs = orchestration.get(
+                f"{role_name}_provider_preferences",
+            ) or orchestration.get("provider_preferences", {}) or {}
             return _lane_provider(cli_app, role.provider, role.model, dict(prefs))
 
         live_run = run or RunContext(

@@ -576,3 +576,73 @@ def test_mcp_servers_returns_configured_specs():
         assert servers["homelab"]["command"] == "homelab-mcp"
         # Non-dict specs are dropped rather than handed to the registry.
         assert "bogus" not in servers
+
+
+def test_lane_routing_defaults_split_latency_from_throughput():
+    """Short lanes sort for latency; long-output lanes for throughput."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = ConfigManager(str(Path(tmpdir) / "config.yaml"))
+        orchestration = manager.get_orchestration_config()
+
+    # A router round emits a few dozen tokens, so time-to-first-token is its
+    # whole latency -- and a tool loop pays that again every round.
+    assert orchestration["router_provider_preferences"]["sort"] == "latency"
+    # Recon emits a briefing, so throughput dominates.
+    assert orchestration["recon_provider_preferences"]["sort"] == "throughput"
+
+
+def test_an_unset_lane_inherits_the_global_routing_block():
+    import yaml
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        config_path = Path(tmpdir) / "config.yaml"
+        config_path.write_text(yaml.safe_dump({
+            "orchestration": {"provider_preferences": {"order": ["novita"]}},
+        }))
+        orchestration = ConfigManager(str(config_path)).get_orchestration_config()
+
+    # Never configured a worker block, so it follows the global one.
+    assert orchestration["worker_provider_preferences"] == {"order": ["novita"]}
+
+
+def test_an_explicit_global_outranks_the_builtin_lane_default():
+    """Setting provider_preferences must not be silently ignored by a lane."""
+    import yaml
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        config_path = Path(tmpdir) / "config.yaml"
+        config_path.write_text(yaml.safe_dump({
+            "orchestration": {"provider_preferences": {"sort": "price"}},
+        }))
+        orchestration = ConfigManager(str(config_path)).get_orchestration_config()
+
+    assert orchestration["router_provider_preferences"] == {"sort": "price"}
+
+
+def test_a_lane_block_beats_both():
+    import yaml
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        config_path = Path(tmpdir) / "config.yaml"
+        config_path.write_text(yaml.safe_dump({
+            "orchestration": {
+                "provider_preferences": {"sort": "price"},
+                "router_provider_preferences": {"sort": "latency"},
+            },
+        }))
+        orchestration = ConfigManager(str(config_path)).get_orchestration_config()
+
+    assert orchestration["router_provider_preferences"] == {"sort": "latency"}
+    # ...and the lanes that were not named still follow the global.
+    assert orchestration["worker_provider_preferences"] == {"sort": "price"}
+
+
+def test_every_routing_lane_resolves_to_a_dict():
+    from cascade.config import ROUTING_LANES
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = ConfigManager(str(Path(tmpdir) / "config.yaml"))
+        orchestration = manager.get_orchestration_config()
+
+    for lane in ROUTING_LANES:
+        assert isinstance(orchestration[f"{lane}_provider_preferences"], dict), lane

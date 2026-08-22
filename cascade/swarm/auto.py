@@ -230,6 +230,19 @@ def should_auto_orchestrate(app, mode: str) -> bool:
     return _is_git_worktree()
 
 
+def _lane_preferences(config: dict, lane: str) -> dict:
+    """The routing block for *lane*, falling back to the global one.
+
+    Reads defensively rather than by key: a config assembled by hand (a test, a
+    caller that did not go through get_orchestration_config) still routes on the
+    global block instead of raising.
+    """
+    lane_block = config.get(f"{lane}_provider_preferences")
+    if isinstance(lane_block, dict) and lane_block:
+        return lane_block
+    return config.get("provider_preferences") or {}
+
+
 def _lane_provider(app, provider_name: str, model: str, preferences: dict):
     """Clone a configured provider for a control/recon lane without mutating chat."""
     original = app.providers.get(provider_name)
@@ -363,7 +376,7 @@ def select_workflow(
         app,
         provider_name,
         model,
-        config["provider_preferences"],
+        _lane_preferences(config, "router"),
     )
     if router is None:
         return _safe_fallback("routing model unavailable; handled as chat")
@@ -743,7 +756,7 @@ def _execute_auto_impl(
             app,
             provider_name,
             config["recon_model"],
-            config["provider_preferences"],
+            _lane_preferences(config, "recon"),
         )
         verify_mode = mode == "test"
         disposable_provider = provider is not None
