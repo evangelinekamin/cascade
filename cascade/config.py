@@ -14,6 +14,7 @@ from .models import (
     RECON_MODEL,
     ROUTER_MODEL,
 )
+from .dotenv import load_dotenv
 from .providers.base import ProviderConfig
 from .theme import MODE_CYCLE, MODES
 
@@ -56,6 +57,10 @@ class ConfigManager:
     """Manage Cascade configuration from YAML."""
 
     def __init__(self, config_path: Optional[str] = None):
+        # Before anything resolves a ${VAR}: a .env lets the config hold only the
+        # reference while the secret stays in one gitignored file. A real export
+        # still wins, so this can never override a shell or CI credential.
+        load_dotenv()
         self.config_path = Path(config_path or "~/.config/cascade/config.yaml").expanduser()
         self.data = self._load_config()
 

@@ -5,3 +5,8 @@ __pycache__/
 .pytest_cache/
 .venv/
 cascade-refs/sessions/
+
+# Secrets: keep them here, not in config.yaml.
+.env
+.env.*
+!.env.example
