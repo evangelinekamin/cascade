@@ -56,7 +56,6 @@ LATENCY_FALLBACKS: dict[str, str] = {
 # Mode -> provider/model bindings. Data, not literals: user-configurable via
 # the config's `modes:` section and the per-mode /model picker.
 MODE_BINDINGS: dict[str, dict[str, str]] = {
-    "design": {"provider": "kimi", "model": DEFAULT_MODELS["kimi"]},
     "plan": {"provider": "claude", "model": DEFAULT_MODELS["claude"]},
     "build": {"provider": "openrouter", "model": DEFAULT_MODELS["openrouter"]},
     "test": {"provider": "openrouter", "model": "openai/gpt-5.6-terra-pro"},

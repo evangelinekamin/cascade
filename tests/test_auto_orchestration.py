@@ -18,7 +18,7 @@ class _Config:
     def __init__(self, orchestration=None):
         self.orchestration = orchestration or {
             "enabled": True,
-            "modes": ["design", "plan", "build", "test"],
+            "modes": ["plan", "build", "test"],
             "router_provider": "openrouter",
             "router_model": "openai/gpt-oss-120b",
             "recon_provider": "openrouter",
@@ -125,10 +125,10 @@ def _spy_workspace_tools(roots):
 def test_auto_routing_is_limited_to_configured_modes(monkeypatch):
     monkeypatch.setattr(auto, "_is_git_worktree", lambda: True)
     app, _original = _app()
+    assert auto.should_auto_orchestrate(app, "plan") is True
     assert auto.should_auto_orchestrate(app, "build") is True
-    assert auto.should_auto_orchestrate(app, "design") is True
     app.config.orchestration["modes"] = ["build"]
-    assert auto.should_auto_orchestrate(app, "design") is False
+    assert auto.should_auto_orchestrate(app, "plan") is False
 
 
 def test_auto_routing_requires_a_git_worktree(monkeypatch):
@@ -581,7 +581,7 @@ def test_unsafe_fanout_plan_reroutes_to_pipeline(monkeypatch):
     assert "fanout -> pipeline" in result.text
 
 
-def test_normal_design_mode_prompt_dispatches_selected_workflow(monkeypatch):
+def test_normal_build_mode_prompt_dispatches_selected_workflow(monkeypatch):
     """Automatic orchestration is on the normal prompt path, not slash-command only."""
     cli_app, _original = _app()
     cli_app.providers["openai"] = MagicMock()
@@ -600,7 +600,7 @@ def test_normal_design_mode_prompt_dispatches_selected_workflow(monkeypatch):
 
     screen = MainScreen(
         active_provider="openai",
-        mode="design",
+        mode="build",
         providers=cli_app.providers,
     )
     screen._auto_orchestration_worker = MagicMock()

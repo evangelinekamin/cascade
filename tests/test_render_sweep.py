@@ -146,7 +146,7 @@ WIDGET_FACTORY: dict[str, Callable[[], Widget]] = {
     "FramedInput": lambda: FramedInput("openai"),
     "GutterLabel": lambda: GutterLabel("openai"),
     "GutterSeparator": lambda: GutterSeparator("claude"),
-    "InputFrame": lambda: InputFrame(active_provider="gemini", mode="design"),
+    "InputFrame": lambda: InputFrame(active_provider="gemini", mode="build"),
     "MessageBody": lambda: MessageBody("a paragraph with `code` and **bold**"),
     "MessageMargin": lambda: MessageMargin(model="gpt-5.6-terra", tokens=1200, wall_time="2.1s"),
     "MessageWidget": lambda: MessageWidget("claude", "hello **world** with `code`", tokens=12),
@@ -178,7 +178,7 @@ SCREEN_FACTORY: dict[str, Callable[[], Screen]] = {
         "/solve log",
         ["+ added", "- removed", "@@ hunk @@", "diff --git a b", "[editing] file.py", "plain line"],
     ),
-    "MainScreen": lambda: MainScreen(active_provider="gemini", mode="design"),
+    "MainScreen": lambda: MainScreen(active_provider="gemini", mode="build"),
     "SessionPickerScreen": lambda: SessionPickerScreen([
         {"id": "night-river", "title": "Fix the parser", "provider": "claude",
          "model": "claude-opus-4-8", "message_count": 12,

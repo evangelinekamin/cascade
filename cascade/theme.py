@@ -66,7 +66,7 @@ PROVIDER_ORDER = tuple(PROVIDER_TINT)
 # because the widget layer historically imports them from the theme.
 CASCADE_MODE = "cascade"
 
-# Cascade is a mode, but never one of the four you cycle between: /cascade
+# Cascade is a mode, but never one of the three you cycle between: /cascade
 # toggles into it and while it is on it is the *only* mode, so Shift+Tab still
 # opens the strip and the strip visibly offers one thing. It binds to the plan
 # model because in a run that is the orchestrator -- the participant the user is
@@ -85,11 +85,11 @@ def get_provider_tint(name: str) -> str:
 
 
 def get_default_mode(provider: str) -> str:
-    """Return the first mode bound to *provider*, or design as a fallback."""
+    """Return the first mode bound to *provider*, or build as a fallback."""
     for mode, binding in MODES.items():
         if binding["provider"] == provider:
             return mode
-    return "design"
+    return "build"
 
 
 def get_available_modes(

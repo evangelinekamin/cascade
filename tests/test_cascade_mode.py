@@ -149,14 +149,14 @@ def test_cascade_toggles_on_and_reports_the_roles():
 
 def test_cascade_toggles_back_to_the_previous_mode():
     handler = _handler()
-    handler.app.state.mode = "design"
+    handler.app.state.mode = "build"
 
     handler._cmd_cascade([])
-    assert handler.app.state.mode_before_cascade == "design"
+    assert handler.app.state.mode_before_cascade == "build"
 
     handler._cmd_cascade([])
     assert handler.app.state.cascade_mode is False
-    assert "back to design" in handler._posted[-1]
+    assert "back to build" in handler._posted[-1]
 
 
 def test_the_toggle_takes_no_arguments_and_ignores_any():

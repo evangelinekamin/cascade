@@ -2,18 +2,16 @@
 
 A run needs a model to plan it, models to do the work, and a model to check the
 work. Those are the same three judgements the mode bindings already encode --
-design/plan/build/test exist precisely because plan wants reasoning, build wants
-a good cheap coder, and test wants a second opinion from another family. Giving
-the roles their own configuration table would duplicate that and let the two
-drift, so the roles read the bindings instead. Retune the build model and the
-workers follow.
+plan/build/test exist precisely because plan wants reasoning, build wants a good
+cheap coder, and test wants a second opinion from another family. Giving the
+roles their own configuration table would duplicate that and let the two drift,
+so the roles read the bindings instead. Retune the build model and the workers
+follow.
 
 Recon is deliberately not in that scheme. Which model reads a repository fastest
 and most faithfully is measurable rather than a matter of taste, so Cascade picks
 it centrally (alongside the router, in the orchestration config) and the user
 never has to have an opinion.
-
-Design is not a role. It is a chat mode, and a chat model is not a scout.
 """
 
 from dataclasses import dataclass

@@ -73,7 +73,7 @@ class StatusBar(Static):
         cwd: str = "",
         branch: str = "",
         provider_tokens: dict[str, int] | None = None,
-        mode: str = "design",
+        mode: str = "build",
         provider: str = "kimi",
         model: str = "",
         **kwargs,

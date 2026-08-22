@@ -46,7 +46,6 @@ def test_mode_config_defaults_follow_builtin_mapping():
         config_path = Path(tmpdir) / "config.yaml"
         manager = ConfigManager(str(config_path))
 
-        assert manager.get_mode_provider("design") == "kimi"
         assert manager.get_mode_provider("plan") == "claude"
         assert manager.get_mode_provider("build") == "openrouter"
         assert manager.get_mode_provider("test") == "openrouter"
@@ -58,10 +57,10 @@ def test_get_model_for_respects_mode_override():
         config_path = Path(tmpdir) / "config.yaml"
         manager = ConfigManager(str(config_path))
 
-        manager.data["modes"]["design"]["provider"] = "openrouter"
-        manager.data["modes"]["design"]["model"] = "kwaipilot/kat-coder-pro-v2"
+        manager.data["modes"]["plan"]["provider"] = "openrouter"
+        manager.data["modes"]["plan"]["model"] = "kwaipilot/kat-coder-pro-v2"
 
-        assert manager.get_model_for("openrouter", "design") == "kwaipilot/kat-coder-pro-v2"
+        assert manager.get_model_for("openrouter", "plan") == "kwaipilot/kat-coder-pro-v2"
         assert manager.get_model_for("openrouter", "test") == MODE_BINDINGS["test"]["model"]
 
 
@@ -99,12 +98,48 @@ def test_get_available_modes_uses_configured_mode_providers():
         config_path = Path(tmpdir) / "config.yaml"
         manager = ConfigManager(str(config_path))
 
-        manager.data["modes"]["design"]["provider"] = "openrouter"
         manager.data["modes"]["plan"]["provider"] = "claude"
 
         available = manager.get_available_modes({"openrouter"})
 
-        assert available == ("design", "build", "test")
+        assert available == ("build", "test")
+
+
+def test_leftover_design_keys_still_load():
+    """An older user config keeps a modes.design block and prompts.design_md_path.
+
+    Design was removed; parsing must ignore the leftovers rather than raise, so
+    a config file that predates the removal still opens.
+    """
+    import yaml
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        config_path = Path(tmpdir) / "config.yaml"
+        config_path.write_text(yaml.safe_dump({
+            "defaults": {"provider": "claude"},
+            "modes": {
+                "design": {"provider": "kimi", "model": "kimi-k2.5-thinking"},
+                "plan": {"provider": "claude"},
+            },
+            "prompts": {
+                "use_default_system_prompt": True,
+                "design_md_path": "/tmp/design.md",
+                "include_design_language": True,
+            },
+            "orchestration": {"modes": ["design", "plan", "build", "test"]},
+        }))
+
+        manager = ConfigManager(str(config_path))
+
+        assert manager.get_default_provider() == "claude"
+        assert manager.get_mode_provider("plan") == "claude"
+        assert manager.get_available_modes({"claude"}) == ("plan",)
+        assert manager.get_default_mode_for_provider("claude") == "plan"
+        # An unbound provider resolves to build, never to the removed mode.
+        assert manager.get_default_mode_for_provider("kimi") == "build"
+        # The stale keys survive untouched but drive nothing.
+        assert manager.get_prompt_config()["use_default_system_prompt"] is True
+        assert "design" not in dict(MODE_BINDINGS)
 
 
 def test_env_var_resolution():
@@ -454,7 +489,7 @@ def test_orchestration_defaults_route_through_openrouter():
         cfg = manager.get_orchestration_config()
 
         assert cfg["enabled"] is True
-        assert cfg["modes"] == ["design", "plan", "build", "test"]
+        assert cfg["modes"] == ["plan", "build", "test"]
         assert cfg["router_provider"] == "openrouter"
         assert cfg["router_model"] == ROUTER_MODEL
         assert cfg["recon_provider"] == "openrouter"

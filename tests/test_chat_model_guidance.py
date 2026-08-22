@@ -87,8 +87,8 @@ def test_cli_proxy_provider_gets_no_guidance():
 
 
 def test_missing_providers_attr_does_not_crash():
-    # The design-gating fixture builds a cli_app without providers; the guidance
-    # step must degrade to a no-op rather than raise.
+    # This fixture builds a cli_app without providers; the guidance step must
+    # degrade to a no-op rather than raise.
     tmp = tempfile.mkdtemp()
     manager = ConfigManager(str(Path(tmp) / "config.yaml"))
     cli_app = SimpleNamespace(

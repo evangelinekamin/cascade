@@ -1,7 +1,7 @@
 """Hardening tests for the `misc` group.
 
 Covers:
-- design.md forced ON reaches the /compete lanes (competition.py)
+- the /compete system prompt is the base pipeline plus the caller's extra
 - recon_max_rounds malformed-value fallback matches the default (config.py)
 """
 
@@ -21,74 +21,25 @@ def _make_app(prompt_cfg: dict, base_prompt: str = "BASE PROMPT"):
     return app
 
 
-class TestCompeteDesignLanguage:
-    def test_forced_on_design_reaches_competition_system(self, tmp_path):
-        design = tmp_path / "design.md"
-        design.write_text("USE CALM MAGI TOKENS")
-        app = _make_app(
-            {
-                "include_design_language": True,
-                "design_md_path": str(design),
-            }
-        )
+class TestCompeteSystemPrompt:
+    def test_base_and_extra_only(self, tmp_path, monkeypatch):
+        """No design-language layer survives: a design.md in cwd is ignored."""
+        (tmp_path / "design.md").write_text("SHOULD NOT APPEAR")
+        monkeypatch.chdir(tmp_path)
+        app = _make_app({"use_default_system_prompt": True})
         compete = CompetitionOrchestrator(app, judge_provider="claude")
 
         system = compete._build_competition_system("EXTRA")
 
-        assert system is not None
-        assert "BASE PROMPT" in system
-        assert "USE CALM MAGI TOKENS" in system
-        assert "EXTRA" in system
+        assert system == "BASE PROMPT\n\nEXTRA"
+        assert "SHOULD NOT APPEAR" not in system
 
-    def test_forced_off_design_omitted(self, tmp_path):
-        design = tmp_path / "design.md"
-        design.write_text("SHOULD NOT APPEAR")
-        app = _make_app(
-            {
-                "include_design_language": False,
-                "design_md_path": str(design),
-            }
-        )
+    def test_extra_optional(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        app = _make_app({"use_default_system_prompt": True})
         compete = CompetitionOrchestrator(app, judge_provider="claude")
 
-        system = compete._build_competition_system()
-
-        assert system == "BASE PROMPT"
-
-    def test_auto_gate_scopes_to_design_mode(self, tmp_path):
-        design = tmp_path / "design.md"
-        design.write_text("MODE SCOPED BRIEF")
-        app = _make_app(
-            {
-                "include_design_language": None,
-                "design_md_path": str(design),
-            }
-        )
-        app.state = MagicMock()
-        app.state.mode = "design"
-        compete = CompetitionOrchestrator(app, judge_provider="claude")
-
-        system = compete._build_competition_system()
-
-        assert system is not None
-        assert "MODE SCOPED BRIEF" in system
-
-    def test_auto_gate_omitted_outside_design_mode(self, tmp_path):
-        design = tmp_path / "design.md"
-        design.write_text("MODE SCOPED BRIEF")
-        app = _make_app(
-            {
-                "include_design_language": None,
-                "design_md_path": str(design),
-            }
-        )
-        app.state = MagicMock()
-        app.state.mode = "build"
-        compete = CompetitionOrchestrator(app, judge_provider="claude")
-
-        system = compete._build_competition_system()
-
-        assert system == "BASE PROMPT"
+        assert compete._build_competition_system() == "BASE PROMPT"
 
 
 class TestReconMaxRoundsFallback:

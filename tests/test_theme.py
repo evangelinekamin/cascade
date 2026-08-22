@@ -14,6 +14,7 @@ from cascade.theme import (
     PALETTE,
     PROVIDER_TINT,
     get_available_modes,
+    get_default_mode,
     get_provider_tint,
     theme_variables,
 )
@@ -82,11 +83,31 @@ def test_provider_identity_and_mode_bindings_are_data():
     # which borrows plan's binding rather than naming a model of its own.
     assert MODES[CASCADE_MODE] == MODE_BINDINGS["plan"]
     assert {k: v for k, v in MODES.items() if k != CASCADE_MODE} == MODE_BINDINGS
-    assert set(MODES) == {"design", "plan", "build", "test", CASCADE_MODE}
+    assert set(MODES) == {"plan", "build", "test", CASCADE_MODE}
     assert all({"provider", "model"} == set(m) for m in MODES.values())
     # Cascade is reachable only via /cascade, never by cycling.
     assert CASCADE_MODE not in MODE_CYCLE
     assert get_available_modes({"claude", "openrouter"}) == ("plan", "build", "test")
+
+
+def test_mode_cycle_is_plan_build_test():
+    """Design is gone: the user-facing cycle is exactly three modes."""
+    assert MODE_CYCLE == ("plan", "build", "test")
+    assert "design" not in MODES
+    # Cycling the reduced set still wraps cleanly from the last mode to the first.
+    order = [MODE_CYCLE[(MODE_CYCLE.index("plan") + step) % len(MODE_CYCLE)]
+             for step in range(4)]
+    assert order == ["plan", "build", "test", "plan"]
+    # A session with only one mode's provider still offers that mode, and one
+    # with none falls back to the whole cycle rather than an empty strip.
+    assert get_available_modes({"claude"}) == ("plan",)
+    assert get_available_modes(set()) == MODE_CYCLE
+
+
+def test_default_mode_falls_back_to_build_for_an_unbound_provider():
+    """kimi lost its binding with design; resolution must not name a dead mode."""
+    assert get_default_mode("claude") == "plan"
+    assert get_default_mode("kimi") == "build"
 
 
 def test_ledger_breakpoints_and_single_cell_glyphs():

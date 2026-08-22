@@ -185,11 +185,7 @@ class ConfigManager:
             },
             "modes": _DEFAULT_MODE_CONFIG,
             "prompts": {
-                # include_design_language is intentionally omitted: absent means
-                # "auto", which scopes design.md to design mode. Set it to true
-                # or false to force the design language on or off in every mode.
                 "use_default_system_prompt": True,
-                "design_md_path": "",
             },
             "memory": {
                 # How much cross-provider context to carry between model switches.
@@ -256,7 +252,7 @@ class ConfigManager:
                 # read-only reconnaissance, focused solve, sequential pipeline,
                 # or safe fanout. Slash commands remain useful as debug controls.
                 "enabled": True,
-                "modes": ["design", "plan", "build", "test"],
+                "modes": ["plan", "build", "test"],
                 "router_provider": "openrouter",
                 "router_model": ROUTER_MODEL,
                 "recon_provider": "openrouter",
@@ -479,7 +475,7 @@ class ConfigManager:
         for mode_name, mode_cfg in MODES.items():
             if mode_cfg.get("provider") == provider_name:
                 return mode_name
-        return "design"
+        return "build"
 
     def get_available_modes(self, configured_providers: Collection[str] | None = None) -> tuple[str, ...]:
         """Return modes whose configured provider exists in this session."""
@@ -500,13 +496,11 @@ class ConfigManager:
     def get_prompt_config(self) -> Dict[str, Any]:
         """Get prompt system configuration.
 
-        include_design_language is deliberately left out of the defaults so its
-        absence is distinguishable from an explicit true/false: callers read a
-        missing key as "auto" (design.md scoped to design mode).
+        Unknown keys carried by an older user config are merged through
+        untouched rather than rejected, so a stale file still loads.
         """
         defaults = {
             "use_default_system_prompt": True,
-            "design_md_path": "",
         }
         config = self.data.get("prompts", {})
         return {**defaults, **config} if config else defaults
@@ -622,7 +616,7 @@ class ConfigManager:
         defaults: Dict[str, Any] = {
             "enabled": True,
             "local_router": True,
-            "modes": ["design", "plan", "build", "test"],
+            "modes": ["plan", "build", "test"],
             "router_provider": "openrouter",
             "router_model": ROUTER_MODEL,
             "recon_provider": "openrouter",

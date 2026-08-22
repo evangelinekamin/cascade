@@ -109,7 +109,7 @@ class MainScreen(Screen):
     def __init__(
         self,
         active_provider: str = "kimi",
-        mode: str = "design",
+        mode: str = "build",
         providers: dict | None = None,
         **kwargs,
     ) -> None:
@@ -593,7 +593,7 @@ class MainScreen(Screen):
         """
         pipeline = cli_app.prompt_pipeline
         from ..prompts.layers import PRIORITY_MODE, PRIORITY_REPL_CONTEXT
-        from ..prompts.default import get_mode_directive, design_language_section
+        from ..prompts.default import get_mode_directive
 
         # Ground the model in its working directory: without this it has no idea
         # what folder Cascade launched in, so it guesses paths and asks where it
@@ -622,18 +622,6 @@ class MainScreen(Screen):
         directive = get_mode_directive(self._mode)
         if directive:
             pipeline = pipeline.add_layer("mode_directive", directive, PRIORITY_MODE)
-
-        # Design language rides only where relevant (design mode, or forced by
-        # config), scoped to the ACTIVE mode -- not baked into the base prompt,
-        # where it would bias plan/build/test on every request.
-        prompt_cfg = cli_app.config.get_prompt_config()
-        design = design_language_section(
-            prompt_cfg.get("include_design_language"),
-            self._mode,
-            prompt_cfg.get("design_md_path") or None,
-        )
-        if design:
-            pipeline = pipeline.add_layer("design_language", design, PRIORITY_MODE)
 
         if cli_app.context_builder.source_count > 0:
             upload_ctx = cli_app.context_builder.build()

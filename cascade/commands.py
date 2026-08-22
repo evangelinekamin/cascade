@@ -92,7 +92,7 @@ COMMANDS: tuple[CommandDef, ...] = (
     CommandDef("fast", "/fast", "Toggle fast model for current provider"),
     CommandDef("ultrafast", "/ultrafast", "Switch to the ultrafast model (step-3.7-flash via openrouter)"),
     CommandDef("model", "/model <provider|reset>", "Switch active provider"),
-    CommandDef("mode", "/mode <name>", "Switch mode (design, plan, build, test)"),
+    CommandDef("mode", "/mode <name>", "Switch mode (plan, build, test)"),
     CommandDef("mode-provider", "/mode-provider <mode> <provider>", "Assign a provider to a mode"),
     CommandDef("mode-model", "/mode-model <mode> <model|reset>", "Set or clear a mode-specific model"),
     CommandDef("providers", "/providers", "List available providers"),
@@ -544,7 +544,7 @@ class CommandHandler:
         for mode_name, mode_cfg in MODES.items():
             if mode_cfg.get("provider") == provider:
                 return mode_name
-        return "design"
+        return "build"
 
     @staticmethod
     def _mode_provider(cli_app, mode_name: str) -> str:

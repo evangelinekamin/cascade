@@ -74,12 +74,6 @@ def test_recon_is_cascades_pick_not_a_mode(config):
     assert RECON not in ROLE_MODES
 
 
-def test_design_is_not_a_cascade_role(config):
-    """Design stays a chat mode; it was never a scouting model."""
-    assert "design" not in ROLE_MODES.values()
-    assert all(r.source != "mode:design" for r in resolve_roles(config).values())
-
-
 def test_the_orchestrator_plans_and_the_verifier_differs_from_the_worker(config):
     """Verification by the model that wrote the code is not verification."""
     roles = resolve_roles(config)

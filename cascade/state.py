@@ -109,7 +109,7 @@ class CascadeState:
         self.session_id: str = generate_word_id()
         self.start_time: float = time.monotonic()
         self.active_provider: str = "kimi"
-        self.mode: str = "design"
+        self.mode: str = "build"
         self.messages: List[ChatMessage] = []
         self.total_tokens: int = 0
         self.total_cost: float = 0.0

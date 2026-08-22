@@ -250,11 +250,11 @@ class InputFrame(Widget):
     """
 
     active_provider: reactive[str] = reactive("kimi")
-    mode: reactive[str] = reactive("design")
+    mode: reactive[str] = reactive("build")
     def __init__(
         self,
         active_provider: str = "kimi",
-        mode: str = "design",
+        mode: str = "build",
         providers: dict | None = None,
         **kwargs,
     ) -> None:
@@ -546,7 +546,7 @@ class ModeSwitcher(Static):
 
     def __init__(
         self,
-        mode: str = "design",
+        mode: str = "build",
         providers: dict | None = None,
         **kwargs,
     ) -> None:

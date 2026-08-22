@@ -1,15 +1,8 @@
 """Tests for the prompt system: default prompt and pipeline layers."""
 
-import os
-import tempfile
-from pathlib import Path
-
 import pytest
 
-from cascade.prompts.default import (
-    build_default_prompt,
-    _find_design_md,
-)
+from cascade.prompts.default import build_default_prompt
 from cascade.prompts.layers import (
     PromptLayer,
     PromptPipeline,
@@ -23,7 +16,7 @@ class TestDefaultPrompt:
     """Tests for the default system prompt builder."""
 
     def test_identity_present(self):
-        prompt = build_default_prompt(include_design_language=False)
+        prompt = build_default_prompt()
         assert "Cascade" in prompt
         assert "elegant solution" in prompt
         # The aspirational mark is deliberate, and kept deliberately: it states
@@ -32,19 +25,19 @@ class TestDefaultPrompt:
         assert "capable and trusted" in prompt
 
     def test_quality_gates_present(self):
-        prompt = build_default_prompt(include_design_language=False)
+        prompt = build_default_prompt()
         assert "established architecture" in prompt
         assert "requested outcome" in prompt
         assert "hardcoded secrets" in prompt
 
     def test_workflow_present(self):
-        prompt = build_default_prompt(include_design_language=False)
+        prompt = build_default_prompt()
         assert "definition of done" in prompt
         assert "genuinely independent" in prompt
         assert "Verify the actual result" in prompt
 
     def test_tool_use_section(self):
-        prompt = build_default_prompt(include_design_language=False)
+        prompt = build_default_prompt()
         assert "repeat the same failed action" in prompt.lower()
         assert "never fabricate output" in prompt.lower()
         # The honesty rule was stated in three sections; it now lives here only.
@@ -53,7 +46,7 @@ class TestDefaultPrompt:
     def test_output_style_directive_present(self):
         # The one thing the prompt never said: how to write BACK. Without it a
         # model falls back to its chat register and pads the terminal.
-        prompt = build_default_prompt(include_design_language=False)
+        prompt = build_default_prompt()
         assert "Output style" in prompt
         assert "No preamble" in prompt
         assert "Cut hedges" in prompt
@@ -61,72 +54,37 @@ class TestDefaultPrompt:
         assert "Match the depth the request" in prompt
 
     def test_conventions_present(self):
-        prompt = build_default_prompt(include_design_language=False)
+        prompt = build_default_prompt()
         assert "do not commit" in prompt.lower()
         assert "emojis" in prompt.lower()
 
     def test_grounded_handoff_present(self):
-        prompt = build_default_prompt(include_design_language=False)
+        prompt = build_default_prompt()
         assert "remaining risk" in prompt
         assert "do not invent busywork" in prompt
 
     def test_current_date_injected(self):
-        prompt = build_default_prompt(
-            include_design_language=False,
-            current_date="2026-02-27",
-        )
+        prompt = build_default_prompt(current_date="2026-02-27")
         assert "2026-02-27" in prompt
 
     def test_custom_date_override(self):
-        prompt = build_default_prompt(
-            include_design_language=False,
-            current_date="1999-12-31",
-        )
+        prompt = build_default_prompt(current_date="1999-12-31")
         assert "1999-12-31" in prompt
 
-    def test_design_language_from_file(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            design_path = Path(tmpdir) / "design.md"
-            design_path.write_text("Swiss Design rules apply here.")
-            prompt = build_default_prompt(
-                include_design_language=True,
-                design_md_path=str(design_path),
-            )
-            assert "Swiss Design rules" in prompt
-
-    def test_design_language_missing_explicit_falls_back(self, tmp_path, monkeypatch):
-        """When explicit path is missing, cwd fallback still runs."""
+    def test_no_design_language_section(self, tmp_path, monkeypatch):
+        """The design.md injection is gone: the prompt never carries one."""
+        (tmp_path / "design.md").write_text("Swiss Design rules apply here.")
         monkeypatch.chdir(tmp_path)
-        prompt = build_default_prompt(
-            include_design_language=True,
-            design_md_path="/nonexistent/design.md",
-        )
-        # No design.md in tmp_path, so no design language section
+        prompt = build_default_prompt()
         assert "Design Language:" not in prompt
+        assert "Swiss Design rules" not in prompt
 
+    def test_takes_only_a_date(self):
+        """No design parameters survive on the signature."""
+        import inspect
 
-class TestFindDesignMd:
-    """Tests for design.md discovery."""
-
-    def test_explicit_path(self):
-        with tempfile.NamedTemporaryFile(suffix=".md", mode="w", delete=False) as f:
-            f.write("test design content")
-            f.flush()
-            result = _find_design_md(explicit_path=f.name)
-            assert result == "test design content"
-            os.unlink(f.name)
-
-    def test_explicit_path_missing(self, tmp_path, monkeypatch):
-        monkeypatch.chdir(tmp_path)
-        result = _find_design_md(explicit_path="/nonexistent/path.md")
-        assert result is None
-
-    def test_search_dirs(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            design_path = Path(tmpdir) / "design.md"
-            design_path.write_text("found via search")
-            result = _find_design_md(search_dirs=[tmpdir])
-            assert result == "found via search"
+        params = inspect.signature(build_default_prompt).parameters
+        assert list(params) == ["current_date"]
 
 
 class TestPromptLayer:

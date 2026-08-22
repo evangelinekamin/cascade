@@ -18,7 +18,7 @@ This puts a `cascade` command on your PATH. Requires Python 3.10+.
 cascade
 ```
 
-`Shift+Tab` cycles modes (design / plan / build / test), each bound to a
+`Shift+Tab` cycles modes (plan / build / test), each bound to a
 provider. Ordinary prompts are automatically classified in every mode:
 
 - conversation stays on the selected chat model;
@@ -96,7 +96,7 @@ Automatic routing can be tuned or disabled in `~/.config/cascade/config.yaml`:
 ```yaml
 orchestration:
   enabled: true
-  modes: [design, plan, build, test]
+  modes: [plan, build, test]
   router_provider: openrouter
   router_model: openai/gpt-5.6-luna-pro
   recon_provider: openrouter

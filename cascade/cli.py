@@ -286,11 +286,9 @@ class CascadeCore:
         pipeline = PromptPipeline()
 
         if prompt_config.get("use_default_system_prompt", True):
-            # The base pipeline is mode-agnostic: design.md is mode-specific
-            # content and is injected per-request against the ACTIVE mode by the
-            # TUI assembler (a static default mode here would ride every request
-            # regardless of a later Shift+Tab).
-            default_prompt = build_default_prompt(include_design_language=False)
+            # The base pipeline is mode-agnostic: the mode directive is injected
+            # per-request against the ACTIVE mode by the TUI assembler.
+            default_prompt = build_default_prompt()
             pipeline = pipeline.add_layer("default", default_prompt, PRIORITY_DEFAULT)
 
         if self.project.found:
@@ -923,7 +921,7 @@ def setup():
 @click.option("--provider", "-p", help="Provider to use for implementation.")
 @click.option(
     "--mode",
-    type=click.Choice(["design", "plan", "build", "test"]),
+    type=click.Choice(["plan", "build", "test"]),
     default="build",
     show_default=True,
 )
@@ -963,7 +961,7 @@ def doctor(as_json, refresh):
 @click.option("--provider", "-p", default="", help="Provider under evaluation.")
 @click.option(
     "--mode",
-    type=click.Choice(["design", "plan", "build", "test"]),
+    type=click.Choice(["plan", "build", "test"]),
     default="build",
     show_default=True,
 )
