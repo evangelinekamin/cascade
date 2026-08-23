@@ -17,6 +17,12 @@ from textual.screen import Screen
 from textual.app import ComposeResult
 from textual.widgets import Static
 
+from ..context.cost_source import (
+    ESTIMATED,
+    REPORTED,
+    UNKNOWN as UNKNOWN_SOURCE,
+    estimated_part as _estimated_part,
+)
 from ..episodes import generate_episode
 from ..stream_coalesce import (
     STREAM_BATCH_INTERVAL_SECONDS,
@@ -896,7 +902,9 @@ class MainScreen(Screen):
                 decision = select_workflow(cli_app, prompt, self._mode)
             run.checkpoint()
             run.add_tokens(decision.input_tokens, decision.output_tokens)
-            run.add_cost(decision.cost)
+            # The router's cost is `usage.cost or 0.0`: non-zero only when the
+            # routing provider reported one.
+            run.add_cost(decision.cost, REPORTED)
             self._last_route_decision = decision
             run.annotate(
                 route=decision.workflow.value,
@@ -1038,7 +1046,7 @@ class MainScreen(Screen):
         context: str = "",
     ) -> None:
         """Plan and execute one cascade run, streaming its events to the panel."""
-        from ..context.pricing import estimate_cost
+        from ..context.pricing import priced_cost
         from ..swarm.auto import _lane_provider
         from ..swarm.cascade_run import run_cascade
         from ..swarm.events import RunPhase, transcript_lines
@@ -1114,10 +1122,13 @@ class MainScreen(Screen):
             recon_usage = getattr(recon_provider, "last_usage", None)
             recon_in = getattr(recon_usage, "prompt_total", 0) or 0
             recon_out = getattr(recon_usage, "output", 0) or 0
-            recon_cost = (
-                estimate_cost(roles[RECON].provider, roles[RECON].model, recon_usage)
-                if isinstance(recon_usage, Usage) else None
-            ) or 0.0
+            recon_cache_read = getattr(recon_usage, "cache_read", 0) or 0
+            recon_cache_write = getattr(recon_usage, "cache_write", 0) or 0
+            recon_cost, recon_source = (
+                priced_cost(roles[RECON].provider, roles[RECON].model, recon_usage)
+                if isinstance(recon_usage, Usage) else (None, UNKNOWN_SOURCE)
+            )
+            recon_cost = recon_cost or 0.0
             briefing = report.as_briefing()
             planning_context = (
                 f"{context}\n\n{briefing}" if context and briefing
@@ -1171,17 +1182,22 @@ class MainScreen(Screen):
                 # Price it from the rate table on the orchestrator MODEL instead
                 # (mirrors the chat path). Recon is folded in too: it ran even on
                 # a turn that only talked.
-                plan_cost = (
-                    estimate_cost(
+                plan_cost, plan_source = (
+                    priced_cost(
                         roles[ORCHESTRATOR].provider, roles[ORCHESTRATOR].model, usage,
                     )
-                    if isinstance(usage, Usage) else None
-                ) or 0.0
+                    if isinstance(usage, Usage) else (None, UNKNOWN_SOURCE)
+                )
+                plan_cost = plan_cost or 0.0
                 live_run.finish(
                     RunOutcome.SUCCEEDED,
                     input_tokens=recon_in + plan_in,
                     output_tokens=recon_out + plan_out,
+                    cache_read=recon_cache_read + (getattr(usage, "cache_read", 0) or 0),
+                    cache_write=recon_cache_write + (getattr(usage, "cache_write", 0) or 0),
                     cost=recon_cost + plan_cost,
+                    cost_estimated=_estimated_part(recon_cost, recon_source)
+                    + _estimated_part(plan_cost, plan_source),
                 )
                 self._emit_for_run(
                     run, self._on_stream_done, provider_name, reply,
@@ -1258,17 +1274,27 @@ class MainScreen(Screen):
             plan_usage = getattr(orchestrator, "last_usage", None)
             plan_in = getattr(plan_usage, "prompt_total", 0) or 0
             plan_out = getattr(plan_usage, "output", 0) or 0
-            plan_cost = (
-                estimate_cost(
+            plan_cost, plan_source = (
+                priced_cost(
                     roles[ORCHESTRATOR].provider, roles[ORCHESTRATOR].model, plan_usage,
                 )
-                if isinstance(plan_usage, Usage) else None
-            ) or 0.0
+                if isinstance(plan_usage, Usage) else (None, UNKNOWN_SOURCE)
+            )
+            plan_cost = plan_cost or 0.0
+            plan_cache_read = getattr(plan_usage, "cache_read", 0) or 0
+            plan_cache_write = getattr(plan_usage, "cache_write", 0) or 0
             live_run.finish(
                 result.outcome,
                 input_tokens=(spend.input_tokens if spend else 0) + recon_in + plan_in,
                 output_tokens=(spend.output_tokens if spend else 0) + recon_out + plan_out,
+                cache_read=(spend.cache_read if spend else 0)
+                + recon_cache_read + plan_cache_read,
+                cache_write=(spend.cache_write if spend else 0)
+                + recon_cache_write + plan_cache_write,
                 cost=(spend.cost if spend else 0.0) + recon_cost + plan_cost,
+                cost_estimated=(spend.estimated_cost if spend else 0.0)
+                + _estimated_part(recon_cost, recon_source)
+                + _estimated_part(plan_cost, plan_source),
             )
             # Orchestration ran in lane clones, so the base provider's context
             # anchor is stale for this turn. Unknown is the honest display.
@@ -1496,8 +1522,12 @@ class MainScreen(Screen):
 
             # Generate episode for this interaction
             usage = prov.last_usage or Usage()
-            live_run.add_tokens(usage.prompt_total, usage.output)
-            live_run.add_cost(usage.cost or 0.0)
+            live_run.add_tokens(
+                usage.prompt_total, usage.output,
+                usage.cache_read, usage.cache_write,
+            )
+            # Non-zero only where the provider reported a cost of its own.
+            live_run.add_cost(usage.cost or 0.0, REPORTED)
             total_tokens = usage.total
             episode = generate_episode(
                 user_content=prompt,
@@ -1517,13 +1547,13 @@ class MainScreen(Screen):
 
             self._emit_for_run(run, self.app.state.set_context_anchor, prov.last_round_usage)
             live_run.finish(RunOutcome.SUCCEEDED)
-            from ..context.pricing import estimate_cost
+            from ..context.pricing import priced_cost
 
             # A latency fallback ran this on a different, paid provider.
             served = getattr(prov, "last_served_by", None)
             billed_provider = served[0] if served else provider_name
             billed_model = (served[1] if served else None) or prov.config.model
-            turn_cost = estimate_cost(billed_provider, billed_model, usage)
+            turn_cost, cost_source = priced_cost(billed_provider, billed_model, usage)
             self._emit_for_run(
                 run,
                 self._on_stream_done,
@@ -1534,6 +1564,7 @@ class MainScreen(Screen):
                 (),
                 ((billed_provider, float(turn_cost or 0.0)),),
                 usage,
+                cost_source,
                 terminal=True,
             )
 
@@ -1549,13 +1580,19 @@ class MainScreen(Screen):
 
         except RunCancelled as exc:
             usage = prov.last_usage or Usage()
-            live_run.add_tokens(usage.prompt_total, usage.output)
-            live_run.add_cost(usage.cost or 0.0)
+            live_run.add_tokens(
+                usage.prompt_total, usage.output,
+                usage.cache_read, usage.cache_write,
+            )
+            live_run.add_cost(usage.cost or 0.0, REPORTED)
             live_run.finish(RunOutcome.CANCELLED, error=str(exc))
         except Exception as e:
             usage = prov.last_usage or Usage()
-            live_run.add_tokens(usage.prompt_total, usage.output)
-            live_run.add_cost(usage.cost or 0.0)
+            live_run.add_tokens(
+                usage.prompt_total, usage.output,
+                usage.cache_read, usage.cache_write,
+            )
+            live_run.add_cost(usage.cost or 0.0, REPORTED)
             live_run.finish(RunOutcome.FAILED, error=str(e))
             cli_app.hook_runner.emit(
                 HookEvent.ON_ERROR,
@@ -1677,8 +1714,12 @@ class MainScreen(Screen):
 
             # Generate episode with tool call data
             usage = prov.last_usage or Usage()
-            live_run.add_tokens(usage.prompt_total, usage.output)
-            live_run.add_cost(usage.cost or 0.0)
+            live_run.add_tokens(
+                usage.prompt_total, usage.output,
+                usage.cache_read, usage.cache_write,
+            )
+            # Non-zero only where the provider reported a cost of its own.
+            live_run.add_cost(usage.cost or 0.0, REPORTED)
             total_tokens = usage.total
             episode = generate_episode(
                 user_content=prompt,
@@ -1720,8 +1761,11 @@ class MainScreen(Screen):
 
         except RunCancelled as exc:
             usage = prov.last_usage or Usage()
-            live_run.add_tokens(usage.prompt_total, usage.output)
-            live_run.add_cost(usage.cost or 0.0)
+            live_run.add_tokens(
+                usage.prompt_total, usage.output,
+                usage.cache_read, usage.cache_write,
+            )
+            live_run.add_cost(usage.cost or 0.0, REPORTED)
             live_run.finish(RunOutcome.CANCELLED, error=str(exc))
             self._emit_for_run(
                 run, self._record_partial_turn,
@@ -1729,8 +1773,11 @@ class MainScreen(Screen):
             )
         except Exception as e:
             usage = prov.last_usage or Usage()
-            live_run.add_tokens(usage.prompt_total, usage.output)
-            live_run.add_cost(usage.cost or 0.0)
+            live_run.add_tokens(
+                usage.prompt_total, usage.output,
+                usage.cache_read, usage.cache_write,
+            )
+            live_run.add_cost(usage.cost or 0.0, REPORTED)
             live_run.finish(RunOutcome.FAILED, error=str(e))
             # An interrupted turn still did real work -- reads, edits, commands
             # that already touched the filesystem. Recording it keeps history
@@ -2116,16 +2163,17 @@ class MainScreen(Screen):
             cache_write=usage.cache_write if usage else 0,
         )
         if usage is not None:
-            from ..context.pricing import estimate_cost
+            from ..context.pricing import priced_cost
 
             # Credit the endpoint that actually served the turn: a latency
             # fallback runs on a PAID provider, and crediting it to the free
-            # self-hosted lane would report $0.00 for real spend.
+            # self-hosted lane would report $0.00 for real spend. The source
+            # rides along so the receipt can mark a rate-table figure as one.
             billed_provider, billed_model = self._effective_provider(provider)
-            turn_cost = estimate_cost(billed_provider, billed_model, usage)
+            turn_cost, cost_source = priced_cost(billed_provider, billed_model, usage)
             if turn_cost:
                 self.app.state.update_cost(
-                    billed_provider, turn_cost, billed_model,
+                    billed_provider, turn_cost, billed_model, cost_source,
                 )
         if turn_id:
             # The row and its parts are already on disk; just close it out.
@@ -2176,6 +2224,7 @@ class MainScreen(Screen):
         token_breakdown: "tuple[tuple[str, int, int], ...]" = (),
         cost_breakdown: "tuple[tuple[str, float], ...]" = (),
         usage: "Usage | None" = None,
+        cost_source: str = ESTIMATED,
     ) -> None:
         """Called when streaming is complete.
 
@@ -2184,6 +2233,10 @@ class MainScreen(Screen):
         provider its own tokens instead of lumping the whole turn under the
         active provider. The flat totals are still used for the single-provider
         message record.
+
+        ``cost_source`` says where the figures in ``cost_breakdown`` came from.
+        It defaults to ``estimated`` so a caller that says nothing is never
+        recorded as having produced a receipt.
         """
         self._stop_activity_poll()
 
@@ -2227,7 +2280,7 @@ class MainScreen(Screen):
             )
         for label, cost in cost_breakdown:
             model = self._current_model() if label == provider else ""
-            self.app.state.update_cost(label, cost, model)
+            self.app.state.update_cost(label, cost, model, cost_source)
         self.app.record_message(provider, full_text, token_count=total)
 
         # Update status bar

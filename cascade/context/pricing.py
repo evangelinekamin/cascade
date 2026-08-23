@@ -20,6 +20,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ..providers.usage import Usage
+# The provenance vocabulary lives in a dependency-free leaf module so the run
+# ledger can label a figure without importing this table; re-exported here so
+# a caller that prices something also gets the words for what it got.
+from .cost_source import (  # noqa: F401
+    ESTIMATED,
+    FREE,
+    REPORTED,
+    UNKNOWN,
+    CostSource,
+    format_ledger_cost,
+    is_measured,
+    merge_cost_source,
+    total_cost_source,
+)
 
 
 @dataclass(frozen=True)
@@ -105,8 +119,8 @@ def rate_for(model: str) -> Rate | None:
     return None
 
 
-def estimate_cost(provider: str, model: str, usage: Usage) -> float | None:
-    """Estimated USD for *usage*.
+def priced_cost(provider: str, model: str, usage: Usage) -> tuple[float | None, str]:
+    """USD for *usage* AND where that figure came from.
 
     A self-hosted/keyless lane is free, full stop -- checked first so a cost
     field that rode along on an OpenAI-compatible response (some inference
@@ -114,13 +128,24 @@ def estimate_cost(provider: str, model: str, usage: Usage) -> float | None:
     billed. Otherwise a provider-reported cost is authoritative and returned
     as-is. Failing both, the rate table prices the four token kinds
     separately; None means the model's price is unknown (never guess).
+
+    The source is the half that makes the number honest downstream: only
+    ``reported`` and ``free`` are measurements, and everything else must be
+    displayed as the arithmetic it is.
     """
     if provider in FREE_PROVIDERS:
-        return 0.0
+        return 0.0, FREE
     if usage.cost is not None:
-        return float(usage.cost)
+        return float(usage.cost), REPORTED
     rate = rate_for(model)
-    return rate.cost(usage) if rate is not None else None
+    if rate is None:
+        return None, UNKNOWN
+    return rate.cost(usage), ESTIMATED
+
+
+def estimate_cost(provider: str, model: str, usage: Usage) -> float | None:
+    """The figure alone, for callers that do not carry provenance."""
+    return priced_cost(provider, model, usage)[0]
 
 
 def full_price_cost(provider: str, model: str, usage: Usage) -> float | None:

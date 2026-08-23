@@ -15,6 +15,8 @@ planner does know is how big the job is, and that is exactly what a tier says.
 import threading
 from dataclasses import dataclass, field
 
+from ..context.cost_source import ESTIMATED, estimated_part
+
 
 @dataclass(frozen=True)
 class Budget:
@@ -84,17 +86,36 @@ class Spend:
 
     budget: Budget
     cost: float = 0.0
+    # The share of ``cost`` priced from the rate table rather than reported by a
+    # provider. A run whose total is part arithmetic must be able to say so.
+    estimated_cost: float = 0.0
     input_tokens: int = 0
     output_tokens: int = 0
+    # Cached prompt tokens WITHIN input_tokens, kept split because they bill at
+    # a fraction of fresh input and are most of the volume on a warm chain.
+    cache_read: int = 0
+    cache_write: int = 0
     _lock: threading.Lock = field(
         default_factory=threading.Lock, repr=False, compare=False,
     )
 
-    def credit(self, cost: float = 0.0, input_tokens: int = 0, output_tokens: int = 0) -> None:
+    def credit(
+        self,
+        cost: float = 0.0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        *,
+        cost_source: str = ESTIMATED,
+        cache_read: int = 0,
+        cache_write: int = 0,
+    ) -> None:
         with self._lock:
             self.cost += max(0.0, cost)
+            self.estimated_cost += estimated_part(max(0.0, cost), cost_source)
             self.input_tokens += max(0, input_tokens)
             self.output_tokens += max(0, output_tokens)
+            self.cache_read += max(0, cache_read)
+            self.cache_write += max(0, cache_write)
 
     @property
     def exhausted(self) -> bool:

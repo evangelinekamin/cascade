@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .context.cost_source import format_ledger_cost
 from .theme import MODES, PALETTE, PROVIDER_TINT
 
 if TYPE_CHECKING:
@@ -1597,10 +1598,16 @@ class CommandHandler:
                 runs = []
             if runs:
                 run = runs[0]
+                # Cache reads are most of the volume on a warm chain and bill
+                # at a fraction of fresh input, so the split is shown, not
+                # folded away. An estimated cost is marked as one.
+                cached = int(run.get("cache_read") or 0)
+                cache_note = f" ({cached:,} cached)" if cached else ""
                 lines.append(
                     f"  last run: {run['status']} · {run['workflow']}"
                     f" · {run['input_tokens'] + run['output_tokens']:,} tok"
-                    f" · cost {float(run['cost']):.6f}"
+                    f"{cache_note}"
+                    f" · cost {format_ledger_cost(run['cost'], run.get('cost_estimated', 0.0))}"
                 )
                 if run.get("worktree_path"):
                     lines.append(f"    worktree: {run['worktree_path']}")

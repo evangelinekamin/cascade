@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
+from ..context.cost_source import ESTIMATED
 from .budget import Budget, Spend, budget_for
 from .dag import CascadeTask, Plan
 from .events import (
@@ -202,7 +203,10 @@ def run_cascade(
                 "verify_total": verify[1],
                 "input_tokens": spend.input_tokens if spend else 0,
                 "output_tokens": spend.output_tokens if spend else 0,
+                "cache_read": spend.cache_read if spend else 0,
+                "cache_write": spend.cache_write if spend else 0,
                 "cost": spend.cost if spend else 0.0,
+                "cost_estimated": spend.estimated_cost if spend else 0.0,
             },
         )
         return CascadeResult(
@@ -458,8 +462,14 @@ def run_cascade(
                         task_id=task.id, action=(detail or stage or "").strip()[:80],
                     ))
 
-                def credit_tokens(input_tokens: int, output_tokens: int) -> None:
-                    spend.credit(input_tokens=input_tokens, output_tokens=output_tokens)
+                def credit_tokens(
+                    input_tokens: int, output_tokens: int,
+                    cache_read: int = 0, cache_write: int = 0,
+                ) -> None:
+                    spend.credit(
+                        input_tokens=input_tokens, output_tokens=output_tokens,
+                        cache_read=cache_read, cache_write=cache_write,
+                    )
 
                 try:
                     result, models_used, _providers, *_rest = run_verified_task(
@@ -478,7 +488,9 @@ def run_cascade(
                         timeout=timeout,
                         on_progress=progress,
                         on_tokens=credit_tokens,
-                        on_cost=lambda amount: spend.credit(cost=amount),
+                        on_cost=lambda amount, source=ESTIMATED: spend.credit(
+                            cost=amount, cost_source=source,
+                        ),
                         cancel_token=cancel_token,
                         context=context,
                     )

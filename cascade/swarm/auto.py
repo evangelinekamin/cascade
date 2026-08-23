@@ -19,6 +19,7 @@ from typing import Callable, Optional
 
 from .fanout import run_fanout
 from .lifecycle import CancellationToken, RunCancelled, RunContext, TaskStatus
+from ..context.cost_source import REPORTED
 from ..providers.usage import Usage
 from .outcome import RunOutcome
 from .pipeline import run_pipeline
@@ -865,7 +866,8 @@ def _execute_auto_impl(
             usage = provider.last_usage or Usage()
             execution_cost = usage.cost or 0.0
             if run_context is not None:
-                run_context.add_cost(execution_cost)
+                # Non-zero only when the provider reported a cost of its own.
+                run_context.add_cost(execution_cost, REPORTED)
             outcome = RunOutcome.SUCCEEDED if response.strip() else RunOutcome.FAILED
             body = response.strip() or "Recon produced no response."
             text = _route_header(decision) + f"\nRecon {outcome.value.upper()} on {provider_name}\n\n{body}"

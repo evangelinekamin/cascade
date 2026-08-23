@@ -22,6 +22,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
+from ..context.cost_source import ESTIMATED, estimated_part
 from .outcome import RunOutcome
 
 
@@ -245,7 +246,10 @@ class RunLedger:
                     worktree_path   TEXT NOT NULL DEFAULT '',
                     input_tokens    INTEGER NOT NULL DEFAULT 0,
                     output_tokens   INTEGER NOT NULL DEFAULT 0,
+                    cache_read      INTEGER NOT NULL DEFAULT 0,
+                    cache_write     INTEGER NOT NULL DEFAULT 0,
                     cost            REAL NOT NULL DEFAULT 0,
+                    cost_estimated  REAL NOT NULL DEFAULT 0,
                     error           TEXT NOT NULL DEFAULT '',
                     metadata        TEXT NOT NULL DEFAULT '{}'
                 );
@@ -291,6 +295,18 @@ class RunLedger:
                     "ALTER TABLE orchestration_runs "
                     "ADD COLUMN cost REAL NOT NULL DEFAULT 0"
                 )
+            # Cache reads are ~96% of the token volume on a cached chain and the
+            # only figure that predicts the bill; ``cost_estimated`` is the share
+            # of ``cost`` that came from the rate table rather than a provider.
+            for column, ddl in (
+                ("cache_read", "cache_read INTEGER NOT NULL DEFAULT 0"),
+                ("cache_write", "cache_write INTEGER NOT NULL DEFAULT 0"),
+                ("cost_estimated", "cost_estimated REAL NOT NULL DEFAULT 0"),
+            ):
+                if column not in columns:
+                    self._conn.execute(
+                        f"ALTER TABLE orchestration_runs ADD COLUMN {ddl}"
+                    )
             self._conn.commit()
 
     def create_run(
@@ -340,7 +356,10 @@ class RunLedger:
             "worktree_path",
             "input_tokens",
             "output_tokens",
+            "cache_read",
+            "cache_write",
             "cost",
+            "cost_estimated",
             "error",
             "metadata",
         }
@@ -449,29 +468,55 @@ class RunLedger:
             )
             self._conn.commit()
 
-    def add_tokens(self, run_id: str, input_tokens: int, output_tokens: int) -> None:
+    def add_tokens(
+        self,
+        run_id: str,
+        input_tokens: int,
+        output_tokens: int,
+        cache_read: int = 0,
+        cache_write: int = 0,
+    ) -> None:
+        """Credit a round's tokens, keeping the cache split intact.
+
+        ``input_tokens`` is the whole prompt side; the cache figures are the
+        cached portions within it, recorded separately because a total that
+        does not split them is wrong by an order of magnitude in money terms.
+        """
         with self._lock:
             self._conn.execute(
                 """
                 UPDATE orchestration_runs
                 SET input_tokens = input_tokens + ?,
                     output_tokens = output_tokens + ?,
+                    cache_read = cache_read + ?,
+                    cache_write = cache_write + ?,
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (input_tokens, output_tokens, _now(), run_id),
+                (
+                    input_tokens, output_tokens, int(cache_read), int(cache_write),
+                    _now(), run_id,
+                ),
             )
             self._conn.commit()
 
-    def add_cost(self, run_id: str, cost: float) -> None:
+    def add_cost(self, run_id: str, cost: float, source: str = ESTIMATED) -> None:
+        """Credit a cost, tracking how much of the total is only an estimate.
+
+        The default is deliberately ``estimated``: a caller that says nothing
+        has offered no evidence, and the run must not claim a receipt it does
+        not have.
+        """
+        estimated = estimated_part(cost, source)
         with self._lock:
             self._conn.execute(
                 """
                 UPDATE orchestration_runs
-                SET cost = cost + ?, updated_at = ?
+                SET cost = cost + ?, cost_estimated = cost_estimated + ?,
+                    updated_at = ?
                 WHERE id = ?
                 """,
-                (float(cost), _now(), run_id),
+                (float(cost), estimated, _now(), run_id),
             )
             self._conn.commit()
 
@@ -774,13 +819,23 @@ class RunContext:
                 metadata=metadata,
             )
 
-    def add_tokens(self, input_tokens: int, output_tokens: int) -> None:
-        if self.ledger is not None and (input_tokens or output_tokens):
-            self.ledger.add_tokens(self.id, input_tokens, output_tokens)
+    def add_tokens(
+        self,
+        input_tokens: int,
+        output_tokens: int,
+        cache_read: int = 0,
+        cache_write: int = 0,
+    ) -> None:
+        if self.ledger is None:
+            return
+        if input_tokens or output_tokens or cache_read or cache_write:
+            self.ledger.add_tokens(
+                self.id, input_tokens, output_tokens, cache_read, cache_write,
+            )
 
-    def add_cost(self, cost: float) -> None:
+    def add_cost(self, cost: float, source: str = ESTIMATED) -> None:
         if self.ledger is not None and cost:
-            self.ledger.add_cost(self.id, cost)
+            self.ledger.add_cost(self.id, cost, source)
 
     def annotate(self, **metadata: Any) -> None:
         """Attach explainability/receipt fields to this run."""
@@ -810,9 +865,18 @@ class RunContext:
         worktree_path: str = "",
         input_tokens: Optional[int] = None,
         output_tokens: Optional[int] = None,
+        cache_read: Optional[int] = None,
+        cache_write: Optional[int] = None,
         cost: Optional[float] = None,
+        cost_estimated: Optional[float] = None,
         metadata: Optional[dict[str, Any]] = None,
     ) -> None:
+        """Close the run out.
+
+        ``cost_estimated`` is the share of ``cost`` priced from the rate table
+        rather than reported by a provider -- pass it whenever ``cost`` is set,
+        so the row can say how much of its total is measured.
+        """
         with self._lock:
             if self._terminal:
                 return
@@ -831,8 +895,14 @@ class RunContext:
                     fields["input_tokens"] = input_tokens
                 if output_tokens is not None:
                     fields["output_tokens"] = output_tokens
+                if cache_read is not None:
+                    fields["cache_read"] = cache_read
+                if cache_write is not None:
+                    fields["cache_write"] = cache_write
                 if cost is not None:
                     fields["cost"] = cost
+                if cost_estimated is not None:
+                    fields["cost_estimated"] = cost_estimated
                 self.ledger.update_run(self.id, **fields)
                 if outcome == RunOutcome.CANCELLED:
                     self.ledger.cancel_open_tasks(

@@ -12,9 +12,21 @@ from textual.binding import Binding
 from textual.screen import Screen
 from textual.widgets import Static
 
+from ..context.cost_source import ESTIMATED, is_measured, merge_cost_source
 from ..theme import PALETTE, PROVIDER_ORDER, get_provider_tint
 from ..ui.ledger import fields, fitted, section_rule, stack
 from ..widgets.odometer import OdometerCounter
+
+
+def _money(cost: float, source: str) -> str:
+    """A cost cell, tilde-marked when the figure is arithmetic, not a receipt.
+
+    An empty source means nothing was spent at all, so there is nothing to
+    qualify: $0.00 is exact.
+    """
+    if not source or is_measured(source):
+        return f"${cost:.2f}"
+    return f"~${cost:.2f}"
 
 
 def _fmt(n: int) -> str:
@@ -118,6 +130,15 @@ class SessionReceipt(Static):
             if count
         }
         self._target_cost = sum(float(row.get("cost") or 0.0) for row in self._usage.values())
+        # A total is only a receipt when every figure in it was measured. One
+        # rate-table estimate anywhere marks the whole column, because showing
+        # arithmetic as a receipt is the precise failure this row must avoid.
+        self._total_source = ""
+        for row in self._usage.values():
+            if float(row.get("cost") or 0.0):
+                self._total_source = merge_cost_source(
+                    self._total_source, str(row.get("cost_source") or ESTIMATED),
+                )
         self._display_cost = 0.0
         self._animation_started = 0.0
         self._timer = None
@@ -184,6 +205,7 @@ class SessionReceipt(Static):
                 input_tokens,
                 output_tokens,
                 float(usage.get("cost") or 0.0),
+                str(usage.get("cost_source") or ESTIMATED),
             ))
         rows.append(self._column_labels(width))
         rows.append(self._total_rule(width))
@@ -229,6 +251,7 @@ class SessionReceipt(Static):
         input_tokens: int,
         output_tokens: int,
         cost: float,
+        cost_source: str = ESTIMATED,
     ) -> Text:
         return fields([
             ("", min(4, width), None, "left"),
@@ -237,7 +260,7 @@ class SessionReceipt(Static):
             (model, min(22, max(0, width - 20)), PALETTE.text, "left"),
             (_fmt(input_tokens), min(14, max(0, width - 42)), PALETTE.text, "right"),
             (_fmt(output_tokens), min(14, max(0, width - 56)), PALETTE.text, "right"),
-            (f"${cost:.2f}", min(14, max(0, width - 70)), PALETTE.text, "right"),
+            (_money(cost, cost_source), min(14, max(0, width - 70)), PALETTE.text, "right"),
             ("", max(0, width - 84), None, "left"),
         ], fill=width)
 
@@ -302,6 +325,11 @@ class SessionReceipt(Static):
             ("total", min(38, max(0, width - 4)), f"bold {PALETTE.bright}", "left"),
             (_fmt(input_tokens), min(14, max(0, width - 42)), f"bold {PALETTE.bright}", "right"),
             (_fmt(output_tokens), min(14, max(0, width - 56)), f"bold {PALETTE.bright}", "right"),
-            (f"${self._display_cost:.2f}", min(14, max(0, width - 70)), f"bold {PALETTE.accent}", "right"),
+            (
+                _money(self._display_cost, self._total_source),
+                min(14, max(0, width - 70)),
+                f"bold {PALETTE.accent}",
+                "right",
+            ),
             ("", max(0, width - 84), None, "left"),
         ], fill=width)

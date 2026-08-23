@@ -16,7 +16,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import Callable, Optional
 
-from ..context.pricing import estimate_cost
+from ..context.pricing import ESTIMATED, REPORTED, UNKNOWN, priced_cost
 from ..providers.usage import Usage
 from ..runtime import portable_python_command, python_invocation_hint
 from .lifecycle import (
@@ -32,8 +32,13 @@ from .workspace import run_agent_in_worktree
 from .worktree import WorktreeManager
 
 ProgressCallback = Optional[Callable[[str, str], None]]
-TokensCallback = Optional[Callable[[int, int], None]]
-CostCallback = Optional[Callable[[float], None]]
+# (input_tokens, output_tokens[, cache_read, cache_write]) -- the cache split is
+# passed positionally where the receiver accepts it.
+TokensCallback = Optional[Callable[..., None]]
+# The second argument is the cost's provenance (see cascade.context.pricing).
+# It is optional on the receiving end: existing callbacks that take only the
+# figure keep working, and gain provenance by adding a defaulted parameter.
+CostCallback = Optional[Callable[..., None]]
 
 DEFAULT_TEST_CMD = "python -m pytest -x -q"
 
@@ -879,8 +884,12 @@ def run_verified_task(
                 bucket[0] += usage.prompt_total
                 bucket[1] += usage.output
                 if on_tokens is not None:
-                    on_tokens(usage.prompt_total, usage.output)
+                    on_tokens(
+                        usage.prompt_total, usage.output,
+                        usage.cache_read, usage.cache_write,
+                    )
             cost = getattr(agent, "last_cost", None)
+            source = REPORTED
             if not isinstance(cost, (int, float)):
                 # Only OpenRouter reports a real per-request cost. For every
                 # other provider, price the tokens from the rate table -- keyed
@@ -888,11 +897,14 @@ def run_verified_task(
                 # model, not the run's), so a Claude/Gemini escalation is billed
                 # as itself instead of silently contributing $0 to the run. A
                 # real reported cost always wins; this is only the fallback.
-                cost = estimate_cost(label, model, usage) if isinstance(usage, Usage) else None
+                cost, source = (
+                    priced_cost(label, model, usage)
+                    if isinstance(usage, Usage) else (None, UNKNOWN)
+                )
             if cost:
                 cost_by_provider[label] = cost_by_provider.get(label, 0.0) + float(cost)
                 if on_cost is not None:
-                    on_cost(float(cost))
+                    on_cost(float(cost), source)
             return response
         finally:
             agent.config.model = original_model
@@ -1113,18 +1125,22 @@ def run_solve(
     models_used: list[str] = []
     providers_used: list[str] = []
 
-    def _accumulate_tokens(in_tokens: int, out_tokens: int) -> None:
+    def _accumulate_tokens(
+        in_tokens: int, out_tokens: int, cache_read: int = 0, cache_write: int = 0,
+    ) -> None:
         token_totals[0] += in_tokens
         token_totals[1] += out_tokens
         if run_context is not None:
-            run_context.add_tokens(in_tokens, out_tokens)
+            run_context.add_tokens(in_tokens, out_tokens, cache_read, cache_write)
         if on_tokens is not None:
+            # The caller's callback is the public two-int contract; the cache
+            # split goes only to the ledger, which has a column for it.
             on_tokens(in_tokens, out_tokens)
 
-    def _accumulate_cost(cost: float) -> None:
+    def _accumulate_cost(cost: float, source: str = ESTIMATED) -> None:
         cost_total[0] += cost
         if run_context is not None:
-            run_context.add_cost(cost)
+            run_context.add_cost(cost, source)
 
     try:
         if token is not None:

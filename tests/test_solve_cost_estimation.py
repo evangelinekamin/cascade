@@ -6,6 +6,9 @@ escalation) recorded its tokens but contributed $0 to the run, because the tally
 credited cost only when the provider handed one back. run_verified_task now
 falls back to the rate table, keyed on the model that produced the tokens -- and
 a real reported cost still wins over the estimate.
+
+Every figure now travels with its provenance, so a rate-table estimate can never
+be mistaken downstream for a provider's receipt.
 """
 
 from types import SimpleNamespace
@@ -13,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 import cascade.swarm.solve as solve_mod
+from cascade.context.cost_source import ESTIMATED, REPORTED
 from cascade.providers.usage import Usage
 from cascade.swarm.fanout import plan_subtasks
 from cascade.swarm.solve import run_verified_task
@@ -65,15 +69,16 @@ def test_missing_cost_falls_back_to_the_rate_table(monkeypatch):
     usage = Usage(input=1000, output=500)
     provider = _FakeProvider("claude-opus-4-8", usage, cost=None)
 
-    costs: list[float] = []
+    costs: list[tuple] = []
     result, _models, _providers, _tokens, cost_breakdown = _run(
-        provider, on_cost=costs.append,
+        provider, on_cost=lambda cost, source: costs.append((cost, source)),
     )
 
     assert result.passed is True
     expected = (1000 * 5.0 + 500 * 25.0) / 1_000_000
     assert dict(cost_breakdown) == pytest.approx({"claude": expected})
-    assert costs == pytest.approx([expected])
+    assert [source for _cost, source in costs] == [ESTIMATED]
+    assert [cost for cost, _source in costs] == pytest.approx([expected])
     # The estimate is attributed to the model that produced the tokens.
     assert expected > 0
 
@@ -83,14 +88,15 @@ def test_real_reported_cost_wins_over_the_estimate(monkeypatch):
     usage = Usage(input=1000, output=500, cost=0.99)
     provider = _FakeProvider("claude-opus-4-8", usage, cost=0.99)
 
-    costs: list[float] = []
+    costs: list[tuple] = []
     _result, _models, _providers, _tokens, cost_breakdown = _run(
-        provider, on_cost=costs.append,
+        provider, on_cost=lambda cost, source: costs.append((cost, source)),
     )
 
-    # The provider's real number is used verbatim, not re-priced from the table.
+    # The provider's real number is used verbatim, not re-priced from the table,
+    # and it is labelled a receipt rather than an estimate.
     assert dict(cost_breakdown) == pytest.approx({"claude": 0.99})
-    assert costs == pytest.approx([0.99])
+    assert costs == [(0.99, REPORTED)]
 
 
 def test_unknown_model_contributes_no_cost(monkeypatch):
@@ -98,9 +104,9 @@ def test_unknown_model_contributes_no_cost(monkeypatch):
     usage = Usage(input=1000, output=500)
     provider = _FakeProvider("some-model-nobody-prices", usage, cost=None)
 
-    costs: list[float] = []
+    costs: list[tuple] = []
     _result, _models, _providers, _tokens, cost_breakdown = _run(
-        provider, on_cost=costs.append,
+        provider, on_cost=lambda cost, source: costs.append((cost, source)),
     )
 
     # Unknown price -> None -> no cost credited (never a guessed $0 that reads
@@ -134,12 +140,14 @@ def test_director_planning_cost_is_estimated_when_unreported():
     usage = Usage(input=2000, output=400)
     director = _FakeDirector("claude-opus-4-8", usage, cost=None)
 
-    costs: list[float] = []
+    costs: list[tuple] = []
     tasks = plan_subtasks(
         None, "build A", director, "claude-opus-4-8",
-        on_cost=costs.append, director_name="claude",
+        on_cost=lambda cost, source: costs.append((cost, source)),
+        director_name="claude",
     )
 
     assert [t.id for t in tasks] == ["sub_1"]
     expected = (2000 * 5.0 + 400 * 25.0) / 1_000_000
-    assert costs == pytest.approx([expected])
+    assert [source for _cost, source in costs] == [ESTIMATED]
+    assert [cost for cost, _source in costs] == pytest.approx([expected])

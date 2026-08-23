@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Callable, List, Optional
 
 from .lifecycle import CancellationToken, RunCancelled, RunContext, TaskStatus
+from ..context.cost_source import ESTIMATED, REPORTED
 from ..providers.usage import Usage
 from .outcome import RunOutcome
 from .solve import (
@@ -163,7 +164,7 @@ def plan_steps(
     provider_name: str,
     on_progress: ProgressCallback = None,
     on_tokens: TokensCallback = None,
-    on_cost: Optional[Callable[[float], None]] = None,
+    on_cost: Optional[Callable[..., None]] = None,
     cancel_token: Optional[CancellationToken] = None,
     context: str = "",
 ) -> List[PipelineTask]:
@@ -209,7 +210,8 @@ def plan_steps(
             on_tokens(usage.prompt_total, usage.output)
         cost = getattr(director, "last_cost", None)
         if on_cost is not None and isinstance(cost, (int, float)) and cost:
-            on_cost(float(cost))
+            # Reached only when the provider itself reported a cost.
+            on_cost(float(cost), REPORTED)
     except RunCancelled:
         raise
     except Exception:
@@ -276,18 +278,23 @@ def run_pipeline(
     tokens_by_provider: dict[str, list[int]] = {}
     cost_by_provider: dict[str, float] = {}
 
-    def _accumulate_tokens(input_tokens: int, output_tokens: int) -> None:
+    def _accumulate_tokens(
+        input_tokens: int, output_tokens: int,
+        cache_read: int = 0, cache_write: int = 0,
+    ) -> None:
         token_totals[0] += input_tokens
         token_totals[1] += output_tokens
         if run_context is not None:
-            run_context.add_tokens(input_tokens, output_tokens)
+            run_context.add_tokens(
+                input_tokens, output_tokens, cache_read, cache_write,
+            )
         if on_tokens is not None:
             on_tokens(input_tokens, output_tokens)
 
-    def _accumulate_cost(cost: float) -> None:
+    def _accumulate_cost(cost: float, source: str = ESTIMATED) -> None:
         cost_total[0] += cost
         if run_context is not None:
-            run_context.add_cost(cost)
+            run_context.add_cost(cost, source)
 
     def _credit_tokens(label: str, input_tokens: int, output_tokens: int) -> None:
         bucket = tokens_by_provider.setdefault(label, [0, 0])
@@ -316,9 +323,9 @@ def run_pipeline(
         _credit_tokens(director_name, input_tokens, output_tokens)
         _accumulate_tokens(input_tokens, output_tokens)
 
-    def _plan_cost(cost: float) -> None:
+    def _plan_cost(cost: float, source: str = ESTIMATED) -> None:
         _credit_cost(director_name, cost)
-        _accumulate_cost(cost)
+        _accumulate_cost(cost, source)
 
     plan_kwargs = {
         "on_progress": on_progress,

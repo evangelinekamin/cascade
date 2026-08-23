@@ -29,11 +29,14 @@ from cascade.swarm.roles import ORCHESTRATOR, RECON, VERIFIER, WORKER, Role
 from tests.test_cascade_mode import _worker_screen
 
 # Recon runs on the cheap lane; the orchestrator on opus (no reported cost).
-_RECON_USAGE = Usage(input=1000, output=200)
+# Recon's prompt is mostly cache reads -- the split the ledger must keep.
+_RECON_USAGE = Usage(input=1000, output=200, cache_read=400, cache_write=100)
 _PLAN_USAGE = Usage(input=5000, output=800)  # cost is None -> priced from table
 
 # gpt-5.6-luna-pro resolves via the "gpt-5" substring -> Rate(1.25, 10.0).
-_RECON_COST = (1000 * 1.25 + 200 * 10.0) / 1_000_000
+_RECON_COST = (
+    1000 * 1.25 + 400 * 1.25 * 0.1 + 100 * 1.25 * 1.25 + 200 * 10.0
+) / 1_000_000
 # claude-opus-4-8 -> Rate(5.0, 25.0).
 _PLAN_COST = (5000 * 5.0 + 800 * 25.0) / 1_000_000
 
@@ -101,8 +104,13 @@ def test_not_launched_planning_turn_records_estimated_cost(monkeypatch, tmp_path
     # Opus planning is no longer $0, and recon is folded in.
     assert row["cost"] == pytest.approx(_RECON_COST + _PLAN_COST)
     assert row["cost"] > _PLAN_COST / 2  # the planning turn dominates -- not zero
-    assert row["input_tokens"] == 1000 + 5000
+    assert row["input_tokens"] == 1500 + 5000  # prompt_total: fresh + cached
     assert row["output_tokens"] == 200 + 800
+    # Cache reads are recorded as their own column, not folded into input.
+    assert row["cache_read"] == 400
+    assert row["cache_write"] == 100
+    # Both figures came from the rate table: the row must say so.
+    assert row["cost_estimated"] == pytest.approx(row["cost"])
 
 
 def test_launched_run_credits_recon_and_planning_on_top_of_workers(monkeypatch, tmp_path):
@@ -123,7 +131,10 @@ def test_launched_run_credits_recon_and_planning_on_top_of_workers(monkeypatch, 
     result = SimpleNamespace(
         events=[], changed_files=[], diff_stat="", worktree_path="",
         plan=session.request.plan, outcome=RunOutcome.SUCCEEDED,
-        spend=SimpleNamespace(input_tokens=20_000, output_tokens=4_000, cost=0.10),
+        spend=SimpleNamespace(
+            input_tokens=20_000, output_tokens=4_000, cost=0.10,
+            estimated_cost=0.0, cache_read=12_000, cache_write=500,
+        ),
     )
     monkeypatch.setattr(runmod, "run_cascade", lambda *a, **k: result)
 
@@ -137,6 +148,11 @@ def test_launched_run_credits_recon_and_planning_on_top_of_workers(monkeypatch, 
 
     row = ledger.get_run(run.id)
     # workers + recon + planning, on every axis.
-    assert row["input_tokens"] == 20_000 + 1000 + 5000
+    assert row["input_tokens"] == 20_000 + 1500 + 5000
     assert row["output_tokens"] == 4_000 + 200 + 800
+    assert row["cache_read"] == 12_000 + 400
+    assert row["cache_write"] == 500 + 100
     assert row["cost"] == pytest.approx(0.10 + _RECON_COST + _PLAN_COST)
+    # The workers' $0.10 was reported; recon and planning were priced from the
+    # table -- only that part counts as estimated.
+    assert row["cost_estimated"] == pytest.approx(_RECON_COST + _PLAN_COST)

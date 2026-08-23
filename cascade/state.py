@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Dict, List, TYPE_CHECKING
 import time
 
+from .context.cost_source import ESTIMATED, merge_cost_source
 from .history.wordid import generate_word_id
 from .episodes import Episode
 from .providers.usage import Usage
@@ -102,7 +103,7 @@ class CascadeState:
     # portions within `input`, kept separate so spend can be priced honestly.
     _EMPTY_USAGE: Dict[str, float | int | str] = {
         "input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
-        "cost": 0.0, "model": "",
+        "cost": 0.0, "model": "", "cost_source": "",
     }
 
     def __init__(self) -> None:
@@ -251,12 +252,24 @@ class CascadeState:
         usage["cache_write"] = int(usage.get("cache_write", 0)) + cache_write
         self._post(TokensUpdated(provider, input_tokens, output_tokens))
 
-    def update_cost(self, provider: str, cost: float, model: str = "") -> None:
+    def update_cost(
+        self, provider: str, cost: float, model: str = "", source: str = ESTIMATED,
+    ) -> None:
+        """Record spend for *provider*, remembering where the figure came from.
+
+        ``source`` defaults to ``estimated``: a caller with no provenance to
+        offer has offered no evidence, and a row must never claim a receipt it
+        does not have. Sources merge to the weaker of the two, so one estimated
+        turn is enough to mark the provider's whole total as an estimate.
+        """
         usage = self.provider_usage.setdefault(
             provider, dict(self._EMPTY_USAGE),
         )
         usage["cost"] = float(usage["cost"]) + max(0.0, float(cost))
         self.total_cost += max(0.0, float(cost))
+        usage["cost_source"] = merge_cost_source(
+            str(usage.get("cost_source") or ""), source,
+        )
         if model:
             usage["model"] = model
 
