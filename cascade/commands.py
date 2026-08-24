@@ -105,6 +105,7 @@ COMMANDS: tuple[CommandDef, ...] = (
     CommandDef("checkpoint", "/checkpoint <label>", "Test-gated git commit"),
     CommandDef("shannon", "/shannon <url>", "Launch Shannon pentesting"),
     CommandDef("init", "/init [type]", "Initialize .cascade/ project config"),
+    CommandDef("index", "/index [status]", "Build the semantic search index for this directory"),
     CommandDef("upload", "/upload [stop|status]", "Start drag-and-drop upload server"),
     CommandDef("image", "/image <path-or-url>", "Attach an image to send with your next message"),
     CommandDef("context", "/context [clear]", "Show or clear uploaded context"),
@@ -287,6 +288,7 @@ class CommandHandler:
             "checkpoint": self._cmd_checkpoint,
             "shannon": self._cmd_shannon,
             "init": self._cmd_init,
+            "index": self._cmd_index,
             "upload": self._cmd_upload,
             "image": self._cmd_image,
             "context": self._cmd_context,
@@ -1339,6 +1341,68 @@ class CommandHandler:
             return run_init(project_dir, project_type)
 
         self._run_in_worker(_do, label="init")
+
+    def _index_root(self) -> Path:
+        """The directory /index and search_semantic agree to index."""
+        return Path(self._current_cwd() or Path.cwd()).expanduser().resolve()
+
+    def _cmd_index(self, args: list[str]) -> None:
+        """Build or refresh the semantic search index for this directory.
+
+        Indexing is an explicit command rather than something search_semantic
+        triggers on first use: the embedding pass over a repo costs real money
+        (this one measured at $0.138 for 1.15M tokens), and a tool that spends
+        it as a side effect of a chat turn is one the user cannot budget for.
+        Re-running is cheap -- unchanged files are content-hash cached and cost
+        nothing.
+        """
+        from .context.semantic_index import (
+            OpenRouterEmbedder,
+            build_index,
+            index_path_for,
+            load_numpy,
+            openrouter_key,
+        )
+
+        root = self._index_root()
+        if args and args[0] == "status":
+            db_path = index_path_for(root)
+            state = "built" if db_path.is_file() else "not built"
+            self._post_system(f"Semantic index for {root}: {state}\n{db_path}")
+            return
+        if load_numpy() is None:
+            self._post_system(
+                "Semantic indexing needs numpy: pip install 'cascade-cli[semantic]'"
+            )
+            return
+        api_key = openrouter_key()
+        if not api_key:
+            self._post_system(
+                "Semantic indexing needs an enabled OpenRouter provider with an API key."
+            )
+            return
+
+        def _do():
+            stats = build_index(root, embedder=OpenRouterEmbedder(api_key=api_key))
+            cost = stats["cost"]
+            billed = (
+                f"{cost:.4f} credits ({stats['cost_source']})"
+                if cost is not None
+                else "cost not reported"
+            )
+            return (
+                f"Indexed {root}\n"
+                f"{stats['files_reindexed']} file(s) embedded, "
+                f"{stats['files_unchanged']} unchanged, "
+                f"{stats['chunks_embedded']} chunk(s) · {billed}\n"
+                f"{stats['db']}"
+            )
+
+        self._post_system(
+            f"Building the semantic index for {root}. Unchanged files are free; "
+            "new ones cost a few cents in embeddings."
+        )
+        self._run_in_worker(_do, label="index")
 
     def _cmd_upload(self, args: list[str]) -> None:
         cli_app = getattr(self.app, "cli_app", None)
