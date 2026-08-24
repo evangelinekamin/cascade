@@ -1,8 +1,27 @@
 """Tests for the upgraded plugin system."""
 
+import pytest
+
 from cascade.plugins.base import BasePlugin
 from cascade.plugins.registry import get_plugin_registry, clear_plugin_registry, register_plugin
 from cascade.plugins.file_ops import FileOpsPlugin
+
+
+@pytest.fixture
+def restore_plugin_registry():
+    """Put the plugin registry back after a test clears it.
+
+    The registry is process-global, so a test that wipes it silently decides
+    whether every later test sees the real plugins -- which makes those tests
+    pass or fail on collection order rather than on their own behaviour.
+    """
+    saved = dict(get_plugin_registry())
+    try:
+        yield
+    finally:
+        registry = get_plugin_registry()
+        registry.clear()
+        registry.update(saved)
 
 
 def test_file_ops_is_base_plugin():
@@ -37,7 +56,7 @@ def test_plugin_registry_has_file_ops():
     assert "file_ops" in registry
 
 
-def test_register_custom_plugin():
+def test_register_custom_plugin(restore_plugin_registry):
     clear_plugin_registry()
 
     @register_plugin("custom")

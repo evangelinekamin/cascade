@@ -11,7 +11,7 @@ from .executor import ToolExecutor, ConcurrentToolExecutor
 # engine auto-approves is_read_only tools, so a mutating tool must never
 # appear here as read-only.
 _READ_ONLY_TOOLS = frozenset(
-    {"read_file", "list_files", "reflect", "search_code", "glob_files"}
+    {"read_file", "list_files", "reflect", "search_code", "glob_files", "search_semantic"}
 )
 _DESTRUCTIVE_TOOLS = frozenset({"run_command"})
 
