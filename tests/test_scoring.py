@@ -33,6 +33,7 @@ def _row(
     tok_per_s=10.0,
     disqualified=False,
     pct=50.0,
+    turns=None,
 ) -> ScoredCompetitor:
     """A minimal ScoredCompetitor for exercising the pure ranking function."""
     return ScoredCompetitor(
@@ -49,6 +50,7 @@ def _row(
         tokens=100,
         tok_per_s=tok_per_s,
         cache_hit_pct=pct,
+        turns=turns,
         disqualified=disqualified,
     )
 
@@ -615,6 +617,7 @@ class TestRenderLeaderboard:
                     tokens=200,
                     tok_per_s=20.0,
                     cache_hit_pct=75.0,
+                    turns=None,
                     disqualified=False,
                     changed_files=("a.py", "b.py"),
                     notes=(),
@@ -633,6 +636,7 @@ class TestRenderLeaderboard:
                     tokens=50,
                     tok_per_s=5.0,
                     cache_hit_pct=0.0,
+                    turns=None,
                     disqualified=True,
                     changed_files=(),
                     notes=("disqualified: 0.0% cache-hit (below the 1% threshold)",),
@@ -672,6 +676,7 @@ class TestWriteScoresJson:
                     tokens=0,
                     tok_per_s=0.0,
                     cache_hit_pct=0.0,
+                    turns=None,
                     disqualified=False,
                 ),
             ),
@@ -724,6 +729,7 @@ class TestScoreCommand:
                     tokens=100,
                     tok_per_s=50.0,
                     cache_hit_pct=90.0,
+                    turns=None,
                     disqualified=False,
                     changed_files=("a.py",),
                     notes=(),

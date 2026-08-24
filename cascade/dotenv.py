@@ -21,12 +21,15 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-# Searched in order; the first that exists wins. The config directory comes
-# first so one .env can serve every project, with a repo-local file overriding
-# it for work that needs its own keys.
+# Layered, highest precedence first: a repo-local .env wins over the user-level
+# one, which serves every project as a baseline. BOTH are read -- an earlier file
+# supplies a key, a later file only fills what is still missing -- so a project
+# that needs its own key for one lane does not lose the rest of the user's file.
+# (First-match-wins would mask the project file entirely whenever the user file
+# existed, which is the opposite of overriding.)
 _SEARCH_PATHS = (
-    Path("~/.config/cascade/.env"),
     Path(".env"),
+    Path("~/.config/cascade/.env"),
 )
 
 
@@ -57,15 +60,17 @@ def parse_env(text: str) -> dict[str, str]:
 def load_dotenv(path: "str | Path | None" = None) -> dict[str, str]:
     """Load a .env into ``os.environ`` and return what it set.
 
-    An explicit *path* is read directly; otherwise the search paths are tried in
-    order and the first that exists is used. Variables already present in the
-    environment are left untouched, so an export always beats the file. A
-    missing or unreadable file is not an error -- a .env is optional.
+    An explicit *path* is read directly; otherwise every search path is read in
+    precedence order, each one filling only the keys still missing. Variables
+    already present in the environment are left untouched, so an export always
+    beats every file. A missing or unreadable file is not an error -- a .env is
+    optional, and so is having only one of them.
     """
     candidates = (
         (Path(path).expanduser(),) if path is not None
         else tuple(candidate.expanduser() for candidate in _SEARCH_PATHS)
     )
+    applied: dict[str, str] = {}
     for candidate in candidates:
         try:
             if not candidate.is_file():
@@ -73,11 +78,11 @@ def load_dotenv(path: "str | Path | None" = None) -> dict[str, str]:
             text = candidate.read_text(encoding="utf-8")
         except OSError:
             continue
-        applied = {
-            key: value
-            for key, value in parse_env(text).items()
-            if key not in os.environ
-        }
-        os.environ.update(applied)
-        return applied
-    return {}
+        for key, value in parse_env(text).items():
+            # A real environment variable, or a higher-precedence file, already
+            # answered for this key.
+            if key in os.environ or key in applied:
+                continue
+            applied[key] = value
+    os.environ.update(applied)
+    return applied

@@ -123,6 +123,9 @@ class _ManifestCompetitor:
     duration_seconds: float
     cache_read: int
     prompt_total: int
+    # None when the manifest never recorded it (written before turn accounting,
+    # or by a provider that does not track rounds) -- never a measured zero.
+    turns: Optional[int]
 
 
 def resolve_manifest_path(path: str) -> Optional[Path]:
@@ -154,6 +157,20 @@ def discover_latest_manifest() -> Optional[str]:
     return str(latest)
 
 
+def _recorded_turns(raw: object) -> Optional[int]:
+    """A manifest's turn count, or None when it holds no usable one.
+
+    An old manifest has no ``turns`` key at all, and a provider that does not
+    track rounds writes 0. Both are "unknown", not "zero round trips", so the
+    board can say n/a instead of ranking a model on a number nobody measured.
+    """
+    try:
+        turns = int(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return turns if turns > 0 else None
+
+
 def _competitor_from_dict(raw: dict, objective: str) -> Optional[_ManifestCompetitor]:
     """A `_ManifestCompetitor` from one manifest entry, or None if malformed."""
     label = str(raw.get("label", "") or "")
@@ -171,6 +188,7 @@ def _competitor_from_dict(raw: dict, objective: str) -> Optional[_ManifestCompet
         duration_seconds=float(raw.get("duration_seconds", 0.0) or 0.0),
         cache_read=int(raw.get("cache_read", 0) or 0),
         prompt_total=int(raw.get("prompt_total", 0) or 0),
+        turns=_recorded_turns(raw.get("turns")),
     )
 
 
@@ -341,6 +359,7 @@ class CompetitionScorer:
                     competitor.duration_seconds,
                 ),
                 cache_hit_pct=cache_hit_pct(competitor.cache_read, competitor.prompt_total),
+                turns=competitor.turns,
                 disqualified=True,
                 changed_files=competitor.changed_files,
                 notes=(f"scoring error: {exc}",),
@@ -378,6 +397,7 @@ class CompetitionScorer:
                 competitor.duration_seconds,
             ),
             cache_hit_pct=pct,
+            turns=competitor.turns,
             disqualified=disqualified,
             changed_files=competitor.changed_files,
             notes=tuple(notes),

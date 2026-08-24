@@ -39,6 +39,9 @@ TokensCallback = Optional[Callable[..., None]]
 # It is optional on the receiving end: existing callbacks that take only the
 # figure keep working, and gain provenance by adding a defaulted parameter.
 CostCallback = Optional[Callable[..., None]]
+# (turns) -- how many round trips one agent call took, when the provider
+# tracked it. Never called with a count it does not actually know.
+TurnsCallback = Optional[Callable[[int], None]]
 
 DEFAULT_TEST_CMD = "python -m pytest -x -q"
 
@@ -825,6 +828,7 @@ def run_verified_task(
     on_progress: ProgressCallback = None,
     on_tokens: TokensCallback = None,
     on_cost: CostCallback = None,
+    on_turns: TurnsCallback = None,
     on_tool_event=None,
     cancel_token: Optional[CancellationToken] = None,
     context: str = "",
@@ -888,6 +892,13 @@ def run_verified_task(
                         usage.prompt_total, usage.output,
                         usage.cache_read, usage.cache_write,
                     )
+            # Round trips for THIS call. Read here, beside the usage, because
+            # it is the only point that sees every iteration -- last_rounds is
+            # overwritten by the next one. None means the provider does not
+            # track it, and an untracked turn is credited as nothing.
+            rounds = getattr(agent, "last_rounds", None)
+            if on_turns is not None and isinstance(rounds, int) and rounds > 0:
+                on_turns(rounds)
             cost = getattr(agent, "last_cost", None)
             source = REPORTED
             if not isinstance(cost, (int, float)):
@@ -1137,6 +1148,10 @@ def run_solve(
             # split goes only to the ledger, which has a column for it.
             on_tokens(in_tokens, out_tokens)
 
+    def _accumulate_turns(turns: int) -> None:
+        if run_context is not None:
+            run_context.add_turns(turns)
+
     def _accumulate_cost(cost: float, source: str = ESTIMATED) -> None:
         cost_total[0] += cost
         if run_context is not None:
@@ -1172,6 +1187,7 @@ def run_solve(
             on_progress=on_progress,
             on_tokens=_accumulate_tokens,
             on_cost=_accumulate_cost,
+            on_turns=_accumulate_turns,
             on_tool_event=on_tool_event,
             cancel_token=token,
             context=context,

@@ -94,3 +94,42 @@ def test_config_resolves_a_reference_through_the_env_file(tmp_path, monkeypatch)
 
     assert provider is not None
     assert provider.api_key == "sk-from-dotenv"
+
+
+def test_a_project_env_wins_over_the_user_level_one(tmp_path, monkeypatch):
+    """Regression: first-match-wins made a user-level .env MASK the project one.
+
+    The documented contract is that a repo-local file overrides the user-level
+    baseline. Reading only the first file that existed did the opposite -- once
+    ~/.config/cascade/.env existed, the project file was never read at all.
+    """
+    import cascade.dotenv as dotenv_mod
+
+    user_env = tmp_path / "user.env"
+    user_env.write_text("SHARED_KEY=from-user\nONLY_USER=user-only\n")
+    project_env = tmp_path / "project" / ".env"
+    project_env.parent.mkdir()
+    project_env.write_text("SHARED_KEY=from-project\n")
+
+    monkeypatch.setattr(dotenv_mod, "_SEARCH_PATHS", (project_env, user_env))
+    for key in ("SHARED_KEY", "ONLY_USER"):
+        monkeypatch.delenv(key, raising=False)
+
+    applied = load_dotenv()
+
+    # The project file wins the key they share...
+    assert applied["SHARED_KEY"] == "from-project"
+    # ...and the user file still supplies everything the project one omits.
+    assert applied["ONLY_USER"] == "user-only"
+
+
+def test_the_shell_still_beats_every_file(tmp_path, monkeypatch):
+    import cascade.dotenv as dotenv_mod
+
+    first = tmp_path / "a.env"
+    first.write_text("LAYERED_KEY=from-file\n")
+    monkeypatch.setattr(dotenv_mod, "_SEARCH_PATHS", (first,))
+    monkeypatch.setenv("LAYERED_KEY", "from-shell")
+
+    assert load_dotenv() == {}
+    assert os.environ["LAYERED_KEY"] == "from-shell"

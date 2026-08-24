@@ -250,6 +250,7 @@ class RunLedger:
                     cache_write     INTEGER NOT NULL DEFAULT 0,
                     cost            REAL NOT NULL DEFAULT 0,
                     cost_estimated  REAL NOT NULL DEFAULT 0,
+                    turns           INTEGER NOT NULL DEFAULT 0,
                     error           TEXT NOT NULL DEFAULT '',
                     metadata        TEXT NOT NULL DEFAULT '{}'
                 );
@@ -298,10 +299,14 @@ class RunLedger:
             # Cache reads are ~96% of the token volume on a cached chain and the
             # only figure that predicts the bill; ``cost_estimated`` is the share
             # of ``cost`` that came from the rate table rather than a provider.
+            # ``turns`` is the run's round-trip count: a model that finishes in
+            # twelve rounds beats one grinding through thirty whatever its
+            # per-token price, which makes it a first-class cost figure here.
             for column, ddl in (
                 ("cache_read", "cache_read INTEGER NOT NULL DEFAULT 0"),
                 ("cache_write", "cache_write INTEGER NOT NULL DEFAULT 0"),
                 ("cost_estimated", "cost_estimated REAL NOT NULL DEFAULT 0"),
+                ("turns", "turns INTEGER NOT NULL DEFAULT 0"),
             ):
                 if column not in columns:
                     self._conn.execute(
@@ -360,6 +365,7 @@ class RunLedger:
             "cache_write",
             "cost",
             "cost_estimated",
+            "turns",
             "error",
             "metadata",
         }
@@ -497,6 +503,27 @@ class RunLedger:
                     input_tokens, output_tokens, int(cache_read), int(cache_write),
                     _now(), run_id,
                 ),
+            )
+            self._conn.commit()
+
+    def add_turns(self, run_id: str, turns: int) -> None:
+        """Credit round trips to the run.
+
+        A turn is one request/response exchange with a model, tool rounds
+        included. It is tracked beside the tokens because it is the term that
+        predicts the bill best across models: finishing in twelve rounds beats
+        grinding through thirty at any per-token price.
+        """
+        if turns <= 0:
+            return
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE orchestration_runs
+                SET turns = turns + ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (int(turns), _now(), run_id),
             )
             self._conn.commit()
 
@@ -833,6 +860,11 @@ class RunContext:
                 self.id, input_tokens, output_tokens, cache_read, cache_write,
             )
 
+    def add_turns(self, turns: int) -> None:
+        """Credit round trips to this run. Zero or unknown credits nothing."""
+        if self.ledger is not None and turns:
+            self.ledger.add_turns(self.id, turns)
+
     def add_cost(self, cost: float, source: str = ESTIMATED) -> None:
         if self.ledger is not None and cost:
             self.ledger.add_cost(self.id, cost, source)
@@ -869,6 +901,7 @@ class RunContext:
         cache_write: Optional[int] = None,
         cost: Optional[float] = None,
         cost_estimated: Optional[float] = None,
+        turns: Optional[int] = None,
         metadata: Optional[dict[str, Any]] = None,
     ) -> None:
         """Close the run out.
@@ -903,6 +936,8 @@ class RunContext:
                     fields["cost"] = cost
                 if cost_estimated is not None:
                     fields["cost_estimated"] = cost_estimated
+                if turns is not None:
+                    fields["turns"] = turns
                 self.ledger.update_run(self.id, **fields)
                 if outcome == RunOutcome.CANCELLED:
                     self.ledger.cancel_open_tasks(

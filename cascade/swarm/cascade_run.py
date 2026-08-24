@@ -207,6 +207,7 @@ def run_cascade(
                 "cache_write": spend.cache_write if spend else 0,
                 "cost": spend.cost if spend else 0.0,
                 "cost_estimated": spend.estimated_cost if spend else 0.0,
+                "turns": spend.turns if spend else 0,
             },
         )
         return CascadeResult(
@@ -491,6 +492,7 @@ def run_cascade(
                         on_cost=lambda amount, source=ESTIMATED: spend.credit(
                             cost=amount, cost_source=source,
                         ),
+                        on_turns=lambda rounds: spend.credit(turns=rounds),
                         cancel_token=cancel_token,
                         context=context,
                     )

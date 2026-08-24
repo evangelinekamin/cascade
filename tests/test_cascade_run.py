@@ -316,6 +316,27 @@ def test_budget_credits_from_many_workers_are_not_lost(repo, harness, monkeypatc
     assert result.spend.cost == pytest.approx(0.8, abs=1e-9)
 
 
+def test_worker_turns_are_credited_to_the_run(repo, harness, monkeypatch):
+    """Turn count is a cost term of its own, so the run has to total it."""
+    import cascade.swarm.cascade_run as mod
+
+    real = mod.run_verified_task
+
+    def turning(provider, worktree_path, task, test_cmd, **kwargs):
+        on_turns = kwargs.get("on_turns")
+        if on_turns:
+            on_turns(3)  # this worker took three round trips
+        return real(provider, worktree_path, task, test_cmd, **kwargs)
+
+    monkeypatch.setattr(mod, "run_verified_task", turning)
+
+    result = _run(_plan(_task("1"), _task("2")))
+
+    assert result.spend.turns == 6  # two workers, three rounds each
+    finished = [e for e in result.events if type(e).__name__ == "RunFinished"]
+    assert finished
+
+
 def test_outside_a_git_repository_the_run_says_what_to_do(tmp_path, monkeypatch, harness):
     """git's own 'fatal: not a git repository' says what happened, not what to do."""
     plain = tmp_path / "plain"

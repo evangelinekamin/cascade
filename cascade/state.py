@@ -101,9 +101,11 @@ class CascadeState:
 
     # Per-provider accounting row. cache_read/cache_write are the cached
     # portions within `input`, kept separate so spend can be priced honestly.
+    # `rounds` counts round trips; 0 means never recorded, because a provider
+    # that answered at all took at least one, so it is never a real zero.
     _EMPTY_USAGE: Dict[str, float | int | str] = {
         "input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
-        "cost": 0.0, "model": "", "cost_source": "",
+        "rounds": 0, "cost": 0.0, "model": "", "cost_source": "",
     }
 
     def __init__(self) -> None:
@@ -251,6 +253,21 @@ class CascadeState:
         usage["cache_read"] = int(usage.get("cache_read", 0)) + cache_read
         usage["cache_write"] = int(usage.get("cache_write", 0)) + cache_write
         self._post(TokensUpdated(provider, input_tokens, output_tokens))
+
+    def update_rounds(self, provider: str, rounds: int) -> None:
+        """Record a turn's round trips for *provider*.
+
+        Turn count is a cost term in its own right: a model that answers in
+        twelve rounds beats one grinding through thirty at any token price.
+        A non-positive count is not recorded at all -- the receipt would rather
+        say nothing than show a fabricated zero.
+        """
+        if rounds <= 0:
+            return
+        usage = self.provider_usage.setdefault(
+            provider, dict(self._EMPTY_USAGE),
+        )
+        usage["rounds"] = int(usage.get("rounds", 0)) + int(rounds)
 
     def update_cost(
         self, provider: str, cost: float, model: str = "", source: str = ESTIMATED,

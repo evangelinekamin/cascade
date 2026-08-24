@@ -45,9 +45,12 @@ class _FakeLane:
     """A lane provider whose usage the run reads back. Recon calls its tool
     loop, so it answers ask_with_tools; the usage is fixed on the instance."""
 
-    def __init__(self, model: str, usage):
+    def __init__(self, model: str, usage, rounds=None):
         self.config = SimpleNamespace(model=model)
         self.last_usage = usage
+        # How many round trips the lane took. None where the provider does not
+        # track it -- the run then credits no turns rather than a false zero.
+        self.last_rounds = rounds
 
     def ask_with_tools(self, messages, tools, system=None, max_rounds=5,
                         on_tool_event=None, **kwargs):
@@ -63,17 +66,20 @@ def _roles():
     }
 
 
-def _patch_lanes(monkeypatch):
+def _patch_lanes(monkeypatch, rounds_by_model=None):
     """resolve_roles + _lane_provider return known roles and usage-bearing lanes."""
     usage_by_model = {
         "gpt-5.6-luna-pro": _RECON_USAGE,
         "claude-opus-4-8": _PLAN_USAGE,
     }
+    rounds_by_model = rounds_by_model or {}
 
     monkeypatch.setattr(roles_mod, "resolve_roles", lambda config: _roles())
     monkeypatch.setattr(
         auto_mod, "_lane_provider",
-        lambda app, provider, model, prefs: _FakeLane(model, usage_by_model.get(model)),
+        lambda app, provider, model, prefs: _FakeLane(
+            model, usage_by_model.get(model), rounds_by_model.get(model),
+        ),
     )
 
 
@@ -156,3 +162,74 @@ def test_launched_run_credits_recon_and_planning_on_top_of_workers(monkeypatch, 
     # The workers' $0.10 was reported; recon and planning were priced from the
     # table -- only that part counts as estimated.
     assert row["cost_estimated"] == pytest.approx(_RECON_COST + _PLAN_COST)
+
+
+# Turn count is a cost term in its own right (12 rounds beats 30 at any price),
+# so the run row totals recon + planning + workers on that axis too.
+_ROUNDS = {"gpt-5.6-luna-pro": 4, "claude-opus-4-8": 2}
+
+
+def test_a_conversation_turn_records_recon_and_planning_turns(monkeypatch, tmp_path):
+    from cascade.swarm.plan_session import PlanSession
+
+    _patch_lanes(monkeypatch, _ROUNDS)
+    screen, app = _worker_screen(monkeypatch, PlanSession())  # not launched
+    app.cli_app.config.get_orchestration_config.return_value = {
+        "recon_max_rounds": 4, "planning_max_rounds": 8,
+    }
+    run, ledger = _ledgered_run(tmp_path)
+
+    screen._cascade_worker(app.cli_app, "add rate limiting", "claude", run)
+
+    assert ledger.get_run(run.id)["turns"] == 4 + 2
+
+
+def test_a_launched_run_totals_worker_turns_on_top_of_recon_and_planning(
+    monkeypatch, tmp_path,
+):
+    from cascade.swarm.plan_session import PlanSession
+
+    _patch_lanes(monkeypatch, _ROUNDS)
+
+    session = PlanSession()
+    session.build_tool().handler(
+        tasks=[{"id": "1", "description": "do it", "prompt": "do it"}],
+        budget="quick",
+    )
+    result = SimpleNamespace(
+        events=[], changed_files=[], diff_stat="", worktree_path="",
+        plan=session.request.plan, outcome=RunOutcome.SUCCEEDED,
+        spend=SimpleNamespace(
+            input_tokens=20_000, output_tokens=4_000, cost=0.10,
+            estimated_cost=0.0, cache_read=12_000, cache_write=500, turns=25,
+        ),
+    )
+    monkeypatch.setattr(runmod, "run_cascade", lambda *a, **k: result)
+
+    screen, app = _worker_screen(monkeypatch, session)  # launched
+    app.cli_app.config.get_orchestration_config.return_value = {
+        "recon_max_rounds": 4, "planning_max_rounds": 8,
+    }
+    run, ledger = _ledgered_run(tmp_path)
+
+    screen._cascade_worker(app.cli_app, "add rate limiting", "claude", run)
+
+    assert ledger.get_run(run.id)["turns"] == 25 + 4 + 2
+
+
+def test_a_run_whose_lanes_never_counted_rounds_records_no_turns(
+    monkeypatch, tmp_path,
+):
+    """An unknown count is recorded as nothing, never as a measured zero."""
+    from cascade.swarm.plan_session import PlanSession
+
+    _patch_lanes(monkeypatch)  # no rounds tracked by either lane
+    screen, app = _worker_screen(monkeypatch, PlanSession())
+    app.cli_app.config.get_orchestration_config.return_value = {
+        "recon_max_rounds": 4, "planning_max_rounds": 8,
+    }
+    run, ledger = _ledgered_run(tmp_path)
+
+    screen._cascade_worker(app.cli_app, "add rate limiting", "claude", run)
+
+    assert ledger.get_run(run.id)["turns"] == 0

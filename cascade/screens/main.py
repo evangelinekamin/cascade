@@ -1129,6 +1129,9 @@ class MainScreen(Screen):
                 if isinstance(recon_usage, Usage) else (None, UNKNOWN_SOURCE)
             )
             recon_cost = recon_cost or 0.0
+            # Recon's round trips, credited like its tokens. None (a provider
+            # that does not track rounds) credits nothing rather than a zero.
+            recon_turns = getattr(recon_provider, "last_rounds", None) or 0
             briefing = report.as_briefing()
             planning_context = (
                 f"{context}\n\n{briefing}" if context and briefing
@@ -1198,6 +1201,7 @@ class MainScreen(Screen):
                     cost=recon_cost + plan_cost,
                     cost_estimated=_estimated_part(recon_cost, recon_source)
                     + _estimated_part(plan_cost, plan_source),
+                    turns=recon_turns + (getattr(orchestrator, "last_rounds", None) or 0),
                 )
                 self._emit_for_run(
                     run, self._on_stream_done, provider_name, reply,
@@ -1283,6 +1287,7 @@ class MainScreen(Screen):
             plan_cost = plan_cost or 0.0
             plan_cache_read = getattr(plan_usage, "cache_read", 0) or 0
             plan_cache_write = getattr(plan_usage, "cache_write", 0) or 0
+            plan_turns = getattr(orchestrator, "last_rounds", None) or 0
             live_run.finish(
                 result.outcome,
                 input_tokens=(spend.input_tokens if spend else 0) + recon_in + plan_in,
@@ -1295,6 +1300,8 @@ class MainScreen(Screen):
                 cost_estimated=(spend.estimated_cost if spend else 0.0)
                 + _estimated_part(recon_cost, recon_source)
                 + _estimated_part(plan_cost, plan_source),
+                turns=(getattr(spend, "turns", 0) if spend else 0)
+                + recon_turns + plan_turns,
             )
             # Orchestration ran in lane clones, so the base provider's context
             # anchor is stale for this turn. Unknown is the honest display.
@@ -1526,6 +1533,8 @@ class MainScreen(Screen):
                 usage.prompt_total, usage.output,
                 usage.cache_read, usage.cache_write,
             )
+            # Turn count is its own cost term: the round trips this call took.
+            live_run.add_turns(getattr(prov, "last_rounds", None) or 0)
             # Non-zero only where the provider reported a cost of its own.
             live_run.add_cost(usage.cost or 0.0, REPORTED)
             total_tokens = usage.total
@@ -1565,6 +1574,7 @@ class MainScreen(Screen):
                 ((billed_provider, float(turn_cost or 0.0)),),
                 usage,
                 cost_source,
+                getattr(prov, "last_rounds", None) or 0,
                 terminal=True,
             )
 
@@ -1584,6 +1594,8 @@ class MainScreen(Screen):
                 usage.prompt_total, usage.output,
                 usage.cache_read, usage.cache_write,
             )
+            # Turn count is its own cost term: the round trips this call took.
+            live_run.add_turns(getattr(prov, "last_rounds", None) or 0)
             live_run.add_cost(usage.cost or 0.0, REPORTED)
             live_run.finish(RunOutcome.CANCELLED, error=str(exc))
         except Exception as e:
@@ -1592,6 +1604,8 @@ class MainScreen(Screen):
                 usage.prompt_total, usage.output,
                 usage.cache_read, usage.cache_write,
             )
+            # Turn count is its own cost term: the round trips this call took.
+            live_run.add_turns(getattr(prov, "last_rounds", None) or 0)
             live_run.add_cost(usage.cost or 0.0, REPORTED)
             live_run.finish(RunOutcome.FAILED, error=str(e))
             cli_app.hook_runner.emit(
@@ -1718,6 +1732,8 @@ class MainScreen(Screen):
                 usage.prompt_total, usage.output,
                 usage.cache_read, usage.cache_write,
             )
+            # Turn count is its own cost term: the round trips this call took.
+            live_run.add_turns(getattr(prov, "last_rounds", None) or 0)
             # Non-zero only where the provider reported a cost of its own.
             live_run.add_cost(usage.cost or 0.0, REPORTED)
             total_tokens = usage.total
@@ -1745,6 +1761,7 @@ class MainScreen(Screen):
                 self._on_tool_done,
                 provider_name, response_text, usage.prompt_total, usage.output,
                 tool_log, usage, bound(parts), turn_id,
+                getattr(prov, "last_rounds", None) or 0,
                 terminal=True,
             )
 
@@ -1765,6 +1782,8 @@ class MainScreen(Screen):
                 usage.prompt_total, usage.output,
                 usage.cache_read, usage.cache_write,
             )
+            # Turn count is its own cost term: the round trips this call took.
+            live_run.add_turns(getattr(prov, "last_rounds", None) or 0)
             live_run.add_cost(usage.cost or 0.0, REPORTED)
             live_run.finish(RunOutcome.CANCELLED, error=str(exc))
             self._emit_for_run(
@@ -1777,6 +1796,8 @@ class MainScreen(Screen):
                 usage.prompt_total, usage.output,
                 usage.cache_read, usage.cache_write,
             )
+            # Turn count is its own cost term: the round trips this call took.
+            live_run.add_turns(getattr(prov, "last_rounds", None) or 0)
             live_run.add_cost(usage.cost or 0.0, REPORTED)
             live_run.finish(RunOutcome.FAILED, error=str(e))
             # An interrupted turn still did real work -- reads, edits, commands
@@ -2089,6 +2110,7 @@ class MainScreen(Screen):
         usage: "Usage | None" = None,
         parts: "tuple[dict, ...]" = (),
         turn_id: str = "",
+        rounds: int = 0,
     ) -> None:
         """Called when tool-calling loop completes.
 
@@ -2162,6 +2184,7 @@ class MainScreen(Screen):
             cache_read=usage.cache_read if usage else 0,
             cache_write=usage.cache_write if usage else 0,
         )
+        self.app.state.update_rounds(provider, rounds)
         if usage is not None:
             from ..context.pricing import priced_cost
 
@@ -2225,6 +2248,7 @@ class MainScreen(Screen):
         cost_breakdown: "tuple[tuple[str, float], ...]" = (),
         usage: "Usage | None" = None,
         cost_source: str = ESTIMATED,
+        rounds: int = 0,
     ) -> None:
         """Called when streaming is complete.
 
@@ -2237,6 +2261,9 @@ class MainScreen(Screen):
         ``cost_source`` says where the figures in ``cost_breakdown`` came from.
         It defaults to ``estimated`` so a caller that says nothing is never
         recorded as having produced a receipt.
+
+        ``rounds`` is the turn's round-trip count, 0 when the caller does not
+        know it -- the receipt then omits the figure instead of showing a zero.
         """
         self._stop_activity_poll()
 
@@ -2278,6 +2305,7 @@ class MainScreen(Screen):
                 cache_read=usage.cache_read if usage else 0,
                 cache_write=usage.cache_write if usage else 0,
             )
+        self.app.state.update_rounds(provider, rounds)
         for label, cost in cost_breakdown:
             model = self._current_model() if label == provider else ""
             self.app.state.update_cost(label, cost, model, cost_source)

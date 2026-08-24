@@ -356,6 +356,7 @@ class CompetitionOrchestrator:
                     cost=cost,
                     cache_read=usage.cache_read,
                     prompt_total=usage.prompt_total,
+                    turns=getattr(provider, "last_rounds", None) or 0,
                     **self._snapshot_fields(snapshot),
                 )
             return CompetitionEntry(
@@ -369,6 +370,7 @@ class CompetitionOrchestrator:
                 cost=cost,
                 cache_read=usage.cache_read,
                 prompt_total=usage.prompt_total,
+                turns=getattr(provider, "last_rounds", None) or 0,
                 **self._snapshot_fields(snapshot),
             )
         except Exception as exc:
@@ -388,6 +390,7 @@ class CompetitionOrchestrator:
                 cost=float(usage.cost or 0.0),
                 cache_read=usage.cache_read,
                 prompt_total=usage.prompt_total,
+                turns=getattr(provider, "last_rounds", None) or 0,
                 **self._snapshot_fields(snapshot),
             )
 
@@ -423,6 +426,7 @@ class CompetitionOrchestrator:
                     "response": e.response,
                     "cache_read": e.cache_read,
                     "prompt_total": e.prompt_total,
+                    "turns": e.turns,
                 }
                 for e in entries
             ],

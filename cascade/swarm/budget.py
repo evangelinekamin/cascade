@@ -95,6 +95,9 @@ class Spend:
     # a fraction of fresh input and are most of the volume on a warm chain.
     cache_read: int = 0
     cache_write: int = 0
+    # Round trips spent across every worker call. Tracked as its own term
+    # because turn count predicts a run's cost better than any per-token rate.
+    turns: int = 0
     _lock: threading.Lock = field(
         default_factory=threading.Lock, repr=False, compare=False,
     )
@@ -108,6 +111,7 @@ class Spend:
         cost_source: str = ESTIMATED,
         cache_read: int = 0,
         cache_write: int = 0,
+        turns: int = 0,
     ) -> None:
         with self._lock:
             self.cost += max(0.0, cost)
@@ -116,6 +120,7 @@ class Spend:
             self.output_tokens += max(0, output_tokens)
             self.cache_read += max(0, cache_read)
             self.cache_write += max(0, cache_write)
+            self.turns += max(0, turns)
 
     @property
     def exhausted(self) -> bool:

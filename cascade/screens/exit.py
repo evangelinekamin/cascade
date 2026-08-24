@@ -213,6 +213,9 @@ class SessionReceipt(Static):
         cache_row = self._cache_row(width)
         if cache_row is not None:
             rows.append(cache_row)
+        turns_row = self._turns_row(width)
+        if turns_row is not None:
+            rows.append(turns_row)
         if self._worktree:
             rows.extend([
                 Text(),
@@ -314,6 +317,34 @@ class SessionReceipt(Static):
             ("", min(4, width), None, "left"),
             ("cache", min(38, max(0, width - 4)), PALETTE.text_dim, "left"),
             (detail, max(0, width - 42), PALETTE.ok, "left"),
+        ], fill=width)
+
+    def _turns_row(self, width: int) -> Text | None:
+        """How many round trips the session took, or nothing when untracked.
+
+        Turn count is a cost term of its own -- a model that finishes in twelve
+        rounds beats one grinding through thirty at any per-token price. Only
+        providers whose rounds were actually recorded appear: a provider that
+        answered took at least one round, so a zero here means "not tracked",
+        and printing it as a real 0 would be a fabricated measurement.
+        """
+        known = [
+            (name, int(values.get("rounds") or 0))
+            for name, values in self._usage.items()
+            if int(values.get("rounds") or 0) > 0
+        ]
+        if not known:
+            return None
+        total = sum(rounds for _, rounds in known)
+        detail = f"{total} round trip{'' if total == 1 else 's'}"
+        if len(known) > 1:
+            detail = f"{detail} · " + " · ".join(
+                f"{name} {rounds}" for name, rounds in known
+            )
+        return fields([
+            ("", min(4, width), None, "left"),
+            ("turns", min(38, max(0, width - 4)), PALETTE.text_dim, "left"),
+            (detail, max(0, width - 42), PALETTE.text, "left"),
         ], fill=width)
 
     def _total_rule(self, width: int) -> Text:
