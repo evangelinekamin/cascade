@@ -105,6 +105,9 @@ class Endpoint:
     throughput: float | None
     cache_read_price: float | None = None
     supports_temperature: bool = True
+    # Prompt-token count above which this endpoint's published pricing steps up
+    # (``pricing.overrides[].min_prompt_tokens``). None when it prices flat.
+    price_cliff_tokens: int | None = None
 
     @property
     def unquantized(self) -> bool:
@@ -132,6 +135,10 @@ class ModelMeta:
     # False when NO routable endpoint accepts `temperature` (a reasoning model):
     # sending it anyway, with require_parameters, filters out every endpoint.
     supports_temperature: bool = True
+    # The lowest price cliff among the endpoints we would actually route to,
+    # or None when none of them price in tiers. Conservative on purpose: a
+    # request can fall back, so any pinned host's cliff can bind us.
+    price_cliff_tokens: int | None = None
 
 
 def _parse_endpoints(data: dict) -> list[Endpoint]:
@@ -163,9 +170,30 @@ def _parse_endpoints(data: dict) -> list[Endpoint]:
                 throughput=throughput,
                 cache_read_price=_as_float(cache_read) if cache_read is not None else None,
                 supports_temperature="temperature" in supported,
+                price_cliff_tokens=_price_cliff(pricing),
             )
         )
     return out
+
+
+def _price_cliff(pricing: dict) -> int | None:
+    """Lowest ``min_prompt_tokens`` in an endpoint's pricing overrides.
+
+    OpenRouter publishes tiered pricing as a list of overrides that take effect
+    above a prompt-token count; the lowest one is where the bill first changes,
+    so that is the boundary worth staying under. Malformed entries are skipped.
+    """
+    thresholds = []
+    for override in (pricing or {}).get("overrides") or []:
+        if not isinstance(override, dict):
+            continue
+        try:
+            threshold = int(override.get("min_prompt_tokens") or 0)
+        except (TypeError, ValueError):
+            continue
+        if threshold > 0:
+            thresholds.append(threshold)
+    return min(thresholds) if thresholds else None
 
 
 def _as_float(value: object) -> float:
@@ -236,7 +264,11 @@ def _analyze(endpoints: list[Endpoint], *, prefer_unquantized: bool = True) -> M
     effective = min(e.context_length for e in top)
     order = tuple(dict.fromkeys(e.provider_name for e in top if e.provider_name))
     supports_temperature = any(e.supports_temperature for e in pool)
-    return ModelMeta(effective, order, tuple(endpoints), supports_temperature)
+    # Only the pinned set can bind us: a cliff on a host we would never route
+    # to is not a cost we can incur.
+    cliffs = [e.price_cliff_tokens for e in top if e.price_cliff_tokens]
+    cliff = min(cliffs) if cliffs else None
+    return ModelMeta(effective, order, tuple(endpoints), supports_temperature, cliff)
 
 
 def model_meta(

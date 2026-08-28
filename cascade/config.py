@@ -128,6 +128,18 @@ class ConfigManager:
                         "allow_fallbacks": True,
                         "require_parameters": True,
                     },
+                    # Some models price in TIERS: gpt-5.6-luna charges double
+                    # for prompt tokens, cache reads and cache writes once the
+                    # prompt passes 272,000 tokens. Cache reads are the bulk of
+                    # agent traffic, so drifting past that step doubles the
+                    # dominant cost term for no capacity reason. On (default),
+                    # compaction prefers to fire just below the cliff --
+                    # crossing it is still allowed, it just costs more. The
+                    # cliff itself is read from OpenRouter's endpoint metadata,
+                    # never hardcoded; set price_cliff_tokens to pin one.
+                    # Turn this off to trade money for context that is only
+                    # ever compacted when the window itself demands it.
+                    "respect_price_cliff": True,
                 },
                 "openai": {
                     "enabled": False,
@@ -383,6 +395,8 @@ class ConfigManager:
             max_tokens=provider_data.get("max_tokens"),
             fallback_model=provider_data.get("fallback_model"),
             context_window=provider_data.get("context_window"),
+            price_cliff_tokens=provider_data.get("price_cliff_tokens"),
+            respect_price_cliff=provider_data.get("respect_price_cliff", True),
             provider_preferences=provider_data.get("provider_preferences"),
             fallback_provider=provider_data.get("fallback_provider"),
             first_token_deadline=provider_data.get("first_token_deadline"),

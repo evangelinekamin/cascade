@@ -21,6 +21,7 @@ import pytest
 import cascade.swarm.auto as auto_mod
 import cascade.swarm.cascade_run as runmod
 import cascade.swarm.roles as roles_mod
+from cascade.context.pricing import rate_for
 from cascade.providers.usage import Usage
 from cascade.swarm.lifecycle import RunContext, RunLedger
 from cascade.swarm.outcome import RunOutcome
@@ -33,12 +34,14 @@ from tests.test_cascade_mode import _worker_screen
 _RECON_USAGE = Usage(input=1000, output=200, cache_read=400, cache_write=100)
 _PLAN_USAGE = Usage(input=5000, output=800)  # cost is None -> priced from table
 
-# gpt-5.6-luna-pro resolves via the "gpt-5" substring -> Rate(1.25, 10.0).
-_RECON_COST = (
-    1000 * 1.25 + 400 * 1.25 * 0.1 + 100 * 1.25 * 1.25 + 200 * 10.0
-) / 1_000_000
-# claude-opus-4-8 -> Rate(5.0, 25.0).
-_PLAN_COST = (5000 * 5.0 + 800 * 25.0) / 1_000_000
+# Priced FROM the rate table rather than restated as literals. These once
+# hardcoded the arithmetic for Rate(1.25, 10.0) -- the generic gpt-5 substring
+# luna-pro used to fall through to -- so correcting luna-pro to its real
+# 0.2/1.2 broke them. What these tests exist to prove is that recon and the
+# planning turn are CREDITED and split into the right columns; the rate values
+# themselves are asserted in test_price_cliff.py::TestChainRatesAreReal.
+_RECON_COST = rate_for("gpt-5.6-luna-pro").cost(_RECON_USAGE)
+_PLAN_COST = rate_for("claude-opus-4-8").cost(_PLAN_USAGE)
 
 
 class _FakeLane:

@@ -1529,7 +1529,9 @@ class CommandHandler:
 
     def _context_occupancy_lines(self, cli_app) -> list[str]:
         """Window-occupancy breakdown, reconciled to the budget authority."""
-        from .context.budget import compact_threshold, warn_threshold, window_for
+        from .context.budget import (
+            cliff_governs, compact_threshold, warn_threshold, window_for,
+        )
 
         state = self.app.state
         provider_name = state.active_provider
@@ -1541,7 +1543,9 @@ class CommandHandler:
         configured = prov.config.context_window if prov else None
         configured = configured if isinstance(configured, int) else None
         window = window_for(provider_name, model, configured)
-        threshold = compact_threshold(window)
+        cliff = getattr(prov.config, "effective_price_cliff", None) if prov else None
+        cliff = cliff if isinstance(cliff, int) else None
+        threshold = compact_threshold(window, cliff=cliff)
         # Coerce state fields: tests (and partial apps) mock state wholesale.
         anchor = state.context_anchor
         anchor = anchor if isinstance(anchor, Usage) else None
@@ -1570,9 +1574,16 @@ class CommandHandler:
             )
         lines.append(
             f"  window: {window:,} tok"
-            f" · warn at {warn_threshold(window):,}"
+            f" · warn at {warn_threshold(window, cliff=cliff):,}"
             f" · compact at {threshold:,}"
         )
+        if cliff:
+            governs = cliff_governs(window, cliff=cliff)
+            lines.append(
+                f"  price cliff: {cliff:,} tok"
+                + (" (compacting below it)" if governs
+                   else " (above the window threshold -- inert)")
+            )
         live = sum(1 for ep in episodes if ep.source == "live")
         lines.append(
             f"  compactions: {compactions}"

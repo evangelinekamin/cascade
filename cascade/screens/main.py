@@ -756,6 +756,7 @@ class MainScreen(Screen):
             model=prov.config.model or "",
             configured_window=prov.config.context_window,
             anchor=state_anchor,
+            cliff=prov.config.effective_price_cliff,
         ):
             try:
                 active_messages = [
@@ -785,7 +786,8 @@ class MainScreen(Screen):
                     _call(
                         self._post_compaction_note,
                         f"compacted {compacted_count} turns into "
-                        f"{len(new_episodes)} episodes",
+                        f"{len(new_episodes)} episodes"
+                        + self._compaction_reason(prov),
                     )
                     _call(self._refresh_context_display)
                     _call(self.app.persist_context)
@@ -1882,6 +1884,30 @@ class MainScreen(Screen):
             self._summary_failures = 0
         return summary
 
+    def _compaction_reason(self, prov) -> str:
+        """' · at the N-token price cliff' when the cliff, not the window, fired.
+
+        Compaction normally means the window filled up. When a tiered-price
+        model made us compact early to stay on the cheaper side, say so --
+        otherwise an early compaction looks like a bug.
+        """
+        from ..context.budget import cliff_governs, window_for
+
+        try:
+            cliff = prov.config.effective_price_cliff
+            if not cliff:
+                return ""
+            window = window_for(
+                self.app.state.active_provider,
+                prov.config.model or "",
+                prov.config.context_window,
+            )
+            if not cliff_governs(window, cliff=cliff):
+                return ""
+            return f" · staying under the {cliff:,}-token price cliff"
+        except Exception:
+            return ""
+
     def _post_compaction_note(self, text: str) -> None:
         """Mount a dim one-line separator noting a compaction event."""
         try:
@@ -1910,8 +1936,9 @@ class MainScreen(Screen):
         model = (prov.config.model if prov else "") or ""
         configured = prov.config.context_window if prov else None
         window = window_for(provider_name, model, configured)
-        threshold = compact_threshold(window)
-        warn = warn_threshold(window)
+        cliff = getattr(prov.config, "effective_price_cliff", None) if prov else None
+        threshold = compact_threshold(window, cliff=cliff)
+        warn = warn_threshold(window, cliff=cliff)
         anchor = state.context_anchor
 
         try:

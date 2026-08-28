@@ -46,15 +46,35 @@ class Rate:
     # OpenAI/DeepSeek-family: reads ~0.1x, writes not billed separately.
     cache_read_multiplier: float = 0.1
     cache_write_multiplier: float = 1.25
+    # Tiered pricing: above ``cliff_tokens`` prompt tokens the whole request
+    # bills at ``cliff_input``/``cliff_output`` instead. The cache multipliers
+    # are deliberately shared -- on the models that publish a cliff, the cached
+    # rates step up by the same factor as fresh input, so the ratio holds.
+    cliff_tokens: int | None = None
+    cliff_input: float | None = None
+    cliff_output: float | None = None
+
+    def _tier(self, usage: Usage) -> tuple[float, float]:
+        """The (input, output) rates this usage actually bills at."""
+        above = (
+            self.cliff_tokens is not None
+            and usage.prompt_total > self.cliff_tokens
+            and self.cliff_input is not None
+            and self.cliff_output is not None
+        )
+        if above:
+            return float(self.cliff_input), float(self.cliff_output)
+        return self.input, self.output
 
     def cost(self, usage: Usage) -> float:
         """USD for *usage* under this rate."""
         million = 1_000_000
+        rate_in, rate_out = self._tier(usage)
         return (
-            usage.input * self.input
-            + usage.cache_read * self.input * self.cache_read_multiplier
-            + usage.cache_write * self.input * self.cache_write_multiplier
-            + usage.output * self.output
+            usage.input * rate_in
+            + usage.cache_read * rate_in * self.cache_read_multiplier
+            + usage.cache_write * rate_in * self.cache_write_multiplier
+            + usage.output * rate_out
         ) / million
 
 
@@ -65,8 +85,38 @@ MODEL_RATES: dict[str, Rate] = {
     "claude-opus-5-fast": Rate(10.0, 50.0),
     "claude-opus-4-8": Rate(5.0, 25.0),
     "claude-sonnet-5": Rate(3.0, 15.0),
+    # Tiered: verified 2026-08-21 against OpenRouter's
+    # /models/openai/gpt-5.6-luna/endpoints, whose pricing.overrides double
+    # prompt, cache-read and cache-write above 272,000 prompt tokens (and
+    # raise completion 1.5x). Kept in this static table rather than fed from
+    # live metadata because pricing must stay pure and synchronous; the
+    # budget layer reads the same cliff from the live API, so an out-of-date
+    # entry here costs an estimate's accuracy, never a routing decision.
+    "gpt-5.6-luna": Rate(
+        0.2, 1.2, cliff_tokens=272_000, cliff_input=0.4, cliff_output=1.8
+    ),
+    # Same list price and the same cliff as plain luna -- pro differs in how
+    # much it thinks, not what a token costs. Without this entry it fell
+    # through to the gpt-5 substring at 1.25/10.0, overstating it ~6x.
+    "gpt-5.6-luna-pro": Rate(
+        0.2, 1.2, cliff_tokens=272_000, cliff_input=0.4, cliff_output=1.8
+    ),
+    # Verified with luna, same day, same endpoints API. Sol's cliff raises
+    # completion 1.5x rather than doubling it, as luna's does.
+    "gpt-5.6-sol": Rate(
+        2.0, 10.0, cliff_tokens=272_000, cliff_input=4.0, cliff_output=15.0
+    ),
+    "gpt-5.6-sol-pro": Rate(
+        2.0, 10.0, cliff_tokens=272_000, cliff_input=4.0, cliff_output=15.0
+    ),
     "gpt-5.6-terra": Rate(1.0, 6.0),
     "gpt-5.6-terra-pro": Rate(1.0, 6.0),
+    # The bulk worker lane, and so the largest single source of billed tokens.
+    # It had no entry at all, which made every cost on it UNKNOWN -- an honest
+    # answer, but a useless one for the lane that dominates the bill. Flat: its
+    # endpoints publish no pricing.overrides, so there is no cliff to cross.
+    "mimo-v2.5": Rate(0.12, 0.24),
+    "mimo-v2.5-pro": Rate(0.435, 0.87),
 }
 
 # Matched against a lowercased model id when no exact entry exists.

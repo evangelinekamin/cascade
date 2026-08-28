@@ -83,6 +83,14 @@ class ProviderConfig:
     # (local/glm ship 32768). None means "unknown" — resolve through
     # cascade.context.budget.window_for, the single accounting authority.
     context_window: Optional[int] = None
+    # Prompt-token count above which this model's price steps up (luna doubles
+    # prompt and cache-read above 272,000). Discovered from OpenRouter endpoint
+    # metadata when unset; None means "prices flat", which is every other lane.
+    price_cliff_tokens: Optional[int] = None
+    # Whether compaction should PREFER to stay under that cliff. Default on: it
+    # silently halves the dominant cost term. Off trades money for context that
+    # is never interrupted before the window itself demands it.
+    respect_price_cliff: bool = True
     # OpenRouter upstream-host routing preferences, passed straight through as
     # the request's "provider" field (e.g. {"order": [...], "allow_fallbacks":
     # True}). Pins good-quant hosts so throughput-sorted routing cannot silently
@@ -104,6 +112,15 @@ class ProviderConfig:
     # A live config (~/.config/cascade/config.yaml overrides repo defaults) can
     # still set it False to force the blocking transport.
     stream_tool_loop: bool = True
+
+    @property
+    def effective_price_cliff(self) -> Optional[int]:
+        """The cliff budget accounting should honor, or None when it should not.
+
+        One place resolves the toggle so every call site reads the same answer,
+        whether the cliff came from config or from live endpoint metadata.
+        """
+        return self.price_cliff_tokens if self.respect_price_cliff else None
 
 
 class BaseProvider(ABC):

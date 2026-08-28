@@ -51,6 +51,12 @@ class OpenRouterProvider(BaseProvider):
         # Cleared when the model's endpoints reject `temperature` (a reasoning
         # model): sending it with require_parameters filters out every endpoint.
         self._send_temperature = True
+        # A price cliff pinned by config, kept apart from the one derived from
+        # endpoint metadata: the derived value is per-MODEL, so /model must be
+        # able to clear it (a flat-priced model inheriting luna's 272k cliff
+        # would compact for a cost that no longer exists), while an operator's
+        # pin outlives every switch.
+        self._configured_cliff = config.price_cliff_tokens
 
     def _apply_meta(self) -> None:
         """Once per model, fold live OpenRouter endpoint metadata into the config.
@@ -84,6 +90,16 @@ class OpenRouterProvider(BaseProvider):
         self._send_temperature = meta.supports_temperature
         if self.config.context_window is None and meta.effective_context:
             self.config.context_window = meta.effective_context
+        # Live metadata fills in what config left unset, and an operator who
+        # turned the behavior off gets nothing to honor. Only this lane
+        # publishes tiered pricing; every other provider leaves the field None
+        # and behaves exactly as before.
+        if self.config.respect_price_cliff:
+            self.config.price_cliff_tokens = (
+                self._configured_cliff
+                if self._configured_cliff is not None
+                else meta.price_cliff_tokens
+            )
         # The order is NOT baked in here: it is resolved per request by
         # _prefs_for, against the model actually being called.
         prefs = dict(self.config.provider_preferences or {})

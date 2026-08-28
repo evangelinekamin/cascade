@@ -455,6 +455,7 @@ def should_compact(
     model: str = "",
     configured_window: int | None = None,
     anchor: "Usage | None" = None,
+    cliff: int | None = None,
 ) -> bool:
     """Compaction decision for the live conversation (pre-clip).
 
@@ -463,6 +464,10 @@ def should_compact(
     OR when the active message count exceeds RAW_MESSAGE_WINDOW — beyond
     which state_messages_to_provider would silently drop turns that no
     episode carries yet.
+
+    ``cliff`` is the model's price cliff, when it has one: it can pull the
+    threshold down so the conversation prefers to stay on the cheaper side
+    of a tiered price. None (every non-OpenRouter lane) changes nothing.
     """
     active = [m for m in chat_messages if not m.metadata.get("compacted")]
     if len(active) > RAW_MESSAGE_WINDOW:
@@ -474,7 +479,7 @@ def should_compact(
         chars = unsent_tail_chars(active)
     else:
         chars = sum(len(m.content) for m in active)
-    return current_tokens(anchor, chars) > compact_threshold(window)
+    return current_tokens(anchor, chars) > compact_threshold(window, cliff=cliff)
 
 
 def needs_compaction(
@@ -483,6 +488,7 @@ def needs_compaction(
     model: str = "",
     configured_window: int | None = None,
     anchor: "Usage | None" = None,
+    cliff: int | None = None,
 ) -> bool:
     """Return True when context occupancy exceeds the compaction threshold.
 
@@ -493,7 +499,7 @@ def needs_compaction(
     """
     window = window_for(provider, model, configured_window)
     chars = sum(len(m.get("content", "")) for m in messages)
-    return current_tokens(anchor, chars) > compact_threshold(window)
+    return current_tokens(anchor, chars) > compact_threshold(window, cliff=cliff)
 
 
 _SUMMARY_SECTIONS = """1. Primary Request and Intent
