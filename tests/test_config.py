@@ -520,7 +520,14 @@ def test_orchestration_config_sanitizes_modes_preferences_and_rounds():
         cfg = manager.get_orchestration_config()
 
         assert cfg["modes"] == ["build"]
-        assert cfg["provider_preferences"]["order"] == ["cerebras"]
+        # A malformed preferences value falls back to the built-in default,
+        # which deliberately carries no host pin: it backstops every lane
+        # without its own preferences, and a pinned host would follow models
+        # it was never chosen for.
+        assert cfg["provider_preferences"] == {
+            "allow_fallbacks": True,
+            "require_parameters": True,
+        }
         assert cfg["recon_max_rounds"] == 40  # clamped to the ceiling
 
 

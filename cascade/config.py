@@ -697,8 +697,10 @@ class ConfigManager:
                 "allow_fallbacks": True,
                 "require_parameters": True,
             },
+            # No `order` here: this is the fallback for every lane without its
+            # own preferences, so a host pin would follow models it was never
+            # chosen for and defeat the per-model host ranking.
             "provider_preferences": {
-                "order": ["cerebras"],
                 "allow_fallbacks": True,
                 "require_parameters": True,
             },
