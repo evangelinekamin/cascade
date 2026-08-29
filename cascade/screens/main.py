@@ -78,6 +78,42 @@ _PARALLEL_TOOLS_GUIDANCE = (
 )
 
 
+def todo_reminder_message(todos: list[dict]) -> dict | None:
+    """The live task list as one ephemeral payload message, or None when empty.
+
+    Deliberately NOT a system-prompt layer: the system prompt is the first
+    cacheable block, so rendering the list there invalidated the prompt-prefix
+    cache for the whole conversation on every todo update -- the dominant cost
+    term on a cache-heavy workload. Carried as a user-role message because
+    providers accept only user/assistant turns mid-conversation; the
+    system-reminder tags mark it as harness state, not something the user typed.
+    """
+    from ..tools.todo import render_todos
+
+    block = render_todos(todos or [])
+    if not block:
+        return None
+    return {"role": "user", "content": f"<system-reminder>\n{block}\n</system-reminder>"}
+
+
+def with_todo_reminder(messages: list[dict], todos: list[dict]) -> list[dict]:
+    """Return a new payload with the todo reminder inserted before the final
+    message, so the current prompt stays last (the workers and the model both
+    read the tail as the request).
+
+    Never mutates *messages*, and the reminder lives only in the outgoing
+    request -- never in conversation state or the history DB. Because it is
+    rebuilt from live ``core.todos`` on every request, compaction (which masks
+    only stored messages) can never lose it.
+    """
+    reminder = todo_reminder_message(todos)
+    if reminder is None:
+        return messages
+    if not messages:
+        return [reminder]
+    return messages[:-1] + [reminder] + messages[-1:]
+
+
 def _tool_pending_label(tool_name: str) -> str:
     """Thinking-line label shown while a streamed tool's arguments arrive."""
     verb = _TOOL_PENDING_VERBS.get(tool_name)
@@ -635,16 +671,10 @@ class MainScreen(Screen):
                 "upload_context", upload_ctx, PRIORITY_REPL_CONTEXT,
             )
 
-        # The agent's task list, rendered live so it stays visible every turn and
-        # survives compaction (the prompt is rebuilt from current state each turn,
-        # and compaction masks only raw messages). Skipped when the list is empty.
-        from ..tools.todo import render_todos
-
-        todos_block = render_todos(getattr(cli_app, "todos", None) or [])
-        if todos_block:
-            pipeline = pipeline.add_layer(
-                "task_list", todos_block, PRIORITY_REPL_CONTEXT,
-            )
+        # The agent's task list is deliberately NOT a layer here: the system
+        # prompt is the first cacheable block, and folding the live list into it
+        # invalidated the prompt-prefix cache on every update. It rides as an
+        # ephemeral reminder near the payload tail instead (with_todo_reminder).
 
         # Per-model steering (the same registry the solve worker uses) applies
         # wherever the model may call edit tools -- the chat tool loop included,
@@ -943,6 +973,13 @@ class MainScreen(Screen):
                 return
 
         run.start(workflow="chat")
+
+        # The live task list rides as an ephemeral reminder near the payload
+        # tail, rebuilt from core state each request and never persisted, so
+        # every todo update leaves the cached system-prompt prefix intact and
+        # compaction can never lose the list. Added after the request hooks:
+        # harness state, not conversation content for hooks to inspect.
+        messages = with_todo_reminder(messages, getattr(cli_app, "todos", None) or [])
 
         # Decide: tool-calling path or streaming path
         tool_registry = getattr(cli_app, "tool_registry", None)

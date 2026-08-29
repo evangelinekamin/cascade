@@ -545,7 +545,11 @@ class CascadeCore:
             raise RuntimeError(f"Request blocked by hook: {blocked.get('output', '')}")
 
         # Build messages list (CLI mode uses single-turn by default;
-        # conversation context is already in the system prompt pipeline)
+        # conversation context is already in the system prompt pipeline).
+        # Deliberately no todo reminder here: the todo tool serves the TUI's
+        # multi-step chat loop; this single-turn front-end never reads
+        # self.todos, so the two front-ends differ on purpose (the TUI appends
+        # the list as an ephemeral payload reminder -- see screens/main.py).
         messages = [{"role": "user", "content": prompt}]
         request_hook = self.hook_runner.emit(
             HookEvent.BEFORE_PROVIDER_REQUEST,

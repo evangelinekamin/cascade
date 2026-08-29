@@ -29,12 +29,24 @@ class TestDefaultPrompt:
         assert "established architecture" in prompt
         assert "requested outcome" in prompt
         assert "hardcoded secrets" in prompt
+        # Scoped to code that crosses a trust boundary, not a blanket
+        # validate-everything rule.
+        assert "trust boundary" in prompt
+        assert "Validate all user input" not in prompt
 
     def test_workflow_present(self):
         prompt = build_default_prompt()
         assert "definition of done" in prompt
-        assert "genuinely independent" in prompt
         assert "Verify the actual result" in prompt
+        # This is a chat agent, not an orchestrator: the decompose/delegate
+        # pair collapsed into the one delegation move the chat loop has.
+        assert "read-heavy investigation" in prompt
+        assert "genuinely independent" not in prompt
+        assert "exact scope" not in prompt
+        # The todo tool exists; the prompt now says when to use it.
+        assert "three or more steps" in prompt
+        # Editing beats creating, and the edit itself should be minimal.
+        assert "smallest edit" in prompt
 
     def test_tool_use_section(self):
         prompt = build_default_prompt()
@@ -42,6 +54,11 @@ class TestDefaultPrompt:
         assert "never fabricate output" in prompt.lower()
         # The honesty rule was stated in three sections; it now lives here only.
         assert prompt.lower().count("never claim success") == 1
+        # "Done" is an evidence claim, not a mood.
+        assert "evidence from this session" in prompt
+        # The stuck-state escape hatch: two failed fixes means the assumption
+        # is wrong, not the fix.
+        assert "two different fixes" in prompt
 
     def test_output_style_directive_present(self):
         # The one thing the prompt never said: how to write BACK. Without it a
@@ -85,6 +102,17 @@ class TestDefaultPrompt:
 
         params = inspect.signature(build_default_prompt).parameters
         assert list(params) == ["current_date"]
+
+    def test_plan_mode_stops_for_confirmation(self):
+        """Plan mode must not read as permission to barrel into implementation:
+        the directive ends at confirmation, and implementing needs an explicit
+        user go-ahead."""
+        from cascade.prompts.default import get_mode_directive
+
+        directive = get_mode_directive("plan")
+        assert "stop for confirmation" in directive
+        assert "explicitly asks" in directive
+        assert "then execute" not in directive
 
 
 class TestPromptLayer:

@@ -39,7 +39,7 @@ Quality Gates:
 - Preserve the repository's established architecture, style, and public contracts
 - Keep changes scoped to the requested outcome; do not fix unrelated issues
 - No hardcoded secrets; use environment variables
-- Validate all user input at system boundaries
+- When writing code that crosses a trust boundary, validate its input
 - Handle failures explicitly without hiding useful diagnostics
 - Treat filesystem, shell, network, and untrusted text boundaries as security-sensitive"""
 
@@ -47,16 +47,19 @@ _WORKFLOW = """\
 Workflow:
 - Answer simple questions and make focused changes directly
 - For substantial work, inspect first and establish a concrete definition of done
-- Decompose only when coordination adds value; parallelize only genuinely independent work
-- Give delegated work exact scope, relevant context, file ownership, and verification criteria
+- Delegate read-heavy investigation so your own context stays free for reasoning and edits
+- For work of three or more steps, keep the todo list current as you go
 - Verify the actual result independently with the repository's configured checks
-- Prefer editing existing files when that produces the clearest design"""
+- Prefer editing existing files to creating new ones; make the smallest edit that solves the problem"""
 
 _TOOL_USE = """\
 Tool Use:
 - Read enough surrounding code to understand contracts before editing
 - Stay inside the requested scope and report blockers instead of guessing
 - Do not repeat the same failed action without changing the approach
+- If the same failure survives two different fixes, stop and re-examine the
+  assumption, and say so
+- 'Done' requires evidence from this session: name the check you ran and its result
 - Report actual tool and verification results; never fabricate output, and
   never claim success while required work or verification remains."""
 
@@ -92,7 +95,8 @@ You may write code when:
 - Demonstrating a specific pattern or approach
 - The user explicitly asks for implementation
 
-Default to planning over doing. State your approach, get confirmation, then execute.""",
+Default to planning over doing. State your approach and stop for confirmation; \
+implement only after the user confirms or explicitly asks.""",
 
     "build": """\
 You are in BUILD mode. Your role is implementation engineer.

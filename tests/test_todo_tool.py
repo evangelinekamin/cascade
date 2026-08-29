@@ -1,12 +1,17 @@
 """The single-turn ``todo`` tool: an in-session task list the chat agent keeps.
 
-The list is stored on ``CascadeCore`` and rendered into the system prompt every
-turn, so it stays visible to the model and survives context compaction without
-any special hook. These tests pin the tool's schema, its whole-list replace
-semantics, its defensive normalization, and the prompt-block rendering.
+The list is stored on ``CascadeCore`` and appended to each request as an
+ephemeral system reminder near the tail of the message payload -- NOT rendered
+into the system prompt, because the system prompt is the first cacheable block
+and folding the live list into it invalidated the prompt-prefix cache on every
+update. The reminder is rebuilt from live state each request and never
+persisted, so it still survives context compaction without any special hook.
+These tests pin the tool's schema, its whole-list replace semantics, its
+defensive normalization, the reminder rendering, and its placement.
 """
 
 from cascade.cli import CascadeCore
+from cascade.screens.main import todo_reminder_message, with_todo_reminder
 from cascade.tools.schema import ToolDef
 from cascade.tools.todo import build_todo_tool, normalize_todos, render_todos
 
@@ -178,3 +183,90 @@ def test_set_todos_is_a_whole_list_replace():
     core.set_todos([{"content": "new", "status": "in_progress"}])
 
     assert core.todos == [{"content": "new", "status": "in_progress"}]
+
+
+# ---------------------------------------------------------------------------
+# The ephemeral reminder: how the list actually reaches the model each turn.
+# ---------------------------------------------------------------------------
+
+
+def test_todo_reminder_message_is_a_marked_system_reminder():
+    reminder = todo_reminder_message(
+        [{"content": "write the tests", "status": "in_progress"}]
+    )
+
+    assert reminder is not None
+    assert reminder["role"] == "user"
+    # Clearly marked as a reminder, not something the user typed.
+    assert reminder["content"].startswith("<system-reminder>")
+    assert reminder["content"].rstrip().endswith("</system-reminder>")
+    assert "[~] write the tests" in reminder["content"]
+
+
+def test_todo_reminder_message_is_none_for_an_empty_list():
+    assert todo_reminder_message([]) is None
+
+
+def test_with_todo_reminder_inserts_before_the_final_user_message():
+    # The current prompt stays last: the tool/stream workers read
+    # messages[-1]["content"] as the prompt, and the model should see the
+    # actual request as the final thing in the payload.
+    messages = [
+        {"role": "user", "content": "earlier turn"},
+        {"role": "assistant", "content": "earlier reply"},
+        {"role": "user", "content": "the current prompt"},
+    ]
+    todos = [{"content": "step one", "status": "pending"}]
+
+    out = with_todo_reminder(messages, todos)
+
+    assert len(out) == 4
+    assert out[-1]["content"] == "the current prompt"
+    assert "<system-reminder>" in out[-2]["content"]
+    assert "[ ] step one" in out[-2]["content"]
+
+
+def test_with_todo_reminder_never_mutates_the_input_payload():
+    messages = [{"role": "user", "content": "the prompt"}]
+    todos = [{"content": "step", "status": "pending"}]
+
+    out = with_todo_reminder(messages, todos)
+
+    assert messages == [{"role": "user", "content": "the prompt"}]
+    assert out is not messages
+
+
+def test_with_todo_reminder_is_the_identity_when_the_list_is_empty():
+    messages = [{"role": "user", "content": "the prompt"}]
+
+    assert with_todo_reminder(messages, []) == messages
+
+
+def test_the_system_prompt_no_longer_carries_the_task_list():
+    # The relocation itself: a populated task list must not appear in the
+    # system prompt, because the prompt is the cacheable prefix and every
+    # todo update would invalidate it for the whole conversation.
+    import tempfile
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from cascade.config import ConfigManager
+    from cascade.screens.main import MainScreen
+
+    tmp = tempfile.mkdtemp()
+    manager = ConfigManager(str(Path(tmp) / "config.yaml"))
+    cli_app = SimpleNamespace(
+        prompt_pipeline=CascadeCore._build_prompt_pipeline(
+            SimpleNamespace(config=manager, project=SimpleNamespace(found=False))
+        ),
+        config=manager,
+        context_builder=SimpleNamespace(source_count=0),
+        providers={},
+        todos=[{"content": "a live task", "status": "in_progress"}],
+    )
+    screen = MainScreen(active_provider="openrouter", mode="build")
+
+    system = screen._build_system_prompt(cli_app, "hello", "openrouter") or ""
+
+    assert "a live task" not in system
+    assert "task list" not in system.lower()

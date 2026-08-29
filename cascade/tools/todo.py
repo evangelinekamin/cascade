@@ -2,10 +2,13 @@
 
 This is the Claude Code TodoWrite pattern. The agent records its plan as a list
 of items, sends the COMPLETE list on every update (whole-list replace), and the
-list is rendered into the system prompt each turn. Because the prompt is rebuilt
-from live state every turn, the plan stays visible to the model and survives
-context compaction without any dedicated hook -- compaction masks raw messages,
-not the freshly-built system prompt.
+list is appended to the outgoing payload as an ephemeral reminder near the tail
+of the messages each request (not into the system prompt: the prompt is the
+first cacheable block, so a todo edit there would invalidate the prefix cache
+for the whole conversation). Because the reminder is rebuilt from live state
+every request and never persisted to history, the plan stays visible to the
+model and survives context compaction without any dedicated hook -- compaction
+masks stored messages, not a freshly-derived reminder.
 
 The list writes only to the agent's own in-session state on ``CascadeCore`` --
 never a file, shell command, or network call -- so the tool is read-only with
@@ -22,7 +25,7 @@ from .schema import ToolDef
 # module constant so the schema enum, normalization, and rendering never drift.
 _STATUSES = ("pending", "in_progress", "completed")
 
-# Status -> checkbox marker for the rendered prompt block. Distinct glyphs so the
+# Status -> checkbox marker for the rendered reminder block. Distinct glyphs so the
 # model can tell at a glance what is done, in flight, and still queued.
 _MARKERS = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
 
