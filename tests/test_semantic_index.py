@@ -9,7 +9,9 @@ defusing, and the advice-not-traceback failure modes the agent tool relies on.
 from __future__ import annotations
 
 import re
+import shutil
 import sqlite3
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -190,6 +192,113 @@ def test_data_uri_never_reaches_the_embedder_but_stays_in_the_index(tmp_path):
         "SELECT text FROM chunks"
     ).fetchall()
     assert any("base64,QQ==" in row[0] for row in stored)
+
+
+# -------------------------------------------------------------- filtering --
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True
+    )
+
+
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+
+
+def test_secret_named_files_are_never_indexed(tmp_path):
+    (tmp_path / "app.py").write_text("def app():\n    return 1\n")
+    for name in (
+        ".env",
+        ".env.local",
+        "server.pem",
+        "signing.key",
+        "id_rsa",
+        "id_ed25519.pub",
+        "credentials.json",
+        "service_account_key.json",
+        "secrets.yaml",
+        "bundle.p12",
+        "client.pfx",
+    ):
+        (tmp_path / name).write_text("TOKEN=hunter2\n")
+    embedder = FakeEmbedder()
+    stats = build_index(tmp_path, embedder=embedder, db_path=tmp_path / "idx.db")
+    assert stats["files_seen"] == 1
+    assert not any("hunter2" in text for text in embedder.seen)
+
+
+def test_secret_directory_contents_are_never_indexed(tmp_path):
+    (tmp_path / "secrets").mkdir()
+    (tmp_path / "secrets" / "notes.md").write_text("the password is hunter2\n")
+    embedder = FakeEmbedder()
+    stats = build_index(tmp_path, embedder=embedder, db_path=tmp_path / "idx.db")
+    assert stats["files_seen"] == 0
+    assert not embedder.seen
+
+
+def test_only_allowlisted_extensions_are_indexed(tmp_path):
+    (tmp_path / "app.py").write_text("def app():\n    return 1\n")
+    (tmp_path / "notes.md").write_text("some documentation\n")
+    (tmp_path / "config.toml").write_text("value = 1\n")
+    (tmp_path / "data.csv").write_text("leak_me,1\n")
+    (tmp_path / "dump.sqlite3").write_text("leak_me too\n")
+    (tmp_path / "history.bak").write_text("leak_me three\n")
+    embedder = FakeEmbedder()
+    stats = build_index(tmp_path, embedder=embedder, db_path=tmp_path / "idx.db")
+    assert stats["files_seen"] == 3
+    assert not any("leak_me" in text for text in embedder.seen)
+
+
+def test_extensionless_files_need_a_wellknown_name(tmp_path):
+    (tmp_path / "Makefile").write_text("all:\n\techo build\n")
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "mystery_blob").write_text("leak_me\n")
+    embedder = FakeEmbedder()
+    stats = build_index(tmp_path, embedder=embedder, db_path=tmp_path / "idx.db")
+    assert stats["files_seen"] == 2
+    assert not any("leak_me" in text for text in embedder.seen)
+
+
+@needs_git
+def test_gitignored_files_are_not_indexed(tmp_path):
+    _git(tmp_path, "init", "--quiet")
+    (tmp_path / ".gitignore").write_text("generated.py\nvendor/\n")
+    (tmp_path / "app.py").write_text("def app():\n    return 1\n")
+    (tmp_path / "generated.py").write_text("leak_me = 1\n")
+    (tmp_path / "vendor").mkdir()
+    (tmp_path / "vendor" / "lib.py").write_text("leak_me = 2\n")
+    embedder = FakeEmbedder()
+    stats = build_index(tmp_path, embedder=embedder, db_path=tmp_path / "idx.db")
+    indexed = dict(
+        sqlite3.connect(tmp_path / "idx.db").execute("SELECT path, sha FROM files")
+    )
+    assert "generated.py" not in indexed
+    assert "vendor/lib.py" not in indexed
+    assert "app.py" in indexed
+    assert stats["files_seen"] == 2  # app.py plus .gitignore itself
+    assert not any("leak_me" in text for text in embedder.seen)
+
+
+@needs_git
+def test_secret_blocklist_wins_even_over_git_tracking(tmp_path):
+    _git(tmp_path, "init", "--quiet")
+    (tmp_path / ".env").write_text("API_KEY=hunter2\n")
+    (tmp_path / "server.pem").write_text("hunter2 pem body\n")
+    _git(tmp_path, "add", "-f", ".env", "server.pem")
+    embedder = FakeEmbedder()
+    stats = build_index(tmp_path, embedder=embedder, db_path=tmp_path / "idx.db")
+    assert stats["files_seen"] == 0
+    assert not any("hunter2" in text for text in embedder.seen)
+
+
+def test_indexing_degrades_gracefully_outside_a_git_repo(tmp_path):
+    # No repo anywhere above tmp_path: the walk must still work, applying the
+    # allowlist and blocklist on its own.
+    (tmp_path / "app.py").write_text("def app():\n    return 1\n")
+    (tmp_path / ".env").write_text("API_KEY=hunter2\n")
+    stats = build_index(tmp_path, embedder=FakeEmbedder(), db_path=tmp_path / "idx.db")
+    assert stats["files_seen"] == 1
 
 
 # ------------------------------------------------------- index and search --

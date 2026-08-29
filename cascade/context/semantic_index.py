@@ -20,6 +20,18 @@ The index lives OUTSIDE the indexed tree (under the XDG cache), because it
 stores chunk *text* verbatim. In-tree it would be a leak risk in every diff, a
 stale artifact in every worktree, and one forgotten .gitignore line away from
 being committed.
+
+Storing text verbatim also means indexing IS disclosure: every file the walk
+admits is POSTed to a third-party embeddings API and persisted in plaintext.
+So the walk is deny-by-default, three filters deep. First a hard blocklist of
+credential-shaped names (.env, *.pem, id_rsa, credentials*.json, ...) that no
+other rule can override -- not even git tracking the file, because people do
+commit secrets. Then an allowlist of indexable content: source, docs, and
+config extensions, plus a short list of well-known extensionless names; an
+unrecognised extension is excluded, not risk-assessed. Finally, inside a git
+repo, anything git ignores is excluded too, in one batched ``git ls-files``
+call -- .gitignore is where people already declare "not part of the source".
+Outside a repo the first two filters still stand on their own.
 """
 
 from __future__ import annotations
@@ -29,7 +41,9 @@ import os
 import random
 import re
 import sqlite3
+import subprocess
 import time
+from fnmatch import fnmatch
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,6 +70,44 @@ MAX_RESULT_CHARS = 2_000
 SKIP_PARTS = frozenset({
     ".git", "__pycache__", "node_modules", ".venv", ".tox",
     ".pytest_cache", ".ruff_cache", ".mypy_cache", "dist", "build",
+})
+
+# Credential-shaped names, matched case-insensitively against every component
+# of the relative path. This blocklist is absolute: it beats the extension
+# allowlist AND git tracking, because a committed secret is still a secret.
+SECRET_NAME_PATTERNS = (
+    ".env", ".env.*",
+    "*.pem", "*.key", "*.p12", "*.pfx",
+    "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*",
+    "*key*.json", "credentials*.json", "secrets*",
+)
+
+# What the index is FOR: source code, prose docs, and config. Everything else
+# -- data dumps, archives, unknown formats -- is excluded by default rather
+# than risk-assessed, because a wrong guess here ships bytes to a third party.
+INDEXABLE_SUFFIXES = frozenset({
+    # source
+    ".py", ".pyi", ".pyx", ".rs", ".go", ".c", ".h", ".cc", ".cpp", ".hpp",
+    ".cs", ".java", ".kt", ".kts", ".swift", ".rb", ".php", ".pl", ".pm",
+    ".lua", ".sh", ".bash", ".zsh", ".fish", ".ps1", ".sql", ".r", ".jl",
+    ".scala", ".clj", ".ex", ".exs", ".erl", ".hs", ".ml", ".mli", ".elm",
+    ".zig", ".nim", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue",
+    ".svelte", ".astro",
+    # docs
+    ".md", ".rst", ".txt", ".adoc",
+    # config and markup
+    ".yaml", ".yml", ".toml", ".json", ".json5", ".ini", ".cfg", ".conf",
+    ".xml", ".html", ".css", ".scss", ".less", ".tcss", ".graphql", ".gql",
+    ".proto", ".tf", ".hcl",
+})
+
+# Extensionless files carry no format signal, so only well-known build and
+# meta files are admitted by name (compared lowercased).
+INDEXABLE_BARE_NAMES = frozenset({
+    "makefile", "gnumakefile", "dockerfile", "containerfile", "justfile",
+    "rakefile", "gemfile", "procfile", "vagrantfile", "license", "notice",
+    "readme", "changelog", "authors", "codeowners",
+    ".gitignore", ".gitattributes", ".dockerignore", ".editorconfig",
 })
 
 # Some embedding backends inspect their input for image data URIs and, on
@@ -270,12 +322,65 @@ def _normalize(matrix: Any) -> Any:
 # ------------------------------------------------------------------- index --
 
 
+def _is_secret_part(part: str) -> bool:
+    """Whether one path component looks like a credential file or vault."""
+    lowered = part.lower()
+    return any(fnmatch(lowered, pattern) for pattern in SECRET_NAME_PATTERNS)
+
+
+def _is_indexable_name(name: str) -> bool:
+    """Whether a filename's extension (or bare name) is on the allowlist."""
+    lowered = name.lower()
+    suffix = Path(lowered).suffix
+    if suffix:
+        return suffix in INDEXABLE_SUFFIXES
+    return lowered in INDEXABLE_BARE_NAMES
+
+
+def _git_visible_files(root: Path) -> frozenset[str] | None:
+    """Relative paths git considers part of the tree, or None outside a repo.
+
+    One batched ``git ls-files`` for the whole walk -- tracked files plus
+    untracked-but-not-ignored ones -- never a per-file subprocess. Run from
+    *root*, git scopes and relativises the listing to that directory even when
+    it is a subdirectory of the repo.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+            cwd=root,
+            capture_output=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    listed = proc.stdout.decode("utf-8", errors="replace").split("\0")
+    return frozenset(path for path in listed if path)
+
+
 def _iter_source_files(root: Path) -> list[Path]:
+    """Every file under *root* that is safe and useful to index.
+
+    Filter order is deliberate: the secret blocklist first (absolute, beats
+    everything), the content allowlist second, git's view last -- so a tracked
+    ``.env`` is still excluded, and outside a repo the first two filters
+    degrade to a self-contained policy.
+    """
+    visible = _git_visible_files(root)
     files = []
     for path in sorted(root.rglob("*")):
         if not path.is_file() or path.is_symlink():
             continue
-        if SKIP_PARTS.intersection(path.relative_to(root).parts):
+        rel = path.relative_to(root)
+        if SKIP_PARTS.intersection(rel.parts):
+            continue
+        if any(_is_secret_part(part) for part in rel.parts):
+            continue
+        if not _is_indexable_name(path.name):
+            continue
+        if visible is not None and rel.as_posix() not in visible:
             continue
         if path.stat().st_size > MAX_FILE_BYTES:
             continue
