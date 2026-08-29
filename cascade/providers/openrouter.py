@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from dataclasses import replace
 from typing import Optional, Iterator, TYPE_CHECKING
 import httpx
 from ._anthropic_cache import apply_cache_breakpoints
@@ -57,6 +58,19 @@ class OpenRouterProvider(BaseProvider):
         # would compact for a cost that no longer exists), while an operator's
         # pin outlives every switch.
         self._configured_cliff = config.price_cliff_tokens
+        # Same separation for the context window: the derived value is
+        # per-MODEL, so every /model switch must re-derive from this configured
+        # baseline (None means "discover"), never from the previous model's
+        # derivation -- a small model's window kept for a large one compacts
+        # 4-8x early, and a large one kept for a small model draws hard
+        # context-length 400s.
+        self._configured_window = config.context_window
+        # A pristine copy of the operator-configured settings, captured before
+        # _apply_meta folds any per-model derived facts into self.config. Lane
+        # clones (swarm.auto._lane_provider) build from this so a clone running
+        # a different model never inherits this model's derived window or
+        # cliff -- least of all as an operator pin.
+        self.configured_baseline = replace(config)
 
     def _apply_meta(self) -> None:
         """Once per model, fold live OpenRouter endpoint metadata into the config.
@@ -76,9 +90,16 @@ class OpenRouterProvider(BaseProvider):
         if self._meta_model == self.config.model or not _META_ENABLED:
             return
         self._meta_model = self.config.model
-        # Reset derived state before re-deriving: a stale False here would
-        # silently keep suppressing temperature for a model that wants it.
+        # Reset ALL derived state to the configured baseline before
+        # re-deriving: a stale False here would silently keep suppressing
+        # temperature for a model that wants it, and a stale window or cliff
+        # belongs to the PREVIOUS model. Restoring first also makes the
+        # failure path below honest -- an early return leaves the configured
+        # defaults, exactly as the docstring promises, not whatever the last
+        # model's metadata happened to derive.
         self._send_temperature = True
+        self.config.context_window = self._configured_window
+        self.config.price_cliff_tokens = self._configured_cliff
         try:
             from .openrouter_meta import model_meta
 
@@ -88,7 +109,7 @@ class OpenRouterProvider(BaseProvider):
         if meta is None:
             return
         self._send_temperature = meta.supports_temperature
-        if self.config.context_window is None and meta.effective_context:
+        if self._configured_window is None and meta.effective_context:
             self.config.context_window = meta.effective_context
         # Live metadata fills in what config left unset, and an operator who
         # turned the behavior off gets nothing to honor. Only this lane

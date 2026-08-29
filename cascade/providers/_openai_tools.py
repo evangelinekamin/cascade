@@ -1507,16 +1507,16 @@ def openai_ask_with_tools(
                         _supersede_read(api_messages, superseded, dedup_key[1])
                     seen_reads[dedup_key] = tc["id"]
                 else:
-                        # A successful edit makes any cached read of that path
-                        # stale: drop its dedup keys so the next read re-fetches
-                        # fresh content instead of "[already read above]".
-                        edited = _invalidates_read(tool_name, tool_args)
-                        if edited is not None and seen_reads:
-                            seen_reads = {
-                                key: cid
-                                for key, cid in seen_reads.items()
-                                if key[1] != edited
-                            }
+                    # A successful edit makes any cached read of that path
+                    # stale: drop its dedup keys so the next read re-fetches
+                    # fresh content instead of "[already read above]".
+                    edited = _invalidates_read(tool_name, tool_args)
+                    if edited is not None and seen_reads:
+                        seen_reads = {
+                            key: cid
+                            for key, cid in seen_reads.items()
+                            if key[1] != edited
+                        }
             _checkpoint()
             tool_log.append({
                 "tool": tool_name,
@@ -1553,10 +1553,11 @@ def openai_ask_with_tools(
     # to re-prompt, which re-sends the entire context. Ask for a close-out
     # instead, with tools withheld so it cannot start more work.
     #
-    # Wrap-up streams: coalesce its prose fragments provider-side (one policy,
-    # shared with the streaming chat path) before they cross into the UI thread,
-    # then flush the tail once the round returns. on_delta is None with no
-    # listener, so a headless caller's return stays byte-identical to a POST.
+    # Wrap-up follows the loop's transport: when streaming, coalesce its prose
+    # fragments provider-side (one policy, shared with the streaming chat path)
+    # before they cross into the UI thread, then flush the tail once the round
+    # returns. on_delta is None with no listener, so a headless caller's return
+    # stays byte-identical to a POST.
     coalescer = ChunkCoalescer()
 
     def _wrap_delta(fragment: str) -> None:
@@ -1569,6 +1570,7 @@ def openai_ask_with_tools(
         provider_preferences, session_id, max_rounds, check_cancelled,
         on_delta=(_wrap_delta if on_tool_event is not None else None),
         capture_usage=_capture_usage,
+        stream=stream,
     )
     tail = coalescer.flush()
     if tail:
@@ -1593,7 +1595,7 @@ _WRAP_UP_PROMPT = (
 def _wrap_up(
     client, url, headers, model, api_messages, temperature, max_tokens,
     provider_preferences, session_id, max_rounds, check_cancelled,
-    on_delta=None, capture_usage=None,
+    on_delta=None, capture_usage=None, stream=True,
 ) -> str:
     """One tools-withheld request so an exhausted turn still ends in an answer.
 
@@ -1607,7 +1609,9 @@ def _wrap_up(
     caller, which keeps this round's return contract identical to a blocking
     POST). ``capture_usage`` is handed the synthesized response so the wrap-up
     round's tokens -- historically invisible, since this path never counted them
-    -- are folded into the turn's total.
+    -- are folded into the turn's total. ``stream`` mirrors the loop's own
+    transport flag: an endpoint configured ``stream_tool_loop: false`` cannot
+    SSE, so the close-out goes over the blocking POST instead of being lost.
     """
     # Only the FALLBACK: reached when the wrap-up call fails or returns nothing.
     # A successful close-out already states what is outstanding and the next
@@ -1630,9 +1634,17 @@ def _wrap_up(
         payload["session_id"] = session_id
     payload = apply_cache_breakpoints(payload)
     try:
-        data = _stream_round(
-            client, url, payload, headers, check_cancelled, None, on_delta,
-        )
+        if stream:
+            data = _stream_round(
+                client, url, payload, headers, check_cancelled, None, on_delta,
+            )
+        else:
+            # An endpoint configured ``stream_tool_loop: false`` cannot SSE;
+            # the close-out must still arrive, over the same blocking
+            # transport as the loop's own rounds.
+            data = _post_with_retry(
+                client, url, payload, headers, check_cancelled, None,
+            )
         if capture_usage is not None:
             capture_usage(data)
         summary = (

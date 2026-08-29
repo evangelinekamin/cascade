@@ -53,6 +53,16 @@ class RequestFingerprint:
     @classmethod
     def of(cls, payload: dict) -> "RequestFingerprint":
         system = payload.get("system")
+        if system is None:
+            # OpenAI-family payloads carry the system prompt as the leading
+            # chat message, not a top-level field; without this the system
+            # hash is always the digest of None and a system-prompt change is
+            # misread as an upstream eviction (silently unreported). The
+            # top-level field stays authoritative for Anthropic-style payloads.
+            messages = payload.get("messages") or []
+            first = messages[0] if messages else None
+            if isinstance(first, dict) and first.get("role") == "system":
+                system = first.get("content")
         tools = payload.get("tools") or []
         return cls(
             model=str(payload.get("model", "")),

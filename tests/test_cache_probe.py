@@ -222,3 +222,45 @@ def test_no_notice_on_a_healthy_conversation(monkeypatch):
             system="SYS", max_rounds=2, on_tool_event=events.append,
         )
     assert [e for e in events if e.kind == "notice"] == []
+
+
+# --------------------------------------------------------------------------
+# OpenAI-family payloads: the system prompt travels as the leading chat
+# message, not a top-level field. The fingerprint must still see it change.
+# --------------------------------------------------------------------------
+
+
+def _openai_payload(system="SYSTEM", model="deepseek", tools=None):
+    return {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": "hi"},
+        ],
+        "tools": tools or [],
+    }
+
+
+def test_a_system_change_in_the_leading_chat_message_is_attributed():
+    probe = CacheProbe()
+    _warm(probe, _openai_payload())
+    diagnosis = probe.observe(_openai_payload(system="SYSTEM v2"), 0)
+    assert diagnosis is not None
+    assert "system prompt" in diagnosis
+
+
+def test_an_unchanged_openai_payload_drop_is_still_an_eviction():
+    probe = CacheProbe()
+    _warm(probe, _openai_payload())
+    assert probe.observe(_openai_payload(), 0) is None
+
+
+def test_openai_payload_without_a_system_message_stays_quiet():
+    payload = {
+        "model": "deepseek",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [],
+    }
+    probe = CacheProbe()
+    _warm(probe, payload)
+    assert probe.observe(payload, 0) is None

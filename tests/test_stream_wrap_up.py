@@ -320,8 +320,10 @@ def test_loop_exhaustion_streams_wrap_up_as_text_deltas():
                            usage={"prompt_tokens": 200, "completion_tokens": 30,
                                   "total_tokens": 230})
     client = _FakeStreamClient(
-        post_responses=[_tool_call_body("c1", "read_file", {"path": "a.py"})],
-        stream_contexts=[_sse_context(wrap_body, split="per_char")],
+        stream_contexts=[
+            _sse_context(_tool_call_body("c1", "read_file", {"path": "a.py"})),
+            _sse_context(wrap_body, split="per_char"),
+        ],
     )
     events = []
     usages = []
@@ -335,6 +337,7 @@ def test_loop_exhaustion_streams_wrap_up_as_text_deltas():
         on_usage=usages.append,
         session_id="sess-xyz",
         provider_preferences={"order": ["Fireworks"]},
+        stream=True,
     )
 
     assert summary in text
@@ -345,7 +348,7 @@ def test_loop_exhaustion_streams_wrap_up_as_text_deltas():
     # Accounting fix: the wrap-up round's tokens reach on_usage.
     assert usages and usages[-1].total >= 230
     # The streamed wrap-up payload kept the host pinning + prefs.
-    sent = client.stream_payloads[0]
+    sent = client.stream_payloads[1]
     assert sent["session_id"] == "sess-xyz"
     assert sent["provider"] == {"order": ["Fireworks"]}
     assert sent["stream"] is True
@@ -356,20 +359,49 @@ def test_loop_exhaustion_headless_has_no_events_and_same_text():
     summary = "All reads done; tests still pending."
     wrap_body = _text_body(content=summary)
     client = _FakeStreamClient(
-        post_responses=[_tool_call_body("c1", "read_file", {"path": "a.py"})],
-        stream_contexts=[_sse_context(wrap_body)],
+        stream_contexts=[
+            _sse_context(_tool_call_body("c1", "read_file", {"path": "a.py"})),
+            _sse_context(wrap_body),
+        ],
     )
     text, _log = openai_ask_with_tools(
         client=client, url="http://x/v1/chat/completions", headers={},
         model="deepseek", temperature=0.0, max_tokens=None,
         messages=[{"role": "user", "content": "read a.py"}],
         tools=_tools([]), system="SYS", max_rounds=1,
-        on_tool_event=None,
+        on_tool_event=None, stream=True,
     )
     assert summary in text
     # on_delta was None, so the streamed payload carries no delta side effects;
     # the summary flows out purely through the return value.
-    assert client.stream_payloads[0]["stream"] is True
+    assert client.stream_payloads[1]["stream"] is True
+
+
+def test_loop_exhaustion_blocking_wrap_up_when_streaming_is_off():
+    """stream_tool_loop: false -> the wrap-up POSTs; an endpoint that cannot
+    SSE must not lose the close-out summary."""
+    summary = "Read a.py; the refactor itself has not started yet."
+    client = _FakeStreamClient(
+        post_responses=[
+            _tool_call_body("c1", "read_file", {"path": "a.py"}),
+            _text_body(content=summary),
+        ],
+    )
+    calls = []
+    text, _log = openai_ask_with_tools(
+        client=client, url="http://x/v1/chat/completions", headers={},
+        model="deepseek", temperature=0.0, max_tokens=None,
+        messages=[{"role": "user", "content": "read a.py"}],
+        tools=_tools(calls), system="SYS", max_rounds=1,
+        stream=False,
+    )
+    assert summary in text
+    assert calls == ["a.py"]
+    # Nothing touched the SSE transport; the wrap-up went over the same
+    # blocking POST as the loop's rounds, tools withheld.
+    assert client.stream_payloads == []
+    assert len(client.post_payloads) == 2
+    assert "tools" not in client.post_payloads[1]
 
 
 # --------------------------------------------------------------------------- #

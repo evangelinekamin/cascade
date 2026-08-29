@@ -620,3 +620,46 @@ def test_normal_build_mode_prompt_dispatches_selected_workflow(monkeypatch):
         decision,
         context="",  # empty history -> no digest, but the arg is threaded
     )
+
+
+def test_lane_clone_starts_from_the_configured_baseline():
+    """A lane clone must never inherit another model's derived window/cliff.
+
+    _apply_meta folds per-model facts (context window, price cliff) into the
+    chat provider's live config; a lane cloned from those values would treat
+    luna's 272k cliff as an operator pin for a flat-priced model and compact
+    for a cost that does not exist.
+    """
+    from unittest.mock import patch
+
+    from cascade.providers.openrouter import OpenRouterProvider
+    from cascade.swarm.auto import _lane_provider
+
+    chat = OpenRouterProvider(
+        ProviderConfig(api_key="k", model="openai/gpt-5.6-luna")
+    )
+
+    class _Meta:
+        effective_context = 1_050_000
+        recommended_order = ()
+        endpoints = ()
+        supports_temperature = True
+        price_cliff_tokens = 272_000
+
+    with patch(
+        "cascade.providers.openrouter_meta.model_meta", return_value=_Meta()
+    ), patch("cascade.providers.openrouter._META_ENABLED", True):
+        chat._apply_meta()
+    # Preconditions: the chat provider's live config carries derived facts.
+    assert chat.config.context_window == 1_050_000
+    assert chat.config.price_cliff_tokens == 272_000
+
+    app = SimpleNamespace(providers={"openrouter": chat})
+    clone = _lane_provider(app, "openrouter", "xiaomi/mimo-2", {})
+    assert clone is not None
+    assert clone.config.model == "xiaomi/mimo-2"
+    # The clone starts from the operator-configured baseline: no window, no
+    # cliff, and above all no cliff mistaken for an operator pin.
+    assert clone.config.context_window is None
+    assert clone.config.price_cliff_tokens is None
+    assert clone._configured_cliff is None

@@ -19,7 +19,7 @@ from cascade.providers._openai_tools import (
 from cascade.providers.base import ToolEvent
 from cascade.tools.schema import callable_to_tool_def
 
-# Wrap-up now streams (Stage 1), so the fake client speaks SSE for that call by
+# Wrap-up follows the loop's transport flag, so the fake client speaks SSE too,
 # serializing the same blocking body the round loop would have received.
 from tests.test_stream_tool_assembly import to_sse
 
@@ -506,10 +506,11 @@ def test_the_wrap_up_call_withholds_tools():
     captured = {}
 
     class _Recording(_Client):
-        # Wrap-up streams, so capture the payload handed to client.stream().
-        def stream(self, method, url, json=None, headers=None):
+        # Wrap-up follows the loop's transport; these calls run blocking
+        # (stream defaults off here), so capture the payload handed to post().
+        def post(self, url, json=None, headers=None):
             captured["last"] = json
-            return super().stream(method, url, json=json, headers=headers)
+            return super().post(url, json=json, headers=headers)
 
     client = _Recording(
         [_round("working", "c0", "read_file", {"path": "a.py"})]

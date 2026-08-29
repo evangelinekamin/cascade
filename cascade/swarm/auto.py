@@ -250,8 +250,16 @@ def _lane_provider(app, provider_name: str, model: str, preferences: dict):
     if original is None:
         return None
     try:
+        # Clone from the operator-configured baseline, never the live config:
+        # OpenRouter's _apply_meta folds per-model derived facts (context
+        # window, price cliff) into the chat provider's config in place, and a
+        # lane running a different model must not inherit them -- luna's 272k
+        # cliff copied onto a flat-priced mimo lane reads as an operator pin
+        # and compacts for a cost that does not exist. Providers that never
+        # derive publish no baseline and clone from config unchanged.
+        baseline = getattr(original, "configured_baseline", None) or original.config
         config = replace(
-            original.config,
+            baseline,
             model=model,
             provider_preferences=dict(preferences),
         )
