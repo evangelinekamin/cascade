@@ -301,6 +301,50 @@ def test_indexing_degrades_gracefully_outside_a_git_repo(tmp_path):
     assert stats["files_seen"] == 1
 
 
+def test_git_failure_inside_a_repo_refuses_to_index(tmp_path, monkeypatch):
+    # Inside a repo, git's view IS the .gitignore filter. If the listing
+    # fails, indexing anyway would silently upload ignored files -- so the
+    # build must fail closed with a clear error, not fail open.
+    from cascade.context import semantic_index
+
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "app.py").write_text("def app():\n    return 1\n")
+
+    def broken_run(*args, **kwargs):
+        raise OSError("git unavailable")
+
+    monkeypatch.setattr(semantic_index.subprocess, "run", broken_run)
+    with pytest.raises(semantic_index.SemanticUnavailable):
+        build_index(tmp_path, embedder=FakeEmbedder(), db_path=tmp_path / "idx.db")
+
+
+def test_key_shaped_content_is_screened_out(tmp_path):
+    # The name filters cannot see a token INSIDE an ordinarily-named file.
+    # High-confidence credential material in the text keeps the whole file
+    # out of the index, and the build reports it instead of hiding it.
+    (tmp_path / "app.py").write_text("def app():\n    return 1\n")
+    (tmp_path / "settings.json").write_text(
+        '{"aws_access_key_id": "AKIAIOSFODNN7EXAMPLE"}\n'
+    )
+    (tmp_path / "notes.md").write_text(
+        "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\n"
+    )
+    stats = build_index(tmp_path, embedder=FakeEmbedder(), db_path=tmp_path / "idx.db")
+    assert stats["files_screened"] == 2
+    hits = search(tmp_path / "idx.db", "aws key", embedder=FakeEmbedder(), top_k=5)
+    assert all("AKIA" not in hit.text for hit in hits)
+
+
+def test_api_token_shapes_are_screened_out(tmp_path):
+    (tmp_path / "conf.yaml").write_text(
+        "openai: sk-proj-abcdefghijklmnopqrstuvwxyz012345\n"
+    )
+    (tmp_path / "app.py").write_text("def app():\n    return 1\n")
+    stats = build_index(tmp_path, embedder=FakeEmbedder(), db_path=tmp_path / "idx.db")
+    assert stats["files_screened"] == 1
+    assert stats["files_seen"] == 1
+
+
 # ------------------------------------------------------- index and search --
 
 

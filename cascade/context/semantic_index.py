@@ -31,7 +31,15 @@ config extensions, plus a short list of well-known extensionless names; an
 unrecognised extension is excluded, not risk-assessed. Finally, inside a git
 repo, anything git ignores is excluded too, in one batched ``git ls-files``
 call -- .gitignore is where people already declare "not part of the source".
-Outside a repo the first two filters still stand on their own.
+Outside a repo the first two filters still stand on their own -- but inside a
+repo a FAILED git listing refuses the build rather than falling back to them,
+because "git broke" must never quietly mean ".gitignore stopped applying".
+
+Name filters cannot see a token inside an ordinarily-named file, so admitted
+text gets one last screen: a file containing high-confidence credential shapes
+(private-key headers, AWS/OpenAI/GitHub/Slack/Google token formats) is dropped
+whole and counted in the build stats. Whole-file, not redaction: a file that
+holds one real secret is the wrong thing to ship the rest of.
 """
 
 from __future__ import annotations
@@ -81,6 +89,27 @@ SECRET_NAME_PATTERNS = (
     "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*",
     "*key*.json", "credentials*.json", "secrets*",
 )
+
+# High-confidence credential shapes in file CONTENT. Deliberately narrow:
+# each pattern is a documented, prefix-tagged token format, so a match is
+# near-certain disclosure while ordinary code (hashes, UUIDs, base64 blobs)
+# never trips it. A matching file is dropped whole and counted in the stats.
+SECRET_CONTENT_PATTERNS = tuple(
+    re.compile(pattern)
+    for pattern in (
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----",   # PEM key material
+        r"\bAKIA[0-9A-Z]{16}\b",                 # AWS access key id
+        r"\bsk-[A-Za-z0-9_-]{20,}",              # OpenAI/Anthropic/OpenRouter
+        r"\bgh[pousr]_[A-Za-z0-9]{30,}\b",       # GitHub tokens
+        r"\bxox[baprs]-[A-Za-z0-9-]{10,}",       # Slack tokens
+        r"\bAIza[0-9A-Za-z_-]{35}\b",            # Google API key
+    )
+)
+
+
+def _looks_secret(text: str) -> bool:
+    """True when *text* contains a high-confidence credential shape."""
+    return any(pattern.search(text) for pattern in SECRET_CONTENT_PATTERNS)
 
 # What the index is FOR: source code, prose docs, and config. Everything else
 # -- data dumps, archives, unknown formats -- is excluded by default rather
@@ -337,6 +366,27 @@ def _is_indexable_name(name: str) -> bool:
     return lowered in INDEXABLE_BARE_NAMES
 
 
+def _inside_git_repo(root: Path) -> bool:
+    """True when *root* sits inside a git working tree.
+
+    Asks git itself: a bare ``.git`` directory something left behind (a real
+    /tmp/.git exists in the wild) makes a path-walk heuristic call non-repos
+    repos. Only when the git binary is unavailable does this fall back to
+    walking up for ``.git`` -- erring toward "repo", because the caller uses
+    this to decide whether failing open could leak ignored files.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=root,
+            capture_output=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return any((parent / ".git").exists() for parent in (root, *root.parents))
+    return proc.returncode == 0 and proc.stdout.strip() == b"true"
+
+
 def _git_visible_files(root: Path) -> frozenset[str] | None:
     """Relative paths git considers part of the tree, or None outside a repo.
 
@@ -344,6 +394,11 @@ def _git_visible_files(root: Path) -> frozenset[str] | None:
     untracked-but-not-ignored ones -- never a per-file subprocess. Run from
     *root*, git scopes and relativises the listing to that directory even when
     it is a subdirectory of the repo.
+
+    Fails CLOSED inside a repo: if the listing errors out while a .git is
+    present, this raises instead of returning None, because None means "no
+    repo, name filters suffice" -- and a git failure must never silently
+    disable the .gitignore filter and upload ignored files.
     """
     try:
         proc = subprocess.run(
@@ -353,8 +408,13 @@ def _git_visible_files(root: Path) -> frozenset[str] | None:
             timeout=30,
         )
     except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
+        proc = None
+    if proc is None or proc.returncode != 0:
+        if _inside_git_repo(root):
+            raise SemanticUnavailable(
+                "git ls-files failed inside a repository -- refusing to index "
+                "without .gitignore visibility (ignored files could leak)"
+            )
         return None
     listed = proc.stdout.decode("utf-8", errors="replace").split("\0")
     return frozenset(path for path in listed if path)
@@ -430,13 +490,19 @@ def build_index(
         known = dict(con.execute("SELECT path, sha FROM files"))
 
         with ThreadPoolExecutor(max_workers=CHUNK_WORKERS) as pool:
-            records = [
+            readable = [
                 record
                 for record in pool.map(
                     lambda p: _file_record(root, p), _iter_source_files(root)
                 )
                 if record is not None
             ]
+        # The content screen runs after the name filters: a credential shape
+        # inside an ordinarily-named file keeps the whole file out. Screened
+        # files fall out of `present` too, so a token ADDED to a previously
+        # clean file also evicts its stale chunks below.
+        records = [rec for rec in readable if not _looks_secret(rec[2])]
+        screened = len(readable) - len(records)
 
         present = {rel for rel, _, _ in records}
         for gone in set(known) - present:
@@ -471,6 +537,7 @@ def build_index(
         cost, cost_source = _embedder_cost(embedder, bool(chunks))
         return {
             "files_seen": len(records),
+            "files_screened": screened,
             "files_reindexed": len(changed),
             "files_unchanged": len(records) - len(changed),
             "chunks_embedded": len(chunks),
