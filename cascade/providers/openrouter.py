@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import time
 from dataclasses import replace
 from typing import Optional, Iterator, TYPE_CHECKING
 import httpx
@@ -49,6 +50,9 @@ class OpenRouterProvider(BaseProvider):
         # Which model the derived metadata below was computed for; None until
         # the first request. Re-derived whenever config.model changes.
         self._meta_model: Optional[str] = None
+        # Failed metadata fetches retry, but not before this monotonic time:
+        # an outage costs one attempt a minute, not one per request.
+        self._meta_retry_at: float = 0.0
         # Cleared when the model's endpoints reject `temperature` (a reasoning
         # model): sending it with require_parameters filters out every endpoint.
         self._send_temperature = True
@@ -89,6 +93,8 @@ class OpenRouterProvider(BaseProvider):
         # handle the requested parameters".
         if self._meta_model == self.config.model or not _META_ENABLED:
             return
+        if time.monotonic() < self._meta_retry_at:
+            return
         self._meta_model = self.config.model
         # Reset ALL derived state to the configured baseline before
         # re-deriving: a stale False here would silently keep suppressing
@@ -107,6 +113,13 @@ class OpenRouterProvider(BaseProvider):
         except Exception:
             meta = None
         if meta is None:
+            # Leave the latch open so a later request retries -- model_meta
+            # deliberately does not cache failures either. Latched-on-failure
+            # meant one transient blip froze this model's derivations (and
+            # kept sending temperature to a reasoning model, which with
+            # require_parameters filters out every endpoint) until restart.
+            self._meta_model = None
+            self._meta_retry_at = time.monotonic() + 60.0
             return
         self._send_temperature = meta.supports_temperature
         if self._configured_window is None and meta.effective_context:

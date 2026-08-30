@@ -645,6 +645,30 @@ def test_a_conflicting_patch_does_not_delete_tracked_binaries(tmp_path):
     assert (integration / "logo.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
 
+def test_a_worker_clone_builds_from_the_configured_baseline():
+    # The live config carries meta-derived facts (another model's window or
+    # price cliff); a worker clone must start from the operator baseline.
+    from dataclasses import dataclass
+
+    from cascade.swarm.cascade_run import _clone
+
+    @dataclass
+    class _Config:
+        model: str = "m"
+        context_window: int | None = None
+
+    class _Provider:
+        def __init__(self, config):
+            self.config = config
+            self.configured_baseline = _Config(model=config.model)
+            self.permission_engine = None
+            self.hook_runner = None
+
+    original = _Provider(_Config(context_window=1_050_000))  # derived value
+    clone = _clone(original)
+    assert clone.config.context_window is None
+
+
 def test_a_worker_clone_keeps_the_permission_gate():
     """A clone without an engine is an ungated shell on an unattended worker.
 

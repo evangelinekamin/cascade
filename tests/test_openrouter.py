@@ -507,6 +507,44 @@ def test_a_configured_window_survives_model_switches():
     assert provider.config.context_window == 32_768
 
 
+def test_meta_failure_is_retried_after_the_cooldown():
+    """A failed metadata fetch must not freeze the model's derivations.
+
+    Latching _meta_model before the fetch succeeded meant one transient blip
+    kept sending temperature to a reasoning model forever (which, with
+    require_parameters, filters out every endpoint). The latch now reopens on
+    failure, behind a cooldown so an outage costs one attempt a minute.
+    """
+    provider = OpenRouterProvider(
+        ProviderConfig(api_key="k", model="openai/gpt-5.6-luna")
+    )
+
+    class _Meta:
+        effective_context = 500_000
+        recommended_order = ()
+        endpoints = ()
+        supports_temperature = False
+        price_cliff_tokens = None
+
+    calls: list[str] = []
+
+    def flaky(model, base_url=None):
+        calls.append(model)
+        return None if len(calls) == 1 else _Meta()
+
+    with patch(
+        "cascade.providers.openrouter_meta.model_meta", side_effect=flaky
+    ), patch("cascade.providers.openrouter._META_ENABLED", True):
+        provider._apply_meta()
+        assert provider._send_temperature is True  # failure left the default
+        provider._apply_meta()  # still cooling down: no second fetch
+        assert len(calls) == 1
+        provider._meta_retry_at = 0.0  # cooldown elapses
+        provider._apply_meta()
+        assert len(calls) == 2
+        assert provider._send_temperature is False  # derivation recovered
+
+
 def test_meta_failure_on_switch_restores_the_configured_defaults():
     """The docstring's contract: a failed fetch leaves the CONFIGURED defaults,
     not the previous model's derived window and cliff."""

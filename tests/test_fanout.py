@@ -188,6 +188,28 @@ def test_clone_provider_gives_an_independent_config():
     assert original.config.model == "m"  # mutating the clone never touches the original
 
 
+def test_clone_provider_builds_from_the_configured_baseline():
+    # A worker clone must never inherit meta-derived facts (another model's
+    # window or price cliff) from the live config -- only the operator's
+    # configured baseline.
+    from dataclasses import dataclass
+    from cascade.swarm.fanout import _clone_provider
+
+    @dataclass
+    class _Cfg:
+        model: str
+        context_window: int | None = None
+
+    class _Prov:
+        def __init__(self, config):
+            self.config = config
+            self.configured_baseline = _Cfg(model=config.model)
+
+    original = _Prov(_Cfg(model="m", context_window=1_050_000))  # derived value
+    clone = _clone_provider(original)
+    assert clone.config.context_window is None
+
+
 def test_clone_provider_deep_copies_non_dataclass_config():
     from cascade.swarm.fanout import _clone_provider
 

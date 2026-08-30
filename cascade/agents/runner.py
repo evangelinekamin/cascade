@@ -286,7 +286,10 @@ class AgentRunner:
         if not overrides:
             return prov
         try:
-            clone = type(prov)(replace(prov.config, **overrides))
+            # From the configured baseline, not the live config: live carries
+            # meta-derived window/cliff for whatever model chat happens to run.
+            baseline = getattr(prov, "configured_baseline", None) or prov.config
+            clone = type(prov)(replace(baseline, **overrides))
         except Exception:
             # A provider whose config is not a dataclass (e.g. a test double)
             # cannot be cloned safely; fall back to the shared instance.

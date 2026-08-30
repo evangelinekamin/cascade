@@ -304,7 +304,10 @@ def _clone_provider(provider):
     if provider is None:
         return None
     try:
-        clone = type(provider)(replace(provider.config))
+        # From the configured baseline, not the live config: live carries
+        # meta-derived window/cliff for whatever model chat happens to run.
+        baseline = getattr(provider, "configured_baseline", None) or provider.config
+        clone = type(provider)(replace(baseline))
     except Exception:
         clone = deepcopy(provider)
         if clone is provider:

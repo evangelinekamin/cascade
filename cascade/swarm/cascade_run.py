@@ -104,7 +104,10 @@ def _clone(provider):
     try:
         from dataclasses import replace
 
-        clone = type(provider)(replace(provider.config))
+        # From the configured baseline, not the live config: live carries
+        # meta-derived window/cliff for whatever model chat happens to run.
+        baseline = getattr(provider, "configured_baseline", None) or provider.config
+        clone = type(provider)(replace(baseline))
         clone.hook_runner = getattr(provider, "hook_runner", None)
         clone.permission_engine = getattr(provider, "permission_engine", None)
         return clone

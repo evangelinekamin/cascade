@@ -148,6 +148,21 @@ class TestAgentRunner:
         # No clone created -- the shared instance is used directly.
         assert len(_FakeProvider.instances) == 1
 
+    def test_override_clone_builds_from_the_configured_baseline(self):
+        # The live config carries meta-derived facts (another model's window
+        # or price cliff); an override clone must start from the baseline.
+        app, prov = self._fake_app()
+        from dataclasses import replace
+
+        prov.configured_baseline = replace(prov.config)
+        prov.config.context_window = 1_050_000  # simulate a meta derivation
+        runner = AgentRunner(app)
+        agent = AgentDef(name="test", model="x")
+        runner.run(agent, "hello")
+        clone = _FakeProvider.instances[-1]
+        assert clone.config.context_window is None
+        assert clone.config.model == "x"
+
     def test_override_clone_carries_gates(self):
         app, prov = self._fake_app()
         sentinel_hooks, sentinel_perms = object(), object()

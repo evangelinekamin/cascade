@@ -131,6 +131,13 @@ class BaseProvider(ABC):
     def __init__(self, config: ProviderConfig):
         self.config = config
         self.name = self.__class__.__name__
+        # The operator-configured baseline, captured before any provider
+        # derives metadata into the live config (OpenRouter re-snapshots this
+        # in its own __init__ for the same reason). Every clone site MUST
+        # build from pristine_config, never from config: a derived context
+        # window or price cliff copied onto a clone running a different model
+        # reads as an operator pin for limits that model does not have.
+        self.configured_baseline = config
         self._last_usage: Optional[Usage] = None
         self._last_round_usage: Optional[Usage] = None
         # How many tool-loop rounds the last call took. A turn-count cost
