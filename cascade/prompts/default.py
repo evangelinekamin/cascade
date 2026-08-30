@@ -49,7 +49,8 @@ Workflow:
 - For substantial work, inspect first and establish a concrete definition of done
 - Delegate read-heavy investigation so your own context stays free for reasoning and edits
 - For work of three or more steps, keep the todo list current as you go
-- Verify the actual result independently with the repository's configured checks
+- Verify the actual result independently with the repository's configured checks,
+  unless the user has restricted them -- then say what went unverified
 - Prefer editing existing files to creating new ones; make the smallest edit that solves the problem"""
 
 _TOOL_USE = """\
