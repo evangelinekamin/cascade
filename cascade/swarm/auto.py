@@ -611,6 +611,31 @@ def execute_auto(
     """Run an automatic lane with one consistent orchestration hook envelope."""
     from ..hooks import HookContext, HookEvent
 
+    # Worktree-backed workflows branch from and diff against HEAD, so a repo
+    # with no commits fails deep inside git AFTER the planning turn has been
+    # paid for (night-flare burned 156k tokens, then died on "ambiguous
+    # argument 'HEAD'"). Check before any model call and answer with the fix.
+    if decision.workflow in (
+        WorkflowKind.SOLVE, WorkflowKind.PIPELINE, WorkflowKind.FANOUT,
+    ):
+        from .worktree import unborn_head_reason
+
+        reason = unborn_head_reason()
+        if reason:
+            text = (
+                _route_header(decision)
+                + f"\n{decision.workflow.value.capitalize()} BLOCKED: {reason}"
+            )
+            if run_context is not None:
+                run_context.task_status(
+                    decision.workflow.value, prompt, TaskStatus.BLOCKED,
+                    error=reason,
+                )
+            return AutoResult(
+                decision, RunOutcome.BLOCKED, text, active_provider,
+                decision.input_tokens, decision.output_tokens, decision.cost,
+            )
+
     runner = getattr(app, "hook_runner", None)
     if runner is None:
         return _execute_auto_impl(

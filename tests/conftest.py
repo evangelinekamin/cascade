@@ -26,6 +26,23 @@ def _no_openrouter_meta_fetch(request):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_dotenv(monkeypatch):
+    """Never read the user's real .env files during tests.
+
+    ConfigManager calls load_dotenv() on construction; with the search paths
+    live, any test that builds one imports the user's actual secrets into
+    os.environ for the rest of the session -- so the suite's outcome (and the
+    keys it can leak into fixtures) depends on the machine, not the code.
+    Tests that exercise the loader itself pass an explicit path, which
+    bypasses the search list entirely.
+    """
+    import cascade.dotenv as _dotenv
+
+    monkeypatch.setattr(_dotenv, "_SEARCH_PATHS", ())
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _isolated_worktree_cache(tmp_path_factory, monkeypatch):
     """Keep test worktrees out of the user's real cache.
 

@@ -40,6 +40,42 @@ GENERATED_EXCLUDES = (
 )
 
 
+def unborn_head_reason(cwd: str | None = None) -> str | None:
+    """Why worktree-based workflows cannot run here, or None when they can.
+
+    Solve/pipeline/fanout branch worktrees from HEAD and diff against it, so a
+    directory with no repository -- or a freshly `git init`ed one with no
+    commits (an unborn HEAD) -- fails deep inside git with a cryptic fatal,
+    after the planning turn has already been paid for. Callers check this up
+    front so the failure is instant and tells the user the actual fix.
+    """
+    where = cwd or os.getcwd()
+    try:
+        probe = subprocess.run(
+            ["git", "rev-parse", "--verify", "-q", "HEAD"],
+            cwd=where, capture_output=True, timeout=30,
+        )
+        if probe.returncode == 0:
+            return None
+        inside = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=where, capture_output=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "git is unavailable -- verified workflows need a git repository"
+    if inside.returncode != 0 or inside.stdout.strip() != b"true":
+        return (
+            "this directory is not a git repository -- verified workflows "
+            "branch from and roll back to commits; run `git init` and make "
+            "an initial commit first"
+        )
+    return (
+        "this repository has no commits yet -- verified workflows diff "
+        "against HEAD; make an initial commit first (even "
+        "`git commit --allow-empty -m start` unblocks it)"
+    )
+
+
 @dataclass(frozen=True)
 class PreparedWorktree:
     """A per-provider git worktree prepared from the current repo state."""
@@ -77,6 +113,11 @@ class WorktreeManager:
             ["rev-parse", "--show-toplevel"],
             cwd=str(base_cwd),
         ).strip()
+        # Upgrade git's cryptic unborn-HEAD fatal into the actionable message
+        # for any entry point that skipped the execute_auto preflight.
+        reason = unborn_head_reason(self.repo_root)
+        if reason:
+            raise RuntimeError(reason)
         cache_root = self._cache_root()
         cache_root.mkdir(parents=True, exist_ok=True)
         self.temp_root = tempfile.mkdtemp(prefix="cascade-compete-", dir=str(cache_root))

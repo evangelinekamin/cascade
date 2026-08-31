@@ -362,6 +362,44 @@ def test_focused_route_delegates_to_verified_solve(monkeypatch):
     assert "Review + apply: git -C /tmp/solve-wt diff" in result.text
 
 
+def test_unborn_head_reason_states_the_fix(tmp_path):
+    import subprocess
+
+    from cascade.swarm.worktree import unborn_head_reason
+
+    # Not a repository at all.
+    assert "git init" in (unborn_head_reason(str(tmp_path)) or "")
+    # A repository with no commits (the real night-flare failure).
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    assert "initial commit" in (unborn_head_reason(str(tmp_path)) or "")
+    # A repository with a commit is fine.
+    subprocess.run(
+        ["git", "-c", "user.email=t@t", "-c", "user.name=t",
+         "commit", "-q", "--allow-empty", "-m", "start"],
+        cwd=tmp_path, check=True,
+    )
+    assert unborn_head_reason(str(tmp_path)) is None
+
+
+def test_worktree_workflows_block_before_planning_in_an_unborn_repo(
+    tmp_path, monkeypatch,
+):
+    # The night-flare failure: a routed pipeline burned a 156k-token planning
+    # turn, then died deep in git with "ambiguous argument 'HEAD'". The check
+    # must run BEFORE any model call and return an actionable message.
+    app, _original = _app()
+    monkeypatch.chdir(tmp_path)  # no repo here
+    planner = MagicMock(side_effect=AssertionError("planning must not run"))
+    monkeypatch.setattr(auto, "run_pipeline", planner)
+    decision = RouteDecision(WorkflowKind.PIPELINE, "multi-step build", 0.9)
+
+    result = auto.execute_auto(app, "build the tool", "openai", decision)
+
+    assert result.outcome == RunOutcome.BLOCKED
+    assert "git init" in result.text
+    planner.assert_not_called()
+
+
 def test_recon_lane_receives_conversation_context():
     app, _original = _app()
     decision = RouteDecision(WorkflowKind.RECON, "inspect", 0.9)

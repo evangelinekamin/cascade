@@ -78,6 +78,14 @@ def test_config_resolves_a_reference_through_the_env_file(tmp_path, monkeypatch)
     monkeypatch.delenv("CASCADE_TEST_KEY", raising=False)
     (tmp_path / ".env").write_text("CASCADE_TEST_KEY=sk-from-dotenv\n")
     monkeypatch.chdir(tmp_path)
+    # conftest empties the search paths so no test reads the user's real
+    # files; this test IS the search-path integration, so restore just the
+    # project-relative entry -- inside the chdir'd tmp dir it can only find
+    # the file written above, never the user-level one.
+    import cascade.dotenv as _dotenv
+    from pathlib import Path
+
+    monkeypatch.setattr(_dotenv, "_SEARCH_PATHS", (Path(".env"),))
 
     config_path = tmp_path / "config.yaml"
     config_path.write_text(yaml.safe_dump({
