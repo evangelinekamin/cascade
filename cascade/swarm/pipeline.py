@@ -98,6 +98,10 @@ class PipelineResult:
     # provider. (provider, input_tokens, output_tokens) and (provider, cost).
     tokens_by_provider: tuple[tuple[str, int, int], ...] = ()
     cost_by_provider: tuple[tuple[str, float], ...] = ()
+    # The ref the run's diff is against. Steps commit guardrail baselines in
+    # the worktree, so the apply hint must name this ref -- a bare `git diff`
+    # there shows only the final step's leftovers.
+    apply_ref: str = ""
     error: str = ""
 
 
@@ -494,6 +498,7 @@ def run_pipeline(
             cost=cost_total[0],
             tokens_by_provider=_token_breakdown(),
             cost_by_provider=tuple(cost_by_provider.items()),
+            apply_ref=getattr(snapshot, "baseline_ref", ""),
             error=error,
         )
     except RunCancelled as exc:
@@ -514,6 +519,7 @@ def run_pipeline(
             diff_stat=snapshot.diff_stat if snapshot else "",
             diff_excerpt=snapshot.diff_excerpt if snapshot else "",
             changed_files=snapshot.changed_files if snapshot else (),
+            apply_ref=getattr(snapshot, "baseline_ref", "") if snapshot else "",
             input_tokens=token_totals[0],
             output_tokens=token_totals[1],
             cost=cost_total[0],

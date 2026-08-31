@@ -476,7 +476,8 @@ def _format_solve(decision: RouteDecision, result) -> str:
     elif result.changed_files:
         lines.append("Files: " + ", ".join(result.changed_files[:8]))
     if result.worktree_path:
-        lines.append(f"Review + apply: git -C {result.worktree_path} diff")
+        ref = getattr(result, "apply_ref", "") or ""
+        lines.append(f"Review + apply: git -C {result.worktree_path} diff {ref}".rstrip())
     return "\n".join(lines)
 
 
@@ -501,7 +502,8 @@ def _format_pipeline(decision: RouteDecision, result, rerouted: bool = False) ->
     if result.diff_stat:
         lines.append(result.diff_stat.strip())
     if result.worktree_path:
-        lines.append(f"Review + apply: git -C {result.worktree_path} diff")
+        ref = getattr(result, "apply_ref", "") or ""
+        lines.append(f"Review + apply: git -C {result.worktree_path} diff {ref}".rstrip())
     return "\n".join(lines)
 
 
@@ -524,7 +526,8 @@ def _format_fanout(decision: RouteDecision, result) -> str:
     if result.diff_stat:
         lines.append(result.diff_stat.strip())
     if result.worktree_path:
-        lines.append(f"Review + apply: git -C {result.worktree_path} diff")
+        ref = getattr(result, "apply_ref", "") or ""
+        lines.append(f"Review + apply: git -C {result.worktree_path} diff {ref}".rstrip())
     return "\n".join(lines)
 
 

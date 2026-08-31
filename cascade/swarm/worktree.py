@@ -86,12 +86,19 @@ class PreparedWorktree:
 
 @dataclass(frozen=True)
 class WorktreeSnapshot:
-    """Captured git state from an isolated worktree after execution."""
+    """Captured git state from an isolated worktree after execution.
+
+    ``baseline_ref`` is what the diffs were taken against. It matters to the
+    user-facing apply hint: verification commits guardrail baselines inside
+    the worktree, so a plain ``git diff`` (implicit HEAD) there shows only the
+    final step's leftovers, not the run's whole contribution.
+    """
 
     status: str = ""
     changed_files: tuple[str, ...] = ()
     diff_stat: str = ""
     diff_excerpt: str = ""
+    baseline_ref: str = "HEAD"
 
 
 @dataclass
@@ -176,6 +183,7 @@ class WorktreeManager:
             changed_files=changed_files,
             diff_stat=diff_stat.strip(),
             diff_excerpt=self._clip_text(diff_text.strip()),
+            baseline_ref=baseline_ref,
         )
 
     def diff_patch(self, worktree_path: str, only: "tuple[str, ...]" = ()) -> str:

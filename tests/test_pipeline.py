@@ -316,3 +316,19 @@ def test_pipeline_counts_planner_and_worker_tokens(monkeypatch):
     result = run_pipeline(app, "x")
 
     assert (result.input_tokens, result.output_tokens) == (27, 7)
+
+
+def test_apply_hint_names_the_baseline_ref():
+    # Guardrail baselines get committed inside the worktree, so a bare
+    # `git diff` there hides earlier steps' work; the hint must name the ref
+    # (a real run: the hint showed 211 of 4241 landed lines).
+    from cascade.swarm.auto import RouteDecision, WorkflowKind, _format_pipeline
+    from cascade.swarm.outcome import RunOutcome
+
+    result = PipelineResult(
+        objective="o", provider="p", worktree_path="/tmp/wt",
+        steps=(), passed=True, outcome=RunOutcome.SUCCEEDED,
+        apply_ref="abc1234",
+    )
+    decision = RouteDecision(WorkflowKind.PIPELINE, "r", 0.9)
+    assert "git -C /tmp/wt diff abc1234" in _format_pipeline(decision, result)

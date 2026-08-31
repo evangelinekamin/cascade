@@ -2968,7 +2968,8 @@ class CommandHandler:
                 elif result.changed_files:
                     lines.append("Files: " + ", ".join(result.changed_files[:8]))
                 if result.worktree_path:
-                    lines.append(f"Review + apply:  git -C {result.worktree_path} diff")
+                    _ref = getattr(result, "apply_ref", "") or ""
+                    lines.append(f"Review + apply:  git -C {result.worktree_path} diff {_ref}".rstrip())
 
                 final = "\n".join(lines)
                 _call_ui(self._clear_progress_indicator, progress)
@@ -3064,7 +3065,8 @@ class CommandHandler:
                 elif result.changed_files:
                     lines.append("Files: " + ", ".join(result.changed_files[:8]))
                 if result.worktree_path:
-                    lines.append(f"Review + apply:  git -C {result.worktree_path} diff")
+                    _ref = getattr(result, "apply_ref", "") or ""
+                    lines.append(f"Review + apply:  git -C {result.worktree_path} diff {_ref}".rstrip())
 
                 final = "\n".join(lines)
                 _call_ui(self._clear_progress_indicator, progress)

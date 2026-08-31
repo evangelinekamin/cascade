@@ -168,6 +168,9 @@ class SolveResult:
     # Full re-appliable binary patch (worktree vs its baseline). Unlike the
     # clipped diff_excerpt, this is what /apply lands on the real tree.
     patch: str = ""
+    # The ref the diffs are against; the apply hint names it because guardrail
+    # baseline commits make a bare `git diff` in the worktree incomplete.
+    apply_ref: str = ""
     error: str = ""
 
 
@@ -1241,6 +1244,7 @@ def run_solve(
             diff_stat=snapshot.diff_stat,
             diff_excerpt=snapshot.diff_excerpt,
             changed_files=snapshot.changed_files,
+            apply_ref=getattr(snapshot, "baseline_ref", ""),
             models_used=tuple(models_used),
             providers_used=tuple(providers_used),
             input_tokens=token_totals[0],
