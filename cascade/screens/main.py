@@ -1242,11 +1242,23 @@ class MainScreen(Screen):
                     + _estimated_part(plan_cost, plan_source),
                     turns=recon_turns + (getattr(orchestrator, "last_rounds", None) or 0),
                 )
+                # The session cost indicator learns what the ledger learned:
+                # an empty cost_breakdown here left the status bar at $0.00
+                # for the whole cascade session while the run row was correct.
+                turn_cost = recon_cost + plan_cost
+                turn_estimated = (
+                    _estimated_part(recon_cost, recon_source)
+                    + _estimated_part(plan_cost, plan_source)
+                )
                 self._emit_for_run(
                     run, self._on_stream_done, provider_name, reply,
-                    getattr(usage, "prompt_total", 0) or 0,
-                    getattr(usage, "output", 0) or 0,
-                    (), (), terminal=True,
+                    recon_in + plan_in,
+                    recon_out + plan_out,
+                    (),
+                    ((provider_name, turn_cost),) if turn_cost else (),
+                    None,
+                    ESTIMATED if turn_estimated else REPORTED,
+                    terminal=True,
                 )
                 return
 
@@ -1346,11 +1358,24 @@ class MainScreen(Screen):
             # anchor is stale for this turn. Unknown is the honest display.
             self._emit_for_run(run, self.app.state.set_context_anchor, None)
             self._emit_for_run(run, self._refresh_context_display)
+            # The session cost indicator learns what the run row learned: an
+            # empty cost_breakdown here left the status bar at $0.00 for the
+            # whole cascade session while the ledger was correct.
+            run_cost = (spend.cost if spend else 0.0) + recon_cost + plan_cost
+            run_estimated = (
+                (spend.estimated_cost if spend else 0.0)
+                + _estimated_part(recon_cost, recon_source)
+                + _estimated_part(plan_cost, plan_source)
+            )
             self._emit_for_run(
                 run, self._on_stream_done, provider_name, full_text,
-                spend.input_tokens if spend else 0,
-                spend.output_tokens if spend else 0,
-                (), (), terminal=True,
+                (spend.input_tokens if spend else 0) + recon_in + plan_in,
+                (spend.output_tokens if spend else 0) + recon_out + plan_out,
+                (),
+                ((provider_name, run_cost),) if run_cost else (),
+                None,
+                ESTIMATED if run_estimated else REPORTED,
+                terminal=True,
             )
         except RunCancelled as exc:
             live_run.finish(RunOutcome.CANCELLED, error=str(exc))
