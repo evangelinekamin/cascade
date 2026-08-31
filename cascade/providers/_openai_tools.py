@@ -444,11 +444,16 @@ def _stream_round(
     still stream. Both callbacks are listener-only: neither touches the payload
     or the return, so a headless lane passing both None is bit-identical.
 
-    Retry is from birth only: a non-200 status, a connect error, or a read
-    timeout BEFORE the first ``data:`` byte is retried (reusing the shared
-    backoff), because nothing was billed or shown yet. Once a byte has streamed,
-    any failure raises -- replaying a partially-billed, partially-displayed
-    generation is never safe. ``RunCancelled`` propagates unwrapped.
+    Retry is from birth only WHEN THE ROUND IS DISPLAYED: a non-200 status, a
+    connect error, or a read timeout BEFORE the first ``data:`` byte is retried
+    (reusing the shared backoff), because nothing was billed or shown yet. Once
+    a byte has streamed to a listener, any failure raises -- replaying a
+    partially-displayed generation is never safe. A HEADLESS round (no
+    ``on_delta``, no ``on_tool_pending`` -- swarm workers, recon, agents) has
+    shown nothing anywhere, so a mid-stream cut (a truncated transport, a
+    dropped connection) retries from scratch too: one flaky SSE stream must not
+    fail a worker task and cascade into its dependents. The partial bill is
+    sunk either way. ``RunCancelled`` propagates unwrapped.
     """
     # Copy, never mutate: the caller's payload carries session_id / provider /
     # cache_control that must stay bit-identical across the loop's rounds.
@@ -457,6 +462,7 @@ def _stream_round(
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    headless = on_delta is None and on_tool_pending is None
     last_exc = None
     for attempt in range(_RETRY_ATTEMPTS):
         if check_cancelled is not None:
@@ -525,6 +531,18 @@ def _stream_round(
             }
         except RunCancelled:
             raise
+        except StreamAssemblyError as exc:
+            # Only the truncated-transport form, and only headless: nothing
+            # was displayed, so the round replays whole. Unsealable finish
+            # reasons (length, content_filter) are model decisions and raise.
+            if (
+                not headless
+                or not getattr(exc, "retryable_transport", False)
+                or attempt == _RETRY_ATTEMPTS - 1
+            ):
+                raise
+            delay, last_exc = None, exc
+            reason = "truncated stream"
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             if (
@@ -537,7 +555,7 @@ def _stream_round(
             last_exc = exc
             reason = f"HTTP {status}"
         except httpx.RequestError as exc:
-            if started or attempt == _RETRY_ATTEMPTS - 1:
+            if (started and not headless) or attempt == _RETRY_ATTEMPTS - 1:
                 raise
             delay, last_exc = None, exc
             reason = type(exc).__name__
@@ -569,7 +587,14 @@ class StreamAssemblyError(RuntimeError):
     RuntimeError`` funnel (:710-711) keeps treating it as a normal round
     failure, while callers that care can still catch it by type. Raised, never
     returned: a truncated stream must not masquerade as a finished turn.
+
+    ``retryable_transport`` marks the cut-transport form (no finish_reason, no
+    [DONE]): the wire failed, not the model, so a headless round may replay it.
+    The unsealable-finish forms keep the default False -- the model itself
+    stopped, and replaying would just hit the same limit again.
     """
+
+    retryable_transport = False
 
 
 class _ToolCallAccumulator:
@@ -687,10 +712,14 @@ class _ToolCallAccumulator:
         ``"tool_calls"``.
         """
         if self._finish_reason is None:
-            raise StreamAssemblyError(
+            exc = StreamAssemblyError(
                 "stream ended with no finish_reason and no [DONE]; the transport "
                 "was truncated and the message is incomplete"
             )
+            # A cut transport, not a model decision: a headless caller may
+            # safely retry the whole round, since nothing was displayed.
+            exc.retryable_transport = True
+            raise exc
         if self._finish_reason in _UNSEALABLE_FINISH_REASONS and self._calls:
             raise StreamAssemblyError(
                 f"stream truncated (finish_reason={self._finish_reason!r}) with "

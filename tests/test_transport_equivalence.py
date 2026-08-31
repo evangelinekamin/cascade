@@ -334,3 +334,54 @@ def test_streaming_with_listener_matches_blocking_return(scenario):
         assert "text_delta" in str_kinds
         assert "assistant_text" not in str_kinds, (
             "streaming must not re-emit streamed prose as assistant_text")
+
+
+# --------------------------------------------------------------------------- #
+# Headless truncation retry: a cut transport on a lane with no listeners
+# (swarm workers, recon, agents) retries from scratch instead of failing the
+# task -- nothing was displayed, so replay is safe. A lane that showed deltas
+# keeps the strict no-replay rule.
+# --------------------------------------------------------------------------- #
+
+class _FlakyStreamClient:
+    """First stream is cut before any finish_reason; later ones are whole."""
+
+    def __init__(self, body):
+        self._body = body
+        self.calls = 0
+
+    def stream(self, method, url, json=None, headers=None):
+        self.calls += 1
+        if self.calls == 1:
+            lines = to_sse(self._body, split="whole", done=False, include_finish=False)
+        else:
+            lines = to_sse(self._body, split="whole")
+        return _FakeStreamContext(lines)
+
+
+def test_headless_truncated_stream_is_retried(monkeypatch):
+    from cascade.providers import _openai_tools as ot
+
+    monkeypatch.setattr(ot, "_sleep_cancellably", lambda seconds, check: None)
+    client = _FlakyStreamClient(_final("recovered"))
+
+    result = ot._stream_round(
+        client, "url", {"model": "m", "messages": []}, {}, None, None, None,
+    )
+
+    assert client.calls == 2
+    assert result["choices"][0]["message"]["content"] == "recovered"
+
+
+def test_displayed_truncated_stream_still_raises(monkeypatch):
+    from cascade.providers import _openai_tools as ot
+
+    monkeypatch.setattr(ot, "_sleep_cancellably", lambda seconds, check: None)
+    client = _FlakyStreamClient(_final("shown"))
+
+    with pytest.raises(ot.StreamAssemblyError):
+        ot._stream_round(
+            client, "url", {"model": "m", "messages": []}, {}, None, None,
+            lambda fragment: None,
+        )
+    assert client.calls == 1  # partially-displayed output is never replayed

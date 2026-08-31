@@ -197,8 +197,14 @@ def test_stream_round_retries_before_first_byte_and_emits_notice(monkeypatch):
     assert len(client.stream_payloads) == 2  # one retry happened
 
 
-def test_stream_round_does_not_retry_after_first_byte(monkeypatch):
-    """A transport drop AFTER the first data: line raises -- never replayed."""
+def test_stream_round_does_not_retry_after_first_displayed_byte(monkeypatch):
+    """A transport drop after a DISPLAYED data: line raises -- never replayed.
+
+    The guard is about display, not billing: once a delta reached a listener,
+    replaying the generation could show the user the same prose twice. A
+    headless round (no listeners) retries instead -- covered by
+    test_headless_truncated_stream_is_retried in test_transport_equivalence.
+    """
     monkeypatch.setattr(_openai_tools, "_sleep_cancellably", lambda *a, **k: None)
     ctx = _FakeStreamContext([
         'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}',
@@ -209,8 +215,8 @@ def test_stream_round_does_not_retry_after_first_byte(monkeypatch):
 
     with pytest.raises(httpx.ReadError):
         _stream_round(client, "http://x", {"model": "m", "messages": []},
-                      {}, None, None, None)
-    # No second attempt: the partially-billed generation is not re-POSTed.
+                      {}, None, None, lambda fragment: None)
+    # No second attempt: the partially-displayed generation is not re-POSTed.
     assert len(client.stream_payloads) == 1
 
 
