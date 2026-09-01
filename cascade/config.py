@@ -454,6 +454,16 @@ class ConfigManager:
         openrouter's "deepseek/..." id to a self-hosted endpoint). With no
         explicit mode model, the new provider's own configured model applies.
         """
+        # Cascade mode is DEFINED as "the plan binding" -- the orchestrator is
+        # the participant the user addresses in a run. Deriving it live (unless
+        # the user writes an explicit `cascade:` block) keeps it in lockstep
+        # with plan; the static MODES copy is frozen at import from repo
+        # defaults, and reading it stamped the default plan model onto the
+        # active provider whenever /cascade was toggled on.
+        if mode_name == "cascade" and not isinstance(
+            self.data.get("modes", {}).get("cascade"), dict
+        ):
+            return self.get_mode_config("plan")
         base = dict(_DEFAULT_MODE_CONFIG.get(mode_name, {}))
         raw = self.data.get("modes", {}).get(mode_name, {})
         if isinstance(raw, dict):

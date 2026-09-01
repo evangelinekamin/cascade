@@ -857,8 +857,11 @@ class CommandHandler:
         if turning_on:
             state.mode_before_cascade = state.mode
             state.cascade_mode = True
+            # The LIVE plan binding, not the MODES table: the table is frozen
+            # at import from repo defaults, and using it stamped the default
+            # plan model onto the wrong provider for every cascade session.
             self._set_active_mode_and_provider(
-                MODES[CASCADE_MODE]["provider"], CASCADE_MODE,
+                cli_app.config.get_mode_provider(CASCADE_MODE), CASCADE_MODE,
             )
             roles = "\n".join(f"  {line}" for line in describe_roles(cli_app.config))
             self._post_system(

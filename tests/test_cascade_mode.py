@@ -486,3 +486,43 @@ def test_a_queued_replay_runs_the_saved_plan_without_an_orchestrator(
     assert len(runmod.run_cascade.call_args.kwargs["orchestrator_plan"]) == 1
     # Picked up once: a second prompt must not silently rerun the same plan.
     assert app.state.pending_plan_path == ""
+
+
+def test_cascade_mode_follows_the_live_plan_binding(tmp_path):
+    """Cascade mode is defined as "the plan binding" (theme.py), but it read
+    the repo-default pair frozen at import: entering /cascade stamped
+    claude-opus-5 onto the live claude provider regardless of the user's
+    modes: block -- mislabeling every run and, worse, leaving the claude
+    lane running opus for ordinary chat afterward.
+    """
+    import yaml
+
+    from cascade.config import ConfigManager
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump({
+        "modes": {
+            "plan": {"provider": "openrouter", "model": "moonshotai/kimi-k3"},
+        },
+    }))
+    cm = ConfigManager(str(config_path))
+
+    assert cm.get_mode_provider("cascade") == "openrouter"
+    assert cm.get_mode_config("cascade")["model"] == "moonshotai/kimi-k3"
+
+
+def test_an_explicit_cascade_mode_block_still_wins(tmp_path):
+    import yaml
+
+    from cascade.config import ConfigManager
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump({
+        "modes": {
+            "plan": {"provider": "openrouter", "model": "moonshotai/kimi-k3"},
+            "cascade": {"provider": "openrouter", "model": "openai/gpt-5.6-luna"},
+        },
+    }))
+    cm = ConfigManager(str(config_path))
+
+    assert cm.get_mode_config("cascade")["model"] == "openai/gpt-5.6-luna"
