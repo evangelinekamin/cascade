@@ -13,6 +13,7 @@ from textual.widgets import Static
 from ..context.cost_source import ESTIMATED, UNKNOWN, format_money
 from ..models import display_name
 from ..theme import MODES, PALETTE
+from ..ui.grid import fit
 from ..ui.ledger import fields, fitted
 
 # The one spelling of "nothing yet". A value that has never been measured is a
@@ -156,7 +157,17 @@ class StatusBar(Static):
             remaining -= amount
             return amount
 
-        lead_w = take(2)
+        # The whole bottom chrome shares the transcript's left edge: the row
+        # opens on the prose column, so the eye finds the same edge whether it
+        # is reading a turn, the prompt, or the status (Samara pp.25-29).
+        #
+        # The indent is all or nothing. A partial one would be a third column
+        # position -- the exact defect this alignment exists to remove -- so on
+        # a terminal too narrow to carry both the indent and the figures, the
+        # figures win and the row starts flush (Tufte pp.50-51).
+        grid = fit(width)
+        lead = grid.gutter + grid.spine
+        lead_w = take(lead if width - lead >= self._data_floor() else 0)
         mode_w = take(6)
         # Identity is funded in two passes. The first buys the MODEL only: the
         # allocator is greedy in slot order, and funding the whole identity up
@@ -182,6 +193,10 @@ class StatusBar(Static):
             (self._render_cost(cost_w), cost_w, PALETTE.text_dim, "left"),
             (self._render_location(location_w), location_w, None, "right"),
         ], fill=width)
+
+    def _data_floor(self) -> int:
+        """Cells the row's measurements need before any of them is clipped."""
+        return 6 + self._identity_width(with_lane=False) + 18 + 12 + 10
 
     def _identity_width(self, with_lane: bool = True) -> int:
         """Cells the identity slot wants, capped at the old fixed 26.
@@ -212,7 +227,13 @@ class StatusBar(Static):
         if not name:
             return fitted(lane, width, style=PALETTE.text_dim)
         out = Text(name, style=PALETTE.text)
-        if lane and cell_len(name) + 3 + cell_len(lane) <= width:
+        # The air is measured inside the slot, not requested alongside it.
+        # _identity_width asks for two spare cells, but the allocator is
+        # greedy and a squeezed row grants fewer, so a slot that fits the lane
+        # exactly used to spend the word space and set "kimi" flush against
+        # the occupancy bar (Bringhurst pp.35-36). The lane is the field's
+        # cheapest value, so the lane goes first and the air stays.
+        if lane and cell_len(name) + 3 + cell_len(lane) <= width - 2:
             out.append(" · ", style=PALETTE.faint)
             out.append(lane, style=PALETTE.muted)
         return fitted(out, width)

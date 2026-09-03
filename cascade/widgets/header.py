@@ -16,7 +16,8 @@ from textual.widgets import Static
 from ..commands import live_mode_bindings
 from ..theme import MODES, PALETTE, PROVIDER_ORDER, get_provider_tint
 from ..ui.banner import render_banner
-from ..ui.ledger import fields, section_rule, stack
+from ..ui.grid import fit, lead as _lead
+from ..ui.ledger import fields, fitted, section_rule, stack
 
 
 def _project_snapshot(cwd: str) -> dict[str, str | bool]:
@@ -75,6 +76,42 @@ def _relative_time(value: str) -> str:
         return f"{hours}h ago" if hours else "just now"
     except Exception:
         return "recently"
+
+
+# The five data cells of a provider row, at the widths a wide terminal funds.
+NAME_W, MODEL_W, AUTH_W, LATENCY_W, STATE_MIN = 12, 32, 14, 10, 24
+
+
+def _row_fields(budget: int) -> tuple[int, int, int, int, int]:
+    """Widths for one provider row's cells, in the order the row gives them up.
+
+    A row is read for the lane and for what the lane is bound to, so those two
+    hold their cells. The auth cell repeats what an unconfigured state already
+    says and the latency probe has nothing to report on a lane with no key, so
+    the pair leaves first, and the model id yields width before the state
+    does. Handing the whole deficit to the last field instead -- which is what
+    measuring every cell from the prose column did -- clipped every state on
+    an eighty-column terminal to one glyph (Tufte pp.50-51: the cells go to
+    what varies).
+    """
+    name = min(NAME_W, budget)
+    rest = max(0, budget - name)
+    instruments = MODEL_W + LATENCY_W + STATE_MIN
+    auth = AUTH_W if rest >= instruments + AUTH_W else 0
+    latency = LATENCY_W if rest >= instruments + auth else 0
+    model = max(0, min(MODEL_W, rest - auth - latency - STATE_MIN))
+    return name, model, auth, latency, max(0, rest - model - auth - latency)
+
+
+def _spaced(value: str, width: int) -> Text:
+    """Clip a cell one column short of its field.
+
+    A value clipped to the full field width ends flush against its neighbour
+    and the two read as one word ("...provid…0 changed"). A word space is
+    either a space or it is nothing (Bringhurst pp.35-36), so the field always
+    keeps a column of air.
+    """
+    return fitted(value, max(0, width - 1))
 
 
 class WelcomeHeader(Static):
@@ -194,18 +231,19 @@ class WelcomeHeader(Static):
 
     def _project_rows(self, width: int) -> list[Text]:
         p = self._project
+        lead = _lead(width)
         specs = [
-            ("", p["name"], p["path"], p["runtime"], False),
-            ("", p["branch"], p["changes"], p["tree"], bool(p["dirty"])),
-            ("", "tests", p["tests"], "not run yet", False),
+            (p["name"], p["path"], p["runtime"], False),
+            (p["branch"], p["changes"], p["tree"], bool(p["dirty"])),
+            ("tests", p["tests"], "not run yet", False),
         ]
         rows = []
-        for index, (label, first, second, third, warn) in enumerate(specs):
+        for index, (first, second, third, warn) in enumerate(specs):
             rows.append(fields([
-                (label, min(12, width), PALETTE.text_dim, "left"),
-                (first, min(26, max(0, width - 12)), f"bold {PALETTE.bright}" if index == 0 else PALETTE.text, "left"),
-                (second, min(38, max(0, width - 38)), PALETTE.text, "left"),
-                (third, max(0, width - 76), PALETTE.warn if warn else PALETTE.text_dim, "left"),
+                ("", lead, None, "left"),
+                (_spaced(first, 26), 26, f"bold {PALETTE.bright}" if index == 0 else PALETTE.text, "left"),
+                (_spaced(second, 38), 38, PALETTE.text, "left"),
+                (_spaced(third, max(0, width - lead - 64)), max(0, width - lead - 64), PALETTE.warn if warn else PALETTE.text_dim, "left"),
             ], fill=width))
         return rows
 
@@ -220,13 +258,18 @@ class WelcomeHeader(Static):
             title = str(session.get("title") or "untitled session")
             count = int(session.get("message_count") or 0)
             action = "↵ resume" if index == 0 else ""
+            lead = _lead(width)
+
+            def rest(consumed: int) -> int:
+                return max(0, width - lead - consumed)
+
             rows.append(fields([
-                ("", min(4, width), None, "left"),
-                (_relative_time(str(session.get("updated_at") or "")), min(10, max(0, width - 4)), PALETTE.text_dim, "left"),
-                (str(session.get("id") or ""), min(18, max(0, width - 14)), PALETTE.bright if index == 0 else PALETTE.text, "left"),
-                (title, min(56, max(0, width - 32)), PALETTE.text, "left"),
-                (f"{count} msgs", min(20, max(0, width - 88)), PALETTE.text_dim, "left"),
-                (action, max(0, width - 108), PALETTE.accent, "left"),
+                ("", lead, None, "left"),
+                (_spaced(_relative_time(str(session.get("updated_at") or "")), min(10, rest(0))), min(10, rest(0)), PALETTE.text_dim, "left"),
+                (_spaced(str(session.get("id") or ""), min(18, rest(10))), min(18, rest(10)), PALETTE.bright if index == 0 else PALETTE.text, "left"),
+                (_spaced(title, min(56, rest(28))), min(56, rest(28)), PALETTE.text, "left"),
+                (_spaced(f"{count} msgs", min(20, rest(84))), min(20, rest(84)), PALETTE.text_dim, "left"),
+                (action, rest(104), PALETTE.accent, "left"),
             ], fill=width))
         return rows
 
@@ -305,16 +348,27 @@ class ProviderGhostTable(Static):
             # quietest readable tier, not at the 3.0:1 hint tier.
             base = PALETTE.bright if active else PALETTE.text if configured else PALETTE.muted
             tint = get_provider_tint(name) if configured else PALETTE.ghost
+            grid = fit(width)
+            # Every remaining field is measured from the prose column rather
+            # than from the screen edge, so widening the lead does not silently
+            # push the last column off the row.
+            name_w, model_w, auth_w, latency_w, state_w = _row_fields(
+                max(0, width - _lead(width))
+            )
             row = fields([
-                ("", min(2, width), None, "left"),
-                ("▌", min(2, max(0, width - 2)), tint, "left"),
-                (name, min(12, max(0, width - 4)), base, "left"),
-                (model, min(32, max(0, width - 16)), base, "left"),
-                (auth, min(14, max(0, width - 48)), PALETTE.text_dim if configured else PALETTE.muted, "left"),
+                # The lane marker lands on the last gutter cell and the name
+                # opens on the prose column, so a provider row shares its left
+                # edge with a transcript turn (Samara pp.27-29).
+                ("", max(0, min(grid.gutter - 1, width)), None, "left"),
+                ("▌", min(1, max(0, width - grid.gutter + 1)), tint, "left"),
+                ("", max(0, min(grid.spine, width - grid.gutter)), None, "left"),
+                (name, name_w, base, "left"),
+                (model, model_w, base, "left"),
+                (auth, auth_w, PALETTE.text_dim if configured else PALETTE.muted, "left"),
                 # Trailing spaces: a right-aligned value would otherwise end
                 # flush against the state column and read as one word.
-                (f"{latency}  ", min(10, max(0, width - 62)), PALETTE.text_dim if configured else PALETTE.muted, "right"),
-                (state, max(0, width - 72), PALETTE.accent if active else PALETTE.text_dim if configured else PALETTE.muted, "left"),
+                (f"{latency}  ", latency_w, PALETTE.text_dim if configured else PALETTE.muted, "right"),
+                (state, state_w, PALETTE.accent if active else PALETTE.text_dim if configured else PALETTE.muted, "left"),
             ], fill=width)
             if active:
                 row.stylize(f"on {PALETTE.surface}")

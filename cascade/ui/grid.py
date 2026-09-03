@@ -42,3 +42,14 @@ def fit(width: int) -> Grid:
     gutter = min(7, max(0, width - SPINE - 1))
     prose = max(1, width - gutter - SPINE)
     return Grid(gutter, SPINE, prose, 0)
+
+
+def lead(width: int) -> int:
+    """Cells before the prose column: the ledger's gutter plus its spine.
+
+    Anything that stacks on the transcript -- a composer, a menu, a mode
+    strip -- starts its text here, because the column belongs to the page and
+    not to the widget occupying it.
+    """
+    grid = fit(width)
+    return min(width, grid.gutter + grid.spine)

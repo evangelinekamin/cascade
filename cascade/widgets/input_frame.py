@@ -13,6 +13,7 @@ from textual.reactive import reactive
 
 from ..theme import MODE_CYCLE, MODES, PALETTE, get_provider_tint
 from ..commands import get_matching_commands, is_known_command, live_mode_bindings
+from ..ui.grid import fit, lead
 from ..ui.ledger import fields, section_rule, stack
 from .autocomplete import AutocompleteDropdown
 
@@ -432,7 +433,7 @@ class ComposerRule(Static):
 
     def render(self) -> Text:
         width = max(1, self.size.width or 80)
-        accent = min(9, width)
+        accent = min(fit(width).gutter, width)
 
         # Settled: either the ordinary hairline or the standing cascade tint.
         if not self.is_sweeping:
@@ -473,17 +474,19 @@ class FramedInput(Widget):
         padding: 0;
         layout: horizontal;
     }}
+    /* The tint and the caret occupy the transcript's gutter and spine, so a
+       prompt does not move sideways when it is submitted (Vignelli p.92).
+       The widths are only the wide-ledger defaults; on_resize replaces them
+       from fit(), whose gutter narrows to seven below 100 columns. */
     FramedInput #provider_tint {{
-        width: 2;
-        min-width: 2;
-        max-width: 2;
+        width: 9;
         height: 1;
+        text-align: right;
     }}
     FramedInput #prompt_char {{
-        width: 2;
-        min-width: 2;
-        max-width: 2;
+        width: 3;
         height: 1;
+        text-align: center;
     }}
     FramedInput #main_input {{
         /* Height belongs to ChatTextArea, which sizes itself to its content
@@ -524,11 +527,29 @@ class FramedInput(Widget):
 
     def on_mount(self) -> None:
         self._apply_accent()
+        self._apply_grid()
 
     def on_resize(self, event: events.Resize) -> None:
         """Drop the keycap hints on narrow panes; they are never load-bearing."""
+        self._apply_grid(event.size.width)
         try:
             self.query_one("#composer_hints").display = event.size.width >= 80
+        except Exception:
+            pass
+
+    def _apply_grid(self, width: int | None = None) -> None:
+        """Seat the row on the transcript's columns.
+
+        The tint sits at the end of the gutter, the caret on the spine, and the
+        composer starts where prose starts -- the same columns MessageWidget
+        gives a submitted turn, so nothing shifts on Enter. The widths come
+        from fit() rather than constants because the gutter is seven cells
+        below 100 columns.
+        """
+        grid = fit(width or self.size.width or 140)
+        try:
+            self.query_one("#provider_tint").styles.width = grid.gutter
+            self.query_one("#prompt_char").styles.width = grid.spine
         except Exception:
             pass
 
@@ -587,7 +608,7 @@ class ModeSwitcher(Static):
     def render(self) -> Text:
         width = max(1, self.size.width or 80)
         columns = 4 if width >= 72 else 2
-        field_width = max(12, min(16, (width - 4) // columns))
+        field_width = max(12, min(16, (width - lead(width)) // columns))
         bindings = _live_bindings(self)
         available = set(self._providers) if self._providers else {
             bindings[name]["provider"] for name in MODE_CYCLE
@@ -614,7 +635,10 @@ class ModeSwitcher(Static):
             models.append(model)
 
         def row(items: list[Text]) -> Text:
-            values = [("", 4, None, "left")]
+            # The strip opens directly above the composer, so its columns
+            # start where the composer's text starts -- the ledger's gutter
+            # plus spine, not a literal four that used to match it.
+            values = [("", lead(width), None, "left")]
             values.extend((item, field_width, None, "left") for item in items)
             return fields(values, fill=width)
 

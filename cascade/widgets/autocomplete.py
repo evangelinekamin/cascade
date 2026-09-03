@@ -12,6 +12,8 @@ from textual.widgets import Static
 
 from ..theme import PALETTE
 from ..commands import CommandDef
+from ..ui.grid import fit
+from ..ui.ledger import fields
 
 
 class CommandSuggestion(Static):
@@ -21,7 +23,10 @@ class CommandSuggestion(Static):
     CommandSuggestion {{
         height: 1;
         width: 100%;
-        padding: 0 1;
+        /* No padding: the row seats itself on the ledger columns in render(),
+           the way every other row on this screen does. A literal one-cell
+           inset put the menu two columns left of the composer it annotates. */
+        padding: 0;
     }}
     CommandSuggestion.selected {{
         background: {PALETTE.edge};
@@ -35,15 +40,23 @@ class CommandSuggestion(Static):
             self.add_class("selected")
 
     def render(self) -> Text:
-        t = Text()
-        if self.has_class("selected"):
-            t.append("\u258c", style=f"bold {PALETTE.accent}")
-        else:
-            t.append(" ")
-        t.append(f"/{self._cmd.name}", style=f"bold {PALETTE.bright}")
-        t.append("  ", style="")
-        t.append(self._cmd.description, style=PALETTE.faint)
-        return t
+        width = max(1, self.size.width or 80)
+        grid = fit(width)
+        # The selection marker is the composer's provider tint column: last
+        # cell of the gutter, so the command name lands on the prose column.
+        marker = Text(
+            "\u258c" if self.has_class("selected") else " ",
+            style=f"bold {PALETTE.accent}",
+        )
+        body = Text()
+        body.append(f"/{self._cmd.name}", style=f"bold {PALETTE.bright}")
+        body.append("  ")
+        body.append(self._cmd.description, style=PALETTE.faint)
+        return fields([
+            (marker, grid.gutter, None, "right"),
+            ("", grid.spine, None, "left"),
+            (body, grid.prose, None, "left"),
+        ], fill=width)
 
 
 class AutocompleteDropdown(Widget):

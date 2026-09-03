@@ -127,8 +127,7 @@ def test_no_data_string_in_the_ghost_tier():
 
 def test_a_write_blocks_line_count_is_readable():
     rendered = WriteBlock("a.py", "one\ntwo\n").render()
-    top = rendered.renderables[0]
-    assert "2 lines" in _spans_styled(top, PALETTE.muted)
+    assert "2 lines" in _spans_styled(rendered, PALETTE.muted)
 
 
 # --- 5. the tool ledger names the call --------------------------------------

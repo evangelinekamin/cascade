@@ -136,3 +136,22 @@ def test_muted_is_an_honest_reading_tier():
     variables = theme_variables()
     assert variables["muted"] == PALETTE.muted
     assert {"bright", "text", "text-dim", "faint", "ghost"} <= set(variables)
+
+
+def test_highlighted_code_is_readable_on_the_code_row():
+    """Every colour the syntax theme can paint clears AA on the code fill.
+
+    Code rows sit on PALETTE.surface and the token's own background is
+    stripped (see code_block._ink_only), so a token's legibility is decided
+    against the ledger, not against the pygments theme's assumed backdrop.
+    Whitespace is excluded because it paints no glyph to read.
+    """
+    from cascade.widgets.code_block import LedgerSyntaxStyle
+
+    failures = {
+        str(token): _contrast(f"#{style['color']}", PALETTE.surface)
+        for token, style in LedgerSyntaxStyle
+        if style.get("color") and "Whitespace" not in str(token)
+        and _contrast(f"#{style['color']}", PALETTE.surface) < 4.5
+    }
+    assert not failures, failures
