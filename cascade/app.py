@@ -4,6 +4,7 @@ Gets providers, config, hooks, tools for free via the CLI app.
 """
 
 import asyncio
+import json
 import os
 import sys
 from collections import OrderedDict
@@ -443,11 +444,44 @@ class CascadeTUI(App):
             self.db.append_message_part(message_id, seq, part)
 
     def finish_turn(
-        self, message_id: str, content: str, token_count: int = 0,
+        self,
+        message_id: str,
+        content: str,
+        token_count: int = 0,
+        metadata: "dict | None" = None,
     ) -> None:
-        """Close a turn row: store its prose and mark it done."""
-        if message_id:
-            self.db.complete_message(message_id, content, token_count)
+        """Close a turn row: store its prose, its facts, and mark it done.
+
+        ``metadata`` carries the per-turn facts only known once the turn is
+        over -- which model produced it, and where its cost figure came from.
+        They are merged onto whatever the row already holds, so the branching
+        bookkeeping written at begin_turn survives.
+
+        The merge writes the messages table directly because ``HistoryDB`` has
+        no metadata writer and that module is not this pass's to change; the
+        natural home for this is a ``merge_message_metadata`` there.
+        """
+        if not message_id:
+            return
+        self.db.complete_message(message_id, content, token_count)
+        facts = {key: value for key, value in (metadata or {}).items() if value}
+        if not facts:
+            return
+        try:
+            connection = self.db._conn
+            row = connection.execute(
+                "SELECT metadata FROM messages WHERE id = ?", (message_id,),
+            ).fetchone()
+            stored = json.loads(row["metadata"]) if row else {}
+            connection.execute(
+                "UPDATE messages SET metadata = ? WHERE id = ?",
+                (json.dumps({**stored, **facts}), message_id),
+            )
+            connection.commit()
+        except Exception:
+            # A turn's prose is already safely on disk; a lost label is a
+            # degraded row, not a lost one.
+            pass
 
     def record_message(
         self,

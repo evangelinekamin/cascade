@@ -21,6 +21,7 @@ from textual.widgets import Static
 from ..context.cost_source import (
     ESTIMATED,
     REPORTED,
+    SUBSCRIPTION,
     UNKNOWN as UNKNOWN_SOURCE,
     estimated_part as _estimated_part,
 )
@@ -50,6 +51,7 @@ from ..hooks import HookContext, HookEvent
 from ..keybindings import ChordManager, ChordState
 from ..swarm.events import RunPhase
 from ..swarm.lifecycle import RunCancelled, RunContext
+from ..swarm.roles import ROUTER
 from ..swarm.outcome import RunOutcome
 
 
@@ -59,6 +61,44 @@ def summarize_user_prompt(prompt: str) -> str:
     if line_count >= 2:
         return f"[pasted content 1 + {line_count - 1} lines]"
     return prompt
+
+
+def router_participant(decision) -> dict:
+    """The routing call, written down as the participant it is.
+
+    The router classifies every prompt on its own lane and spends real tokens
+    doing it, and its spend used to be recorded as REPORTED whatever it was --
+    including the 0.0 that a gateway reporting nothing produces. A gateway that
+    reports nothing has not reported a zero, so an unreported figure is priced
+    from the rate table on the router's own model and labelled as arithmetic.
+    """
+    from ..context.pricing import priced_cost
+
+    lane = str(getattr(decision, "router_provider", "") or "")
+    model = str(getattr(decision, "router_model", "") or "")
+    input_tokens = int(getattr(decision, "input_tokens", 0) or 0)
+    output_tokens = int(getattr(decision, "output_tokens", 0) or 0)
+    reported = float(getattr(decision, "cost", 0.0) or 0.0)
+    if reported:
+        cost, source = reported, REPORTED
+    else:
+        cost, source = priced_cost(
+            lane, model, Usage(input=input_tokens, output=output_tokens),
+        )
+        cost, source = (cost or 0.0), source
+    return {
+        "role": ROUTER,
+        "lane": lane,
+        "model": model,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_read": 0,
+        "cache_write": 0,
+        "turns": 1,
+        "cost": cost,
+        "cost_source": source,
+        "count": 1,
+    }
 
 
 # Friendlier "preparing" verbs for the tools whose argument stream is the wait
@@ -593,7 +633,11 @@ class MainScreen(Screen):
 
         # Mount user message widget and trim overflow
         chat = self.query_one(ChatHistory)
-        chat.mount(MessageWidget("you", summarize_user_prompt(prompt)))
+        chat.mount(MessageWidget(
+            "you",
+            summarize_user_prompt(prompt),
+            timestamp=time.strftime("%H:%M"),
+        ))
         self.call_later(chat.trim_overflow)
         self._scroll_chat_end(chat, force=True)
 
@@ -614,8 +658,14 @@ class MainScreen(Screen):
             self._thinking.start(self._active_provider)
         self.app.state.set_thinking(self._active_provider, True)
 
-        # Mount a StreamMessage that will accumulate chunks
-        self._stream_msg = StreamMessage(self._active_provider)
+        # Mount a StreamMessage that will accumulate chunks. It is named from
+        # the first frame: the gutter names the MODEL, and waiting for the
+        # closing receipt to supply one left every live answer labelled with a
+        # clipped billing lane ("openrout...") for its whole duration.
+        self._stream_msg = StreamMessage(
+            self._active_provider,
+            model=self._effective_provider(self._active_provider)[1],
+        )
         chat.mount(self._stream_msg)
         self._scroll_chat_end(chat, force=True)
 
@@ -965,9 +1015,19 @@ class MainScreen(Screen):
                 decision = select_workflow(cli_app, prompt, self._mode)
             run.checkpoint()
             run.add_tokens(decision.input_tokens, decision.output_tokens)
-            # The router's cost is `usage.cost or 0.0`: non-zero only when the
-            # routing provider reported one.
-            run.add_cost(decision.cost, REPORTED)
+            # The router is a participant, not an anonymous overhead: it runs
+            # on its own lane and model, so it is credited under its own name
+            # and its cost is priced when the gateway reported none.
+            router = router_participant(decision)
+            run.add_cost(router["cost"], router["cost_source"])
+            run.record_participant(
+                router["role"], router["lane"], router["model"],
+                input_tokens=router["input_tokens"],
+                output_tokens=router["output_tokens"],
+                turns=router["turns"],
+                cost=router["cost"],
+                cost_source=router["cost_source"],
+            )
             self._last_route_decision = decision
             run.annotate(
                 route=decision.workflow.value,
@@ -1177,10 +1237,47 @@ class MainScreen(Screen):
             ) or orchestration.get("provider_preferences", {}) or {}
             return _lane_provider(cli_app, role.provider, role.model, dict(prefs))
 
+        def participant(
+            role_name: str, *, input_tokens: int = 0, output_tokens: int = 0,
+            cache_read: int = 0, cache_write: int = 0, turns: int = 0,
+            cost: float = 0.0, cost_source: str = UNKNOWN_SOURCE, count: int = 1,
+        ) -> None:
+            """Write one role's own figures into the run, under its own name.
+
+            The run already computes every figure per role and used to throw
+            the labels away, leaving a five-participant run described by one
+            provider and one model (Norman pp.20-23).
+            """
+            role = roles[role_name]
+            live_run.record_participant(
+                role_name, role.provider, role.model,
+                input_tokens=input_tokens, output_tokens=output_tokens,
+                cache_read=cache_read, cache_write=cache_write, turns=turns,
+                cost=cost, cost_source=cost_source, count=count,
+            )
+
+        # The run row's own lane and model are the ORCHESTRATOR's: it is the
+        # participant the user addressed, and one row can only name one author.
+        # Everyone else appears in metadata.participants.
         live_run = run or RunContext(
             objective=prompt, workflow="cascade", provider=provider_name,
         )
-        live_run.start(workflow="cascade")
+        live_run.start(
+            workflow="cascade",
+            # str(): both ledger columns are TEXT, and the row is written
+            # before anything has had a chance to validate the config.
+            provider=str(roles[ORCHESTRATOR].provider),
+            model=str(roles[ORCHESTRATOR].model),
+        )
+        # Declared here, before a single task runs. The run's participants are
+        # only recorded once their figures are known -- which is after the
+        # swarm has returned and written every task row -- so a lane map built
+        # from participants alone is empty for exactly the window the rows are
+        # written in, and each row falls back to the orchestrator's lane.
+        for role_name in (ORCHESTRATOR, WORKER, VERIFIER, RECON):
+            declared = roles.get(role_name)
+            if declared is not None:
+                live_run.register_lane(declared.model, declared.provider)
 
         events: list = []
 
@@ -1240,6 +1337,11 @@ class MainScreen(Screen):
             # Recon's round trips, credited like its tokens. None (a provider
             # that does not track rounds) credits nothing rather than a zero.
             recon_turns = getattr(recon_provider, "last_rounds", None) or 0
+            participant(
+                RECON, input_tokens=recon_in, output_tokens=recon_out,
+                cache_read=recon_cache_read, cache_write=recon_cache_write,
+                turns=recon_turns, cost=recon_cost, cost_source=recon_source,
+            )
             briefing = report.as_briefing()
             planning_context = (
                 f"{context}\n\n{briefing}" if context and briefing
@@ -1312,6 +1414,13 @@ class MainScreen(Screen):
                     if isinstance(usage, Usage) else (None, UNKNOWN_SOURCE)
                 )
                 plan_cost = plan_cost or 0.0
+                participant(
+                    ORCHESTRATOR, input_tokens=plan_in, output_tokens=plan_out,
+                    cache_read=getattr(usage, "cache_read", 0) or 0,
+                    cache_write=getattr(usage, "cache_write", 0) or 0,
+                    turns=getattr(orchestrator, "last_rounds", None) or 0,
+                    cost=plan_cost, cost_source=plan_source,
+                )
                 live_run.finish(
                     RunOutcome.SUCCEEDED,
                     input_tokens=recon_in + plan_in,
@@ -1326,7 +1435,8 @@ class MainScreen(Screen):
                 # The session cost indicator learns what the ledger learned:
                 # an empty cost_breakdown here left the status bar at $0.00
                 # for the whole cascade session while the run row was correct.
-                turn_cost = recon_cost + plan_cost
+                # The figures now travel as participants, so the only thing
+                # still computed flat is the turn's provenance label.
                 turn_estimated = (
                     _estimated_part(recon_cost, recon_source)
                     + _estimated_part(plan_cost, plan_source)
@@ -1336,9 +1446,14 @@ class MainScreen(Screen):
                     recon_in + plan_in,
                     recon_out + plan_out,
                     (),
-                    ((provider_name, turn_cost),) if turn_cost else (),
+                    # No flat cost: the participants below carry every figure
+                    # with the model that spent it, and crediting both would
+                    # double-count the turn.
+                    (),
                     None,
                     ESTIMATED if turn_estimated else REPORTED,
+                    0,
+                    tuple(live_run.participants),
                     terminal=True,
                 )
                 return
@@ -1430,6 +1545,29 @@ class MainScreen(Screen):
             plan_cache_read = getattr(plan_usage, "cache_read", 0) or 0
             plan_cache_write = getattr(plan_usage, "cache_write", 0) or 0
             plan_turns = getattr(orchestrator, "last_rounds", None) or 0
+            participant(
+                ORCHESTRATOR, input_tokens=plan_in, output_tokens=plan_out,
+                cache_read=plan_cache_read, cache_write=plan_cache_write,
+                turns=plan_turns, cost=plan_cost, cost_source=plan_source,
+            )
+            # The workers are one participant with a count: they all ran the
+            # same model, and `spend` is their shared running total. An
+            # escalation that took a task over is folded in here too -- the
+            # Spend has no per-model split to give -- which is why the count
+            # is tasks, not models.
+            participant(
+                WORKER,
+                input_tokens=spend.input_tokens if spend else 0,
+                output_tokens=spend.output_tokens if spend else 0,
+                cache_read=spend.cache_read if spend else 0,
+                cache_write=spend.cache_write if spend else 0,
+                turns=getattr(spend, "turns", 0) if spend else 0,
+                cost=spend.cost if spend else 0.0,
+                cost_source=(
+                    ESTIMATED if (spend and spend.estimated_cost) else REPORTED
+                ),
+                count=max(1, len(result.plan)),
+            )
             live_run.finish(
                 result.outcome,
                 input_tokens=(spend.input_tokens if spend else 0) + recon_in + plan_in,
@@ -1451,8 +1589,8 @@ class MainScreen(Screen):
             self._emit_for_run(run, self._refresh_context_display)
             # The session cost indicator learns what the run row learned: an
             # empty cost_breakdown here left the status bar at $0.00 for the
-            # whole cascade session while the ledger was correct.
-            run_cost = (spend.cost if spend else 0.0) + recon_cost + plan_cost
+            # whole cascade session while the ledger was correct. The figures
+            # travel as participants; this is only the provenance label.
             run_estimated = (
                 (spend.estimated_cost if spend else 0.0)
                 + _estimated_part(recon_cost, recon_source)
@@ -1463,9 +1601,13 @@ class MainScreen(Screen):
                 (spend.input_tokens if spend else 0) + recon_in + plan_in,
                 (spend.output_tokens if spend else 0) + recon_out + plan_out,
                 (),
-                ((provider_name, run_cost),) if run_cost else (),
+                # See the conversation branch: participants carry the figures,
+                # so a flat credit here would count the run twice.
+                (),
                 None,
                 ESTIMATED if run_estimated else REPORTED,
+                0,
+                tuple(live_run.participants),
                 terminal=True,
             )
         except RunCancelled as exc:
@@ -1740,13 +1882,13 @@ class MainScreen(Screen):
 
             self._emit_for_run(run, self.app.state.set_context_anchor, prov.last_round_usage)
             live_run.finish(RunOutcome.SUCCEEDED)
-            from ..context.pricing import priced_cost
-
             # A latency fallback ran this on a different, paid provider.
             served = getattr(prov, "last_served_by", None)
             billed_provider = served[0] if served else provider_name
             billed_model = (served[1] if served else None) or prov.config.model
-            turn_cost, cost_source = priced_cost(billed_provider, billed_model, usage)
+            turn_cost, cost_source = self._price_turn(
+                billed_provider, billed_model, usage,
+            )
             self._emit_for_run(
                 run,
                 self._on_stream_done,
@@ -2257,7 +2399,8 @@ class MainScreen(Screen):
             follow = self._should_follow_chat(chat)
             # A StreamMessage (not a plain MessageWidget) so fenced code and
             # tables in mid-turn narration render the same as in a final answer.
-            body = StreamMessage(provider or self._active_provider)
+            lane = provider or self._active_provider
+            body = StreamMessage(lane, model=self._effective_provider(lane)[1])
             chat.mount(body)
             body.feed(text)
             body.finish()
@@ -2276,7 +2419,8 @@ class MainScreen(Screen):
             return self._live_narration
         try:
             chat = self.query_one(ChatHistory)
-            body = StreamMessage(provider or self._active_provider)
+            lane = provider or self._active_provider
+            body = StreamMessage(lane, model=self._effective_provider(lane)[1])
             chat.mount(body)
             self._live_narration = body
             return body
@@ -2406,7 +2550,11 @@ class MainScreen(Screen):
                 # gets the SAME fenced-code-block and table handling as the
                 # streaming path -- a plain MessageWidget renders raw ``` as
                 # text, losing code blocks.
-                answer = StreamMessage(provider, started_at=turn_started_at)
+                answer = StreamMessage(
+                    provider,
+                    model=self._effective_provider(provider)[1],
+                    started_at=turn_started_at,
+                )
                 chat.mount(answer)
                 answer.feed(full_text)
                 answer.set_metadata(
@@ -2427,41 +2575,53 @@ class MainScreen(Screen):
         # State feeds the model on the next turn, so it gets the projection
         # that includes what was RUN -- prose alone invites the model to redo
         # reads and edits it already performed.
+        # Credit the endpoint that actually served the turn: a latency
+        # fallback runs on a PAID provider, and crediting it to the free
+        # self-hosted lane would report $0.00 for real spend. The source
+        # rides along so the receipt can mark a rate-table figure as one.
+        billed_provider, billed_model = self._effective_provider(provider)
+        turn_cost, cost_source = 0.0, ""
+        if usage is not None:
+            turn_cost, cost_source = self._price_turn(
+                billed_provider, billed_model, usage,
+            )
+        # Tufte pp.179-181: the label belongs on the datum. The model and the
+        # provenance are stamped onto the message as it is written, so a
+        # resumed session reads them back instead of reconstructing them from
+        # whatever the lane happens to be configured with later.
+        facts = {"model": billed_model, "cost_source": cost_source or ESTIMATED}
         self.app.state.add_message(
             provider, to_context(parts) if parts else full_text, tokens=total,
+            metadata=dict(facts),
         )
         self.app.state.update_tokens(
             provider, input_tokens, output_tokens,
             cache_read=usage.cache_read if usage else 0,
             cache_write=usage.cache_write if usage else 0,
+            model=billed_model,
         )
-        self.app.state.update_rounds(provider, rounds)
-        if usage is not None:
-            from ..context.pricing import priced_cost
-
-            # Credit the endpoint that actually served the turn: a latency
-            # fallback runs on a PAID provider, and crediting it to the free
-            # self-hosted lane would report $0.00 for real spend. The source
-            # rides along so the receipt can mark a rate-table figure as one.
-            billed_provider, billed_model = self._effective_provider(provider)
-            turn_cost, cost_source = priced_cost(billed_provider, billed_model, usage)
-            if turn_cost:
-                self.app.state.update_cost(
-                    billed_provider, turn_cost, billed_model, cost_source,
-                )
+        self.app.state.update_rounds(provider, rounds, billed_model)
+        # A subscription turn has no figure and is still recorded: its
+        # provenance is what makes the session read "incl." rather than
+        # "$0.00", and dropping it loses the only evidence the turn happened.
+        if turn_cost or cost_source == SUBSCRIPTION:
+            self.app.state.update_cost(
+                billed_provider, turn_cost, billed_model, cost_source,
+            )
         if turn_id:
             # The row and its parts are already on disk; just close it out.
-            self.app.finish_turn(turn_id, prose, token_count=total)
+            self.app.finish_turn(turn_id, prose, token_count=total, metadata=facts)
         else:
             self.app.record_message(
                 provider, prose, token_count=total, parts=list(parts),
+                metadata=facts,
             )
 
         # Update status bar
         try:
             bar = self.query_one(StatusBar)
             bar.update_tokens(self.app.state.provider_tokens)
-            bar.update_cost(self.app.state.total_cost)
+            bar.update_cost(*self.app.state.cost_reading())
         except Exception:
             pass
 
@@ -2500,6 +2660,7 @@ class MainScreen(Screen):
         usage: "Usage | None" = None,
         cost_source: str = ESTIMATED,
         rounds: int = 0,
+        participants: "tuple[dict, ...]" = (),
     ) -> None:
         """Called when streaming is complete.
 
@@ -2515,6 +2676,11 @@ class MainScreen(Screen):
 
         ``rounds`` is the turn's round-trip count, 0 when the caller does not
         know it -- the receipt then omits the figure instead of showing a zero.
+
+        ``participants`` is an orchestrated turn's roles, each with its OWN
+        lane, model and figures. When it is given it replaces the flat
+        credit entirely: a cascade's cost belongs to the models that spent it,
+        not to whichever lane happened to be active when it was launched.
         """
         self._stop_activity_poll()
 
@@ -2527,7 +2693,7 @@ class MainScreen(Screen):
         # Finalize the stream message
         if hasattr(self, "_stream_msg"):
             self._stream_msg.set_metadata(
-                model=self._current_model(),
+                model=self._effective_provider(provider)[1],
                 tokens=output_tokens,
                 route=(
                     str(getattr(self._last_route_decision, "reason", "") or "")
@@ -2546,27 +2712,45 @@ class MainScreen(Screen):
 
         # Record in state + history DB
         total = input_tokens + output_tokens
-        self.app.state.add_message(provider, full_text, tokens=total)
-        if token_breakdown:
+        answering_model = self._effective_provider(provider)[1]
+        facts = {"model": answering_model, "cost_source": cost_source}
+        self.app.state.add_message(
+            provider, full_text, tokens=total, metadata=dict(facts),
+        )
+        if participants:
+            self.app.state.record_participants(participants)
+        elif token_breakdown:
             for label, in_tokens, out_tokens in token_breakdown:
-                self.app.state.update_tokens(label, in_tokens, out_tokens)
+                self.app.state.update_tokens(
+                    label, in_tokens, out_tokens,
+                    model=self._current_model(label),
+                )
         else:
             self.app.state.update_tokens(
                 provider, input_tokens, output_tokens,
                 cache_read=usage.cache_read if usage else 0,
                 cache_write=usage.cache_write if usage else 0,
+                model=answering_model,
             )
-        self.app.state.update_rounds(provider, rounds)
-        for label, cost in cost_breakdown:
-            model = self._current_model() if label == provider else ""
-            self.app.state.update_cost(label, cost, model, cost_source)
-        self.app.record_message(provider, full_text, token_count=total)
+        if not participants:
+            self.app.state.update_rounds(provider, rounds, answering_model)
+            for label, cost in cost_breakdown:
+                # The same resolver the token branch above uses. Keying cost
+                # to "" for every non-active lane split one participant into
+                # two rows: a phantom holding the money and a real one
+                # holding none.
+                self.app.state.update_cost(
+                    label, cost, self._current_model(label), cost_source,
+                )
+        self.app.record_message(
+            provider, full_text, token_count=total, metadata=facts,
+        )
 
         # Update status bar
         try:
             bar = self.query_one(StatusBar)
             bar.update_tokens(self.app.state.provider_tokens)
-            bar.update_cost(self.app.state.total_cost)
+            bar.update_cost(*self.app.state.cost_reading())
         except Exception:
             pass
 
@@ -2624,6 +2808,27 @@ class MainScreen(Screen):
 
         return get_available_modes(self._providers.keys()) or MODE_CYCLE
 
+    def _lane_is_subscription(self, lane: str) -> bool:
+        """True when *lane* proxies through a flat-rate CLI rather than an API.
+
+        Only the live provider object knows this -- it is a property of how the
+        lane authenticates, never of the model id -- so the rate table must be
+        told rather than left to guess. Untold, a ``claude -p`` turn was priced
+        from the table (dollars nobody was billed) or fell to UNKNOWN and
+        rendered as "$0.00".
+        """
+        from ..models import is_subscription_lane
+
+        return is_subscription_lane(self._providers.get(lane))
+
+    def _price_turn(self, lane: str, model: str, usage) -> "tuple[float | None, str]":
+        """A turn's cost and its provenance, with the lane's billing understood."""
+        from ..context.pricing import priced_cost
+
+        return priced_cost(
+            lane, model, usage, subscription=self._lane_is_subscription(lane),
+        )
+
     def _effective_provider(self, provider: str) -> tuple[str, str]:
         """The (provider, model) that really served the last turn.
 
@@ -2635,12 +2840,18 @@ class MainScreen(Screen):
         prov = self._providers.get(provider)
         served_by = getattr(prov, "last_served_by", None)
         if served_by:
-            return served_by[0], served_by[1] or self._current_model()
-        return provider, self._current_model()
+            return served_by[0], served_by[1] or self._current_model(provider)
+        return provider, self._current_model(provider)
 
-    def _current_model(self) -> str:
-        provider = self._providers.get(self._active_provider)
-        configured = getattr(getattr(provider, "config", None), "model", "")
+    def _current_model(self, provider: str = "") -> str:
+        """The model configured on *provider*, defaulting to the active lane.
+
+        It used to ignore its caller entirely and read the ACTIVE lane, so the
+        margin and the receipt disagreed about a turn served anywhere else.
+        One reading of one fact, asked of the lane that answered.
+        """
+        lane = self._providers.get(provider or self._active_provider)
+        configured = getattr(getattr(lane, "config", None), "model", "")
         return str(configured or MODES.get(self._mode, {}).get("model", ""))
 
     def _mode_preview(self, mode: str) -> tuple[str, str]:
@@ -2947,6 +3158,18 @@ class MainScreen(Screen):
                 getattr(getattr(provider, "config", None), "model", "") or ""
             )
 
+        # One row per (lane, model): a session that ran two models through one
+        # gateway is two participants, and one row named after whichever spoke
+        # last was a caption on the wrong picture.
+        receipt_rows = self.app.state.usage_rows()
+        for row in receipt_rows:
+            if row.get("model"):
+                continue
+            provider = self._providers.get(str(row.get("lane") or ""))
+            row["model"] = str(
+                getattr(getattr(provider, "config", None), "model", "") or ""
+            )
+
         self.app.push_screen(ExitScreen(
             session_id=self.app.state.session_id,
             uptime=uptime,
@@ -2954,6 +3177,7 @@ class MainScreen(Screen):
             messages_received=self.app.state.response_count,
             tokens=dict(self.app.state.provider_tokens),
             usage=receipt_usage,
+            rows=receipt_rows or None,
             routes=routes,
             worktree=worktree,
             apply_command=apply_command,
@@ -3087,7 +3311,11 @@ class MainScreen(Screen):
         self.app.record_message("user", prompt)
         try:
             chat = self.query_one(ChatHistory)
-            chat.mount(MessageWidget("you", summarize_user_prompt(prompt)))
+            chat.mount(MessageWidget(
+                "you",
+                summarize_user_prompt(prompt),
+                timestamp=time.strftime("%H:%M"),
+            ))
             self._scroll_chat_end(chat, force=True)
         except Exception:
             pass

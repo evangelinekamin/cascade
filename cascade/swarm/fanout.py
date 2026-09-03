@@ -30,6 +30,7 @@ from typing import Callable, List, Optional
 
 from .lifecycle import CancellationToken, RunCancelled, RunContext, TaskStatus
 from ..context.pricing import ESTIMATED, REPORTED, UNKNOWN, priced_cost
+from ..models import is_subscription_lane
 from ..providers.usage import Usage
 from .outcome import RunOutcome
 from .solve import (
@@ -278,7 +279,10 @@ def plan_subtasks(
             # which reports no per-request cost -- price its planning turn from
             # the rate table so it is not billed at $0. A real cost still wins.
             cost, source = (
-                priced_cost(director_name, director_model, usage)
+                priced_cost(
+                    director_name, director_model, usage,
+                    subscription=is_subscription_lane(director),
+                )
                 if isinstance(usage, Usage) else (None, UNKNOWN)
             )
         if on_cost is not None and cost:

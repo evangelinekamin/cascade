@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from ..context.pricing import ESTIMATED, REPORTED, UNKNOWN, priced_cost
+from ..models import is_subscription_lane
 from ..providers.usage import Usage
 from ..runtime import portable_python_command, python_invocation_hint
 from .lifecycle import (
@@ -911,8 +912,14 @@ def run_verified_task(
                 # model, not the run's), so a Claude/Gemini escalation is billed
                 # as itself instead of silently contributing $0 to the run. A
                 # real reported cost always wins; this is only the fallback.
+                # A flat-rate CLI lane has no per-token bill at all, so the
+                # table would invent dollars nobody was sent. Only the live
+                # agent knows how its lane authenticates.
                 cost, source = (
-                    priced_cost(label, model, usage)
+                    priced_cost(
+                        label, model, usage,
+                        subscription=is_subscription_lane(agent),
+                    )
                     if isinstance(usage, Usage) else (None, UNKNOWN)
                 )
             if cost:

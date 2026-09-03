@@ -16,6 +16,9 @@ never has to have an opinion.
 
 from dataclasses import dataclass
 
+from ..models import NAME_WIDTH, display_name
+
+ROUTER = "router"
 ORCHESTRATOR = "orchestrator"
 WORKER = "worker"
 VERIFIER = "verifier"
@@ -44,6 +47,7 @@ ROLE_MODES: dict[str, str] = {
 # wants to be a different model family from the worker. A second opinion from
 # the same family tends to make the same mistake twice.
 ROLE_PURPOSE: dict[str, str] = {
+    ROUTER: "decides what kind of work each prompt is",
     ORCHESTRATOR: "breaks the request into tasks and orders them",
     WORKER: "does the work, one task at a time, in its own worktree",
     VERIFIER: "takes over a task the worker could not get past the tests",
@@ -115,13 +119,58 @@ def resolve_roles(config) -> dict[str, Role]:
     return roles
 
 
+def resolve_router(config) -> Role:
+    """The lane that classifies every prompt before anything else runs.
+
+    Display-only: nothing here dispatches the router, which lives in the
+    routing path. It is resolved as a Role anyway because it IS one -- it is
+    the first participant of every turn and it spends real tokens, and a role
+    listing that omits it describes a machine the user cannot account for.
+    """
+    orchestration = config.get_orchestration_config()
+    return Role(
+        name=ROUTER,
+        provider=str(orchestration.get("router_provider") or "openrouter"),
+        model=str(orchestration.get("router_model") or ""),
+        source="cascade",
+    )
+
+
+# The order every surface writes a participant in, and the width of each cell.
+# Universal Principles, Consistency pp.1996-1997: /status, /providers and
+# /cascade were printing the same triple in three different orders, so a reader
+# had to re-learn the line on each screen. One order, one set of widths.
+_LANE_COLUMNS: tuple[int, ...] = (13, NAME_WIDTH, 12, 18)
+
+
+def format_participant_line(
+    role: str, model: str, lane: str, source: str = "", note: str = "",
+) -> str:
+    """One participant, in the one column order: role, model, lane, source.
+
+    The model is its display name rather than its id -- the id is a routing
+    key, and a reader comparing lines wants the thing's name. A trailing
+    *note* (a purpose, a mode) rides in a free-width fifth cell.
+    """
+    cells = [role, display_name(model) or "—", lane, f"from {source}" if source else ""]
+    padded = [
+        value.ljust(width) for value, width in zip(cells, _LANE_COLUMNS)
+    ]
+    return " ".join([*padded, note]).rstrip()
+
+
 def describe_roles(config) -> list[str]:
     """One line per role: what it does, what runs it, and which knob set it."""
-    roles = resolve_roles(config)
-    order = (ORCHESTRATOR, RECON, WORKER, VERIFIER)
+    roles = dict(resolve_roles(config))
+    roles[ROUTER] = resolve_router(config)
+    # Run order, which is also reading order: classify, plan, scout, work,
+    # escalate.
+    order = (ROUTER, ORCHESTRATOR, RECON, WORKER, VERIFIER)
     return [
-        f"{roles[name].name:<13} {roles[name].model:<28} "
-        f"{'from ' + roles[name].source:<18} {roles[name].purpose}"
+        format_participant_line(
+            roles[name].name, roles[name].model, roles[name].provider,
+            source=roles[name].source, note=roles[name].purpose,
+        )
         for name in order
         if name in roles
     ]

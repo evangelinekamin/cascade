@@ -22,7 +22,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
-from ..context.cost_source import ESTIMATED, estimated_part
+from ..context.cost_source import ESTIMATED, UNKNOWN, estimated_part
+from ..models import display_name
 from .outcome import RunOutcome
 
 
@@ -734,18 +735,64 @@ class RunLedger:
             self._conn.close()
 
 
+# A run's parts, written down as parts.
+#
+# Norman, *The Design of Everyday Things* pp.20-23: the system image must not
+# offer one coherent identity for something assembled from pieces that ran in
+# different places. A cascade run has a router, a scout, an orchestrator, a
+# fleet of workers and an escalation, on as many as four lanes; a single
+# provider/model pair on the run row describes none of them honestly. The row
+# keeps the ORCHESTRATOR's identity -- it is the participant the user addressed
+# -- and everyone else is written into `metadata.participants`.
+PARTICIPANT_FIELDS = (
+    "role", "lane", "model", "input_tokens", "output_tokens",
+    "cache_read", "cache_write", "turns", "cost", "cost_source", "count",
+)
+
+
+def describe_participants(participants) -> str:
+    """Who spoke, in run order: ``mimo-2.5 x5 · luna-pro x2``.
+
+    Models, not lanes: the lane is the billing route, and naming a run's
+    workers "openrouter" tells the reader nothing they can act on. Counts are
+    summed per model, so a model used by two roles appears once.
+    """
+    totals: dict[str, int] = {}
+    for entry in participants or ():
+        model = str((entry or {}).get("model") or "")
+        if not model:
+            continue
+        totals[model] = totals.get(model, 0) + max(1, int(entry.get("count") or 1))
+    return " · ".join(
+        name if count == 1 else f"{name} x{count}"
+        for name, count in (
+            (display_name(model), count) for model, count in totals.items()
+        )
+        if name
+    )
+
+
 @dataclass
 class RunContext:
     """Live handle connecting cancellation, durable status, and task events."""
 
     objective: str
     workflow: str = "routing"
+    # The run row's own lane and model are the ORCHESTRATOR's -- the
+    # participant the user addressed. Everyone else the run employed is
+    # recorded through record_participant, never folded into these two fields.
     provider: str = ""
     model: str = ""
     session_id: str = ""
     ledger: Optional[RunLedger] = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:16])
     token: CancellationToken = field(default_factory=CancellationToken)
+    participants: list[dict[str, Any]] = field(
+        default_factory=list, init=False, repr=False,
+    )
+    _lanes_by_model: dict[str, str] = field(
+        default_factory=dict, init=False, repr=False,
+    )
     _terminal: bool = field(default=False, init=False, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
 
@@ -837,7 +884,10 @@ class RunContext:
                 task_id,
                 description,
                 status=status,
-                provider=self.provider,
+                # The lane that ran THIS task, not the run's. Stamping the
+                # run's lane onto every row produced pairings that never
+                # existed ("claude / xiaomi/mimo-v2.5") for the whole ledger.
+                provider=self.lane_for_model(model),
                 model=model,
                 depends_on=depends_on,
                 owned_files=owned_files,
@@ -845,6 +895,77 @@ class RunContext:
                 error=error,
                 metadata=metadata,
             )
+
+    def lane_for_model(self, model: str) -> str:
+        """Which lane ran *model*, falling back to the run's own.
+
+        A model with no registered participant is genuinely unknown, and the
+        run's lane is the least misleading stand-in available: it is at least
+        the lane that owns the run. A wrong pairing is worse than a vague one,
+        so anything registered wins.
+        """
+        return self._lanes_by_model.get(str(model or ""), "") or self.provider
+
+    def register_lane(self, model: str, lane: str) -> None:
+        """Declare which lane will run *model*, before any of it happens.
+
+        Lanes used to be learned only as a side effect of record_participant,
+        which a run calls when its roles are DONE -- after every task row has
+        already been written. For the whole duration of the swarm the map was
+        therefore empty and each row fell back to the run's own lane, stamping
+        the orchestrator's lane onto work its own model never touched. A run
+        knows its roles before it starts; declaring them here is what makes
+        lane_for_model answer correctly from the first row on.
+        """
+        model, lane = str(model or ""), str(lane or "")
+        if not model or not lane:
+            return
+        with self._lock:
+            self._lanes_by_model[model] = lane
+
+    def record_participant(
+        self,
+        role: str,
+        lane: str,
+        model: str,
+        *,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_read: int = 0,
+        cache_write: int = 0,
+        turns: int = 0,
+        cost: float = 0.0,
+        cost_source: str = UNKNOWN,
+        count: int = 1,
+    ) -> None:
+        """Write one participant into the run, and remember its lane.
+
+        Written through to the ledger as it is recorded rather than batched
+        into finish(): a run killed halfway must still say who it employed.
+        """
+        # Coerced to text: the entry is serialized into the run's metadata
+        # JSON, so a non-string lane or model would fail the whole write and
+        # take the run's other annotations down with it.
+        role, lane, model = str(role), str(lane), str(model)
+        entry: dict[str, Any] = {
+            "role": role,
+            "lane": lane,
+            "model": model,
+            "input_tokens": int(input_tokens),
+            "output_tokens": int(output_tokens),
+            "cache_read": int(cache_read),
+            "cache_write": int(cache_write),
+            "turns": int(turns),
+            "cost": float(cost or 0.0),
+            "cost_source": cost_source or UNKNOWN,
+            "count": max(1, int(count)),
+        }
+        self.register_lane(model, lane)
+        with self._lock:
+            self.participants.append(entry)
+            snapshot = list(self.participants)
+        if self.ledger is not None:
+            self.ledger.merge_metadata(self.id, {"participants": snapshot})
 
     def add_tokens(
         self,

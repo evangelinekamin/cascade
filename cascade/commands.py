@@ -6,6 +6,7 @@ Commands post state messages rather than manipulating widgets directly.
 import datetime
 import json
 import re
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,6 +46,17 @@ def _solve_token_lines(result) -> list[str]:
         label = by_prov[0][0] if by_prov else (getattr(result, "provider", "") or "provider")
         lines.append(f"{label} cost: {cost:.6f} credits")
     return lines
+
+
+def _stored_clock(msg: dict) -> str:
+    """The HH:MM a stored message was written at, or "" if unrecoverable.
+
+    A restored row must carry its OWN clock. Where the stored value cannot be
+    read the margin shows nothing, which is honest; the current wall time
+    would be a fabricated fact about a week-old message.
+    """
+    when = _parse_iso_timestamp(msg.get("timestamp"))
+    return time.strftime("%H:%M", time.localtime(when)) if when else ""
 
 
 def _parse_iso_timestamp(value) -> "float | None":
@@ -1212,15 +1224,26 @@ class CommandHandler:
         self._post_system(intro + "\n".join(lines) + suffix)
 
     def _provider_list_text(self, header: str = "Available providers:") -> str:
-        """Formatted provider -> active-model list, or a 'none' notice."""
+        """Every lane and the model it is set to, in the one column order.
+
+        The same triple used to be written three ways -- "provider · model ·
+        mode" in /status, "lane: model" here, "role model from-source" in
+        /cascade -- so a reader had to re-learn the line on each screen
+        (Universal Principles, Consistency pp.1996-1997). One formatter now.
+        """
+        from .swarm.roles import format_participant_line
+
         cli_app = getattr(self.app, "cli_app", None)
         if not (cli_app and cli_app.providers):
             return "No providers configured."
-        lines = []
-        for name, prov in cli_app.providers.items():
-            model = prov.config.model if hasattr(prov, "config") else "?"
-            active = " (active)" if name == self.app.state.active_provider else ""
-            lines.append(f"  {name}: {model}{active}")
+        lines = [
+            "  " + format_participant_line(
+                "active" if name == self.app.state.active_provider else "",
+                str(getattr(getattr(prov, "config", None), "model", "") or ""),
+                name,
+            )
+            for name, prov in cli_app.providers.items()
+        ]
         return f"{header}\n" + "\n".join(lines)
 
     def _cmd_providers(self, args: list[str]) -> None:
@@ -1701,15 +1724,22 @@ class CommandHandler:
 
     def _cmd_status(self, args: list[str]) -> None:
         """One compact answer for the state users otherwise hunt across commands."""
+        from .swarm.lifecycle import describe_participants
+        from .swarm.roles import format_participant_line
+
         del args
         cli_app = getattr(self.app, "cli_app", None)
         state = self.app.state
         provider_name = str(getattr(state, "active_provider", "") or "")
         prov = cli_app.providers.get(provider_name) if cli_app else None
-        model = str(getattr(getattr(prov, "config", None), "model", "") or "unknown")
+        model = str(getattr(getattr(prov, "config", None), "model", "") or "")
         mode = str(getattr(state, "mode", "") or "unknown")
         lines = [
-            f"Status: {provider_name or 'no provider'} · {model} · {mode} mode",
+            "Status:",
+            "  " + format_participant_line(
+                "active", model, provider_name or "no provider",
+                source=f"mode:{mode}",
+            ),
         ]
         if cli_app is not None:
             try:
@@ -1726,11 +1756,12 @@ class CommandHandler:
         screen = getattr(self.app, "screen", None)
         decision = getattr(screen, "_last_route_decision", None)
         if decision is not None:
-            router = decision.router_model or decision.router_provider
-            lines.append(
-                f"  last route: {decision.workflow.value}"
-                f" ({decision.confidence:.0%}, {router})"
-            )
+            lines.append("  " + format_participant_line(
+                "router",
+                str(decision.router_model or ""),
+                str(decision.router_provider or ""),
+                note=f"{decision.workflow.value} ({decision.confidence:.0%})",
+            ))
             lines.append(f"    why: {decision.reason}")
             if decision.history_hint:
                 lines.append(f"    history tie-breaker: {decision.history_hint}")
@@ -1758,6 +1789,11 @@ class CommandHandler:
                     f"{cache_note}"
                     f" · cost {format_ledger_cost(run['cost'], run.get('cost_estimated', 0.0))}"
                 )
+                crew = describe_participants(
+                    (run.get("metadata") or {}).get("participants") or []
+                )
+                if crew:
+                    lines.append(f"    ran: {crew}")
                 if run.get("worktree_path"):
                     lines.append(f"    worktree: {run['worktree_path']}")
                 if run.get("error"):
@@ -2289,8 +2325,18 @@ class CommandHandler:
             # prose alone is what let a resumed session re-read files the
             # model had already read earlier in the same session.
             content = to_context(msg["parts"]) if msg.get("parts") else msg["content"]
+            # The model that produced a turn is stored ON the turn, so a
+            # resumed session reads it back rather than reconstructing it from
+            # whatever the lane happens to be set to now (Tufte pp.179-181).
+            stored = msg.get("metadata") or {}
+            facts = {
+                key: stored[key]
+                for key in ("model", "cost_source")
+                if stored.get(key)
+            }
             self.app.state.add_message(
                 role, content, tokens=token_count,
+                metadata=facts or None,
                 # Preserve the original send time so the restored session's
                 # timeline is faithful instead of collapsed to the resume moment.
                 timestamp=_parse_iso_timestamp(msg.get("timestamp")),
@@ -2351,6 +2397,12 @@ class CommandHandler:
             chat.remove_children()
             for msg in messages:
                 role = self._state_role_for_history_message(msg, session_provider)
+                # A restored row shows what it RECORDED: the model that spoke
+                # and the clock it spoke at. Reconstructing either from the
+                # resume moment renamed the speaker and invented a time
+                # (Tufte pp.53-54).
+                stamped = _stored_clock(msg)
+                named = str((msg.get("metadata") or {}).get("model", "") or "")
                 if role == "you":
                     content = msg["content"]
                     line_count = content.count("\n") + 1
@@ -2359,14 +2411,17 @@ class CommandHandler:
                         if line_count >= 2
                         else content
                     )
-                    chat.mount(MessageWidget("you", display))
+                    chat.mount(MessageWidget("you", display, timestamp=stamped))
                 elif msg.get("parts") or msg.get("status") == "interrupted":
                     # Replay the turn as it happened -- narration, then the
                     # tools it ran, then more narration -- instead of only its
                     # closing sentence. This is the whole point of storing
                     # parts: a resumed session shows the work, not just a
                     # summary of it.
-                    self._replay_turn(chat, role, msg.get("parts") or [])
+                    self._replay_turn(
+                        chat, role, msg.get("parts") or [],
+                        model=named, timestamp=stamped,
+                    )
                     if msg.get("status") == "interrupted":
                         chat.mount(MessageWidget(
                             "system",
@@ -2374,7 +2429,9 @@ class CommandHandler:
                             "finished; the work above did happen]",
                         ))
                 else:
-                    chat.mount(MessageWidget(role, msg["content"]))
+                    chat.mount(MessageWidget(
+                        role, msg["content"], model=named, timestamp=stamped,
+                    ))
             chat.scroll_end(animate=False)
 
             if hasattr(self.app.screen, "_header_visible"):
@@ -2413,7 +2470,10 @@ class CommandHandler:
             + self._provider_list_text("Models:")
         )
 
-    def _replay_turn(self, chat, role: str, parts: list[dict]) -> None:
+    def _replay_turn(
+        self, chat, role: str, parts: list[dict],
+        *, model: str = "", timestamp: str = "",
+    ) -> None:
         """Re-mount a stored turn's ordered narration and tool calls."""
         from .transcript import PART_TEXT
         from .widgets.message import MessageWidget
@@ -2427,7 +2487,9 @@ class CommandHandler:
                 if part.get("kind") == PART_TEXT:
                     text = str(part.get("text", "")).strip()
                     if text:
-                        chat.mount(MessageWidget(role, text))
+                        chat.mount(MessageWidget(
+                            role, text, model=model, timestamp=timestamp,
+                        ))
                 else:
                     append_tool_activity(
                         chat,

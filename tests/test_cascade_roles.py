@@ -89,8 +89,12 @@ def test_describe_roles_names_where_each_model_came_from(config):
     """The user must be able to see why a role is what it is, and retune it."""
     lines = describe_roles(config)
 
-    assert len(lines) == 4
+    # Five, not four: the router classifies every prompt and spends real
+    # tokens doing it, so a listing that omits it describes a machine the
+    # user cannot account for.
+    assert len(lines) == 5
     joined = "\n".join(lines)
+    assert "router" in joined
     for mode in ROLE_MODES.values():
         assert mode in joined
     assert "cascade" in joined

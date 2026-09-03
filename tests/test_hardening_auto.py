@@ -186,6 +186,10 @@ def test_on_stream_done_credits_tokens_per_provider():
         _set_input_locked=lambda locked: None,
         _refresh_context_display=lambda: None,
         query_one=MagicMock(side_effect=Exception("no widget in unit test")),
+        # The callback labels every figure with the model that produced it,
+        # so a stand-in has to answer for the lane it is asked about.
+        _effective_provider=lambda provider: (provider, f"{provider}-model"),
+        _current_model=lambda provider="": f"{provider}-model",
         app=SimpleNamespace(state=state, record_message=lambda *a, **k: None),
     )
     breakdown = (("openai", 70, 20), ("claude", 30, 20))
@@ -211,6 +215,10 @@ def test_on_stream_done_flat_credit_when_no_breakdown():
         _set_input_locked=lambda locked: None,
         _refresh_context_display=lambda: None,
         query_one=MagicMock(side_effect=Exception("no widget in unit test")),
+        # The callback labels every figure with the model that produced it,
+        # so a stand-in has to answer for the lane it is asked about.
+        _effective_provider=lambda provider: (provider, f"{provider}-model"),
+        _current_model=lambda provider="": f"{provider}-model",
         app=SimpleNamespace(state=state, record_message=lambda *a, **k: None),
     )
 

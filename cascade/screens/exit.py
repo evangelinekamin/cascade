@@ -12,21 +12,63 @@ from textual.binding import Binding
 from textual.screen import Screen
 from textual.widgets import Static
 
-from ..context.cost_source import ESTIMATED, is_measured, merge_cost_source
-from ..theme import PALETTE, PROVIDER_ORDER, get_provider_tint
+from ..context.cost_source import (
+    ESTIMATED,
+    SUBSCRIPTION,
+    format_money,
+    merge_cost_source,
+)
+from ..models import display_name
+from ..theme import PALETTE, PROVIDER_ORDER, family_tint, get_provider_tint
 from ..ui.ledger import fields, fitted, section_rule, stack
 from ..widgets.odometer import OdometerCounter
 
 
-def _money(cost: float, source: str) -> str:
-    """A cost cell, tilde-marked when the figure is arithmetic, not a receipt.
+def _money(cost: float, source: str, subscription: bool = False) -> str:
+    """A cost cell in the one money notation the whole product uses.
 
-    An empty source means nothing was spent at all, so there is nothing to
-    qualify: $0.00 is exact.
+    The source is passed through exactly as recorded, empty included: what an
+    unlabelled figure means is format_money's single rule, and deciding it
+    twice here is how the same zero came to print as "$0.00" on the total and
+    "~$0.00" on the row two lines above it.
     """
-    if not source or is_measured(source):
-        return f"${cost:.2f}"
-    return f"~${cost:.2f}"
+    return format_money(cost, source, subscription=subscription)
+
+
+# The receipt's columns, in the order they give way. The three figures are why
+# the table exists, so they are allocated first and only shrink to a floor; the
+# lane is a dim secondary label and is the first thing shed. Laying the columns
+# out from the LEFT instead is what let an 80-column terminal keep "openrouter"
+# and lose "$1.25" (Tufte pp.56-57).
+_NUM_IDEAL, _NUM_FLOOR = 14, 8
+_MODEL_IDEAL, _MODEL_FLOOR = 14, 8
+_LANE_IDEAL = 22
+
+
+def _columns(width: int) -> tuple[int, int, int, int, int, int]:
+    """``(indent, bar, model, lane, figure, pad)`` for a receipt of *width*.
+
+    One plan shared by the rows, the column headings and the total, so the
+    three of them cannot drift apart at any width.
+    """
+    indent = min(4, max(0, width))
+    bar = min(2, max(0, width - indent))
+    body = max(0, width - indent - bar)
+    lane = max(0, min(_LANE_IDEAL, body - _MODEL_IDEAL - 3 * _NUM_IDEAL))
+    room = body - lane
+    figure = max(_NUM_FLOOR, min(_NUM_IDEAL, (room - _MODEL_IDEAL) // 3))
+    model = max(_MODEL_FLOOR, min(_MODEL_IDEAL, room - 3 * figure))
+    pad = max(0, body - lane - model - 3 * figure)
+    return indent, bar, model, lane, figure, pad
+
+
+def _row_tint(lane: str, model: str) -> str:
+    """The row's identity hue: the model's family, or the lane when unnamed.
+
+    A row whose model was never recorded still belongs to a gateway, and the
+    unconfigured grey would say it belonged to nothing.
+    """
+    return family_tint(model) if model else get_provider_tint(lane)
 
 
 def _fmt(n: int) -> str:
@@ -51,6 +93,7 @@ class ExitScreen(Screen):
         tokens: dict[str, int],
         *,
         usage: dict[str, dict] | None = None,
+        rows: list[dict] | None = None,
         routes: str = "",
         worktree: str = "",
         apply_command: str = "",
@@ -64,6 +107,7 @@ class ExitScreen(Screen):
             messages_received=messages_received,
             tokens=tokens,
             usage=usage,
+            rows=rows,
             routes=routes,
             worktree=worktree,
             apply_command=apply_command,
@@ -111,6 +155,7 @@ class SessionReceipt(Static):
         messages_received: int,
         tokens: dict[str, int],
         usage: dict[str, dict] | None = None,
+        rows: list[dict] | None = None,
         routes: str = "",
         worktree: str = "",
         apply_command: str = "",
@@ -129,16 +174,35 @@ class SessionReceipt(Static):
             for name, count in tokens.items()
             if count
         }
-        self._target_cost = sum(float(row.get("cost") or 0.0) for row in self._usage.values())
+        # One row per (lane, model) when the session offered them; otherwise
+        # one per lane, the older shape. Two models on one gateway are two
+        # participants and two rows -- collapsing them named the row after
+        # whichever spoke last, which is a caption on the wrong picture.
+        self._rows = list(rows) if rows is not None else [
+            dict(values, lane=name, model=str(values.get("model") or ""))
+            for name in PROVIDER_ORDER
+            for values in (self._usage.get(name),)
+            if values
+        ]
+        self._target_cost = sum(float(row.get("cost") or 0.0) for row in self._rows)
         # A total is only a receipt when every figure in it was measured. One
         # rate-table estimate anywhere marks the whole column, because showing
         # arithmetic as a receipt is the precise failure this row must avoid.
+        # A total covers the metered work only. Subscription lanes are real
+        # usage with no per-token bill, so they are disclosed alongside the
+        # figure (a trailing "+") rather than added into it or allowed to drag
+        # the whole column down to "unknown".
+        self._has_subscription = any(
+            str(row.get("cost_source") or "") == SUBSCRIPTION for row in self._rows
+        )
         self._total_source = ""
-        for row in self._usage.values():
-            if float(row.get("cost") or 0.0):
-                self._total_source = merge_cost_source(
-                    self._total_source, str(row.get("cost_source") or ESTIMATED),
-                )
+        for row in self._rows:
+            source = str(row.get("cost_source") or ESTIMATED)
+            # A subscription row is counted even at zero: its zero is "not
+            # metered", not "nothing happened", and a session made entirely of
+            # subscription work must read "incl." rather than "$0.00".
+            if float(row.get("cost") or 0.0) or source == SUBSCRIPTION:
+                self._total_source = merge_cost_source(self._total_source, source)
         self._display_cost = 0.0
         self._animation_started = 0.0
         self._timer = None
@@ -190,23 +254,10 @@ class SessionReceipt(Static):
             Text(),
         ]
         total_in = total_out = 0
-        for name in PROVIDER_ORDER:
-            usage = self._usage.get(name)
-            if not usage:
-                continue
-            input_tokens = int(usage.get("input") or 0)
-            output_tokens = int(usage.get("output") or 0)
-            total_in += input_tokens
-            total_out += output_tokens
-            rows.append(self._provider_row(
-                width,
-                name,
-                str(usage.get("model") or "—"),
-                input_tokens,
-                output_tokens,
-                float(usage.get("cost") or 0.0),
-                str(usage.get("cost_source") or ESTIMATED),
-            ))
+        for row in self._rows:
+            total_in += int(row.get("input") or 0)
+            total_out += int(row.get("output") or 0)
+            rows.append(self._model_row(width, row))
         rows.append(self._column_labels(width))
         rows.append(self._total_rule(width))
         rows.append(self._total_row(width, total_in, total_out))
@@ -242,9 +293,28 @@ class SessionReceipt(Static):
         return fields([
             ("", min(4, width), None, "left"),
             (label, min(16, max(0, width - 4)), PALETTE.text_dim, "left"),
-            (value, min(28, max(0, width - 20)), PALETTE.faint if label == "session" else PALETTE.text, "left"),
+            (
+                value,
+                min(28, max(0, width - 20)),
+                # A session id is what a later /resume is typed from: quieter
+                # than the figures around it, never below the readable floor.
+                PALETTE.muted if label == "session" else PALETTE.text,
+                "left",
+            ),
             (tail, max(0, width - 48), PALETTE.accent if action else PALETTE.text_dim, "left"),
         ], fill=width)
+
+    def _model_row(self, width: int, row: dict) -> Text:
+        """One participant's line: its model named, its lane beside it."""
+        return self._provider_row(
+            width,
+            str(row.get("lane") or ""),
+            str(row.get("model") or ""),
+            int(row.get("input") or 0),
+            int(row.get("output") or 0),
+            float(row.get("cost") or 0.0),
+            str(row.get("cost_source") or ""),
+        )
 
     def _provider_row(
         self,
@@ -254,26 +324,31 @@ class SessionReceipt(Static):
         input_tokens: int,
         output_tokens: int,
         cost: float,
-        cost_source: str = ESTIMATED,
+        cost_source: str = "",
     ) -> Text:
+        # The tint follows the MODEL's family, not the billing lane: two
+        # models on one gateway are two participants, and one hue for both
+        # would say they were the same thing.
+        indent, bar, model_w, lane_w, figure, pad = _columns(width)
         return fields([
-            ("", min(4, width), None, "left"),
-            ("▌", min(2, max(0, width - 4)), get_provider_tint(name), "left"),
-            (name, min(14, max(0, width - 6)), PALETTE.text, "left"),
-            (model, min(22, max(0, width - 20)), PALETTE.text, "left"),
-            (_fmt(input_tokens), min(14, max(0, width - 42)), PALETTE.text, "right"),
-            (_fmt(output_tokens), min(14, max(0, width - 56)), PALETTE.text, "right"),
-            (_money(cost, cost_source), min(14, max(0, width - 70)), PALETTE.text, "right"),
-            ("", max(0, width - 84), None, "left"),
+            ("", indent, None, "left"),
+            ("▌", bar, _row_tint(name, model), "left"),
+            (display_name(model, model_w) or "—", model_w, PALETTE.text, "left"),
+            (name, lane_w, PALETTE.text_dim, "left"),
+            (_fmt(input_tokens), figure, PALETTE.text, "right"),
+            (_fmt(output_tokens), figure, PALETTE.text, "right"),
+            (_money(cost, cost_source), figure, PALETTE.text, "right"),
+            ("", pad, None, "left"),
         ], fill=width)
 
     def _column_labels(self, width: int) -> Text:
+        indent, bar, model_w, lane_w, figure, pad = _columns(width)
         return fields([
-            ("", min(42, width), None, "left"),
-            ("in", min(14, max(0, width - 42)), PALETTE.faint, "right"),
-            ("out", min(14, max(0, width - 56)), PALETTE.faint, "right"),
-            ("cost", min(14, max(0, width - 70)), PALETTE.faint, "right"),
-            ("", max(0, width - 84), None, "left"),
+            ("", indent + bar + model_w + lane_w, None, "left"),
+            ("in", figure, PALETTE.faint, "right"),
+            ("out", figure, PALETTE.faint, "right"),
+            ("cost", figure, PALETTE.faint, "right"),
+            ("", pad, None, "left"),
         ], fill=width)
 
     def _cache_row(self, width: int) -> Text | None:
@@ -286,16 +361,17 @@ class SessionReceipt(Static):
         from ..context.pricing import format_cost, full_price_cost
         from ..providers.usage import Usage
 
-        cached = sum(int(u.get("cache_read") or 0) for u in self._usage.values())
+        cached = sum(int(u.get("cache_read") or 0) for u in self._rows)
         if cached <= 0:
             return None
-        prompt_total = sum(int(u.get("input") or 0) for u in self._usage.values())
+        prompt_total = sum(int(u.get("input") or 0) for u in self._rows)
         if prompt_total <= 0:
             return None
 
         uncached_total = 0.0
         priced = False
-        for name, values in self._usage.items():
+        for values in self._rows:
+            name = str(values.get("lane") or "")
             usage = Usage(
                 input=max(int(values.get("input") or 0) - int(values.get("cache_read") or 0)
                           - int(values.get("cache_write") or 0), 0),
@@ -329,8 +405,12 @@ class SessionReceipt(Static):
         and printing it as a real 0 would be a fabricated measurement.
         """
         known = [
-            (name, int(values.get("rounds") or 0))
-            for name, values in self._usage.items()
+            (
+                display_name(str(values.get("model") or ""))
+                or str(values.get("lane") or ""),
+                int(values.get("rounds") or 0),
+            )
+            for values in self._rows
             if int(values.get("rounds") or 0) > 0
         ]
         if not known:
@@ -351,16 +431,19 @@ class SessionReceipt(Static):
         return fitted(" " * min(20, width) + "─" * max(0, min(64, width - 20)), width, style=PALETTE.rule)
 
     def _total_row(self, width: int, input_tokens: int, output_tokens: int) -> Text:
+        indent, bar, model_w, lane_w, figure, pad = _columns(width)
         return fields([
-            ("", min(4, width), None, "left"),
-            ("total", min(38, max(0, width - 4)), f"bold {PALETTE.bright}", "left"),
-            (_fmt(input_tokens), min(14, max(0, width - 42)), f"bold {PALETTE.bright}", "right"),
-            (_fmt(output_tokens), min(14, max(0, width - 56)), f"bold {PALETTE.bright}", "right"),
+            ("", indent, None, "left"),
+            ("total", bar + model_w + lane_w, f"bold {PALETTE.bright}", "left"),
+            (_fmt(input_tokens), figure, f"bold {PALETTE.bright}", "right"),
+            (_fmt(output_tokens), figure, f"bold {PALETTE.bright}", "right"),
             (
-                _money(self._display_cost, self._total_source),
-                min(14, max(0, width - 70)),
+                _money(
+                    self._display_cost, self._total_source, self._has_subscription,
+                ),
+                figure,
                 f"bold {PALETTE.accent}",
                 "right",
             ),
-            ("", max(0, width - 84), None, "left"),
+            ("", pad, None, "left"),
         ], fill=width)
