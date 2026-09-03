@@ -10,8 +10,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from rich.text import Text
+from textual._context import NoActiveAppError
 from textual.widgets import Static
 
+from ..commands import live_mode_bindings
 from ..theme import MODES, PALETTE, PROVIDER_ORDER, get_provider_tint
 from ..ui.banner import render_banner
 from ..ui.ledger import fields, section_rule, stack
@@ -254,12 +256,32 @@ class ProviderGhostTable(Static):
         self._active_provider = provider
         self.refresh()
 
+    def _mode_labels(self) -> dict[str, list[str]]:
+        """Provider -> the modes bound to it, from the live table.
+
+        WelcomeHeader builds a throwaway table for its own rows, so the app is
+        reached through the context rather than the DOM; with no app at all
+        (unit tests) the static table stands in.
+        """
+        try:
+            app = self.app
+        except NoActiveAppError:
+            bindings = MODES
+        else:
+            bindings = live_mode_bindings(getattr(app, "cli_app", None))
+        labels: dict[str, list[str]] = {}
+        for mode, binding in bindings.items():
+            labels.setdefault(binding["provider"], []).append(mode)
+        return labels
+
     def rows(self, width: int) -> list[Text]:
         result = []
-        mode_labels: dict[str, list[str]] = {}
-        for mode, binding in MODES.items():
-            mode_labels.setdefault(binding["provider"], []).append(mode)
-        for name in PROVIDER_ORDER:
+        mode_labels = self._mode_labels()
+        # A live binding may name a provider the theme's order does not carry.
+        # Seeding the rows from the order alone would drop that lane's label
+        # with no row to hold it, so the bound providers join the order.
+        bound = [name for name in mode_labels if name not in PROVIDER_ORDER]
+        for name in (*PROVIDER_ORDER, *sorted(bound)):
             provider = self._providers.get(name)
             configured = provider is not None
             active = configured and name == self._active_provider
@@ -269,9 +291,14 @@ class ProviderGhostTable(Static):
                 f"{probe[1]}ms" if probe and probe[0] else "—"
             )
             auth = "configured" if configured else "no key"
-            modes = " · ".join(mode_labels.get(name, []))
-            state = f"active · {modes}" if active and modes else (
-                modes if configured else "not configured"
+            # Each fact stands on its own: the active provider says so even
+            # when a config has rebound every mode away from it, and a lane
+            # bound to a provider with no key still shows next to that key's
+            # absence rather than vanishing behind it.
+            state = " · ".join(
+                (["active"] if active else [])
+                + ([] if configured else ["not configured"])
+                + mode_labels.get(name, [])
             )
             base = PALETTE.bright if active else PALETTE.text if configured else PALETTE.faint
             tint = get_provider_tint(name) if configured else PALETTE.ghost

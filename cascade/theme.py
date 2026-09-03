@@ -56,6 +56,7 @@ PROVIDER_TINT: dict[str, str] = {
     "local": "#808EC0",
     "gemini": "#9D7FD6",
     "deepseek": "#5FB6C9",
+    "vercel": "#BFA96C",
 }
 UNCONFIGURED_TINT = PALETTE.ghost
 PROVIDER_ORDER = tuple(PROVIDER_TINT)

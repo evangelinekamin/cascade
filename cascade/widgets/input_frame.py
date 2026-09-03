@@ -2,6 +2,7 @@
 
 from rich.text import Text
 from textual import events
+from textual._context import NoActiveAppError
 from textual.binding import Binding
 from textual.dom import NoScreen
 from textual.message import Message
@@ -11,9 +12,18 @@ from textual.widgets import Static, Label, TextArea
 from textual.reactive import reactive
 
 from ..theme import MODE_CYCLE, MODES, PALETTE, get_provider_tint
-from ..commands import get_matching_commands
+from ..commands import get_matching_commands, is_known_command, live_mode_bindings
 from ..ui.ledger import fields, section_rule, stack
 from .autocomplete import AutocompleteDropdown
+
+
+def _live_bindings(widget: Widget) -> dict[str, dict[str, str]]:
+    """The live mode table through the widget's app; the static one without."""
+    try:
+        app = widget.app
+    except NoActiveAppError:  # rendered with no app behind it (unit tests)
+        return MODES
+    return live_mode_bindings(getattr(app, "cli_app", None))
 
 
 class ChatTextArea(TextArea):
@@ -162,11 +172,13 @@ class ChatTextArea(TextArea):
     async def _on_key(self, event: events.Key) -> None:
         key = event.key
 
-        # The mode strip commits on any key except a further shift+tab. The
-        # focused composer consumes most keys before they can bubble to the
-        # screen, so the commit MUST happen here -- synchronously, before the
-        # key does its normal work, so an Enter submit runs in the new mode.
-        if key != "shift+tab":
+        # The mode strip commits on any key except a further shift+tab and
+        # Escape, which dismisses the strip without applying what it staged.
+        # The focused composer consumes most keys before they can bubble to
+        # the screen, so the commit MUST happen here -- synchronously, before
+        # the key does its normal work, so an Enter submit runs in the new
+        # mode.
+        if key not in ("shift+tab", "escape"):
             screen = self.screen
             if getattr(screen, "_pending_mode", None) is not None:
                 commit = getattr(screen, "_commit_pending_mode", None)
@@ -182,18 +194,20 @@ class ChatTextArea(TextArea):
                 dropdown.move_selection(1)
             elif key == "up":
                 dropdown.move_selection(-1)
-            elif key in ("tab", "enter"):
-                # Accept the highlighted completion rather than submitting a
-                # partial slash command. The dropdown is only open while the
-                # command is still partial/ambiguous (it auto-hides once the
-                # full command is typed), so Enter-accepts is unambiguous here.
+            elif key == "tab":
+                # Tab is the one key that accepts a completion.
                 selected = dropdown.selected_command
                 if selected:
                     self.load_text(f"/{selected} ")
                     self.move_cursor(self.document.end)
                 dropdown.hide()
-            else:  # escape
+            elif key == "escape":
                 dropdown.hide()
+            # Enter: the menu is only open while the command is still partial
+            # (it hides itself once a full command is typed), so there is
+            # nothing to submit. Nor is there anything to accept -- a bare "/"
+            # plus Enter picking the first item would run a command the user
+            # never typed. The menu stays up as the hint that Tab completes.
             event.stop()
             event.prevent_default()
             return
@@ -302,10 +316,15 @@ class InputFrame(Widget):
             dropdown = self.screen.query_one(AutocompleteDropdown)
         except Exception:
             return
-        # Only a single-line command line triggers autocomplete.
+        # Only a single-line command line triggers autocomplete, and only while
+        # it is partial. Complete is judged against the FULL registry: /log has
+        # nothing to complete even though only /login is offered, and /mode is
+        # done even though /model matches. Otherwise the menu hijacked Enter for
+        # every advanced command that prefixes an everyday one.
         if value.startswith("/") and "\n" not in value:
-            matches = get_matching_commands(value[1:])
-            if matches and value != f"/{matches[0].name}":
+            typed = value[1:]
+            matches = get_matching_commands(typed)
+            if matches and not is_known_command(typed):
                 dropdown.show(matches)
             else:
                 dropdown.hide()
@@ -396,11 +415,11 @@ class ComposerRule(Static):
                 self._timer = None
         self.refresh()
 
-    @staticmethod
-    def _cascade_bands() -> tuple[str, ...]:
+    def _cascade_bands(self) -> tuple[str, ...]:
         """One tint per mode, read live so a retuned mode retints the rule."""
+        bindings = _live_bindings(self)
         return tuple(
-            get_provider_tint(MODES[mode]["provider"]) for mode in MODE_CYCLE
+            get_provider_tint(bindings[mode]["provider"]) for mode in MODE_CYCLE
         ) or (PALETTE.accent,)
 
     def _quiet_style(self, index: int, accent: int) -> str:
@@ -569,15 +588,16 @@ class ModeSwitcher(Static):
         width = max(1, self.size.width or 80)
         columns = 4 if width >= 72 else 2
         field_width = max(12, min(16, (width - 4) // columns))
+        bindings = _live_bindings(self)
         available = set(self._providers) if self._providers else {
-            MODES[name]["provider"] for name in MODE_CYCLE
+            bindings[name]["provider"] for name in MODE_CYCLE
         }
 
         names: list[Text] = []
         underlines: list[Text] = []
         models: list[Text] = []
         for name in MODE_CYCLE[:columns]:
-            binding = MODES[name]
+            binding = bindings[name]
             provider = binding["provider"]
             enabled = provider in available
             selected = name == self._selected
