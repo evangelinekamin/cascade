@@ -57,7 +57,9 @@ class StreamMessage(Widget):
     }
     """
 
-    def __init__(self, provider: str, **kwargs) -> None:
+    def __init__(
+        self, provider: str, *, started_at: float | None = None, **kwargs
+    ) -> None:
         super().__init__(**kwargs)
         self._provider = provider
         self._state = _StreamState.PROSE
@@ -80,7 +82,21 @@ class StreamMessage(Widget):
         # finishes in one tick, that happens before compose creates the prose
         # widget, so on_mount must replay the block-aware finalize.
         self._finished = False
-        self._started_at = time.monotonic()
+        # Metadata set before compose created the margin. A caller that
+        # mounts, feeds and sets metadata in one tick -- how a tool-loop
+        # turn's answer is rendered -- has no MessageMargin to write to yet,
+        # so the receipt waits here for on_mount, like _pending_mounts.
+        self._pending_metadata: dict[str, str | int] | None = None
+        # When the turn this answer belongs to began. A caller that replaces
+        # the widget mid-turn -- ``_on_tool_done`` re-renders the answer BELOW
+        # the tool rows -- hands the original's start time on, so the receipt
+        # times the turn rather than the widget that happens to display it.
+        self._started_at = time.monotonic() if started_at is None else started_at
+
+    @property
+    def started_at(self) -> float:
+        """The monotonic instant this answer's turn began."""
+        return self._started_at
 
     def compose(self) -> ComposeResult:
         yield GutterLabel(self._provider)
@@ -124,11 +140,23 @@ class StreamMessage(Widget):
             except Exception:
                 pass
             self._refresh_layout()
+        # set_metadata ran before the margin existed; hand it the receipt now.
+        if self._pending_metadata is not None:
+            margin = self._resolve_margin()
+            if margin is not None:
+                margin.set_values(**self._pending_metadata)
+            self._pending_metadata = None
         self._apply_grid()
 
     def _resolve_body(self) -> "Vertical | None":
         try:
             return self.query_one(".stream-body", Vertical)
+        except Exception:
+            return None
+
+    def _resolve_margin(self) -> "MessageMargin | None":
+        try:
+            return self.query_one(MessageMargin)
         except Exception:
             return None
 
@@ -159,6 +187,10 @@ class StreamMessage(Widget):
     def _apply_grid(self, width: int | None = None) -> None:
         grid = fit(width or self.size.width or 80)
         try:
+            # The gutter narrows to seven cells below 100 columns. Leaving the
+            # label at its nine-cell default pushed the prose body past the
+            # screen edge and set the spine two columns off the user rows'.
+            self.query_one(GutterLabel).styles.width = grid.gutter
             body = self.query_one(".stream-body", Vertical)
             body.styles.width = grid.prose
             margin = self.query_one(MessageMargin)
@@ -169,14 +201,21 @@ class StreamMessage(Widget):
 
     def set_metadata(self, *, model: str = "", tokens: int = 0, route: str = "") -> None:
         elapsed = max(0.0, time.monotonic() - self._started_at)
+        values = {
+            "model": model,
+            "tokens": tokens,
+            "wall_time": f"{elapsed:.1f}s",
+            "route": route,
+        }
+        margin = self._resolve_margin()
+        if margin is None:
+            self._pending_metadata = values
+            return
         try:
-            self.query_one(MessageMargin).set_values(
-                model=model,
-                tokens=tokens,
-                wall_time=f"{elapsed:.1f}s",
-                route=route,
-            )
+            margin.set_values(**values)
         except Exception:
+            # A receipt is a courtesy; never let one cost the caller the
+            # finish() that finalizes the answer body.
             pass
 
     def feed(self, chunk: str) -> None:

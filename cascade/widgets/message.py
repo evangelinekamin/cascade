@@ -20,7 +20,7 @@ from textual.app import ComposeResult
 from textual.widgets import Static
 
 from ..theme import PALETTE, get_provider_tint
-from ..ui.grid import fit
+from ..ui.grid import GUTTER, fit
 
 
 # ---------------------------------------------------------------------------
@@ -533,14 +533,18 @@ class GutterLabel(Static):
         self._role = role
 
     def render(self) -> Text:
+        # Pad to the width the grid actually gave this label, not the nine-cell
+        # default: below 100 columns the gutter is seven cells, and a nine-cell
+        # "you" wrapped there as "y" over "ou".
+        width = self.size.width or GUTTER
         if self._role == "you":
-            return Text(f"{'you':>9}", style=PALETTE.accent)
+            return Text(f"{'you':>{width}}", style=PALETTE.accent)
         if self._role == "system":
-            return Text(f"{'sys':>9}", style=PALETTE.text_dim)
+            return Text(f"{'sys':>{width}}", style=PALETTE.text_dim)
         # Clip from the END, not the start: `[-9:]` on "openrouter" rendered
         # the gutter as "penrouter", which reads as a typo rather than a name.
-        label = self._role if len(self._role) <= 9 else self._role[:8] + "…"
-        return Text(f"{label:>9}", style=get_provider_tint(self._role))
+        label = self._role if len(self._role) <= width else self._role[:width - 1] + "…"
+        return Text(f"{label:>{width}}", style=get_provider_tint(self._role))
 
 
 class MessageBody(Static):
