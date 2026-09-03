@@ -7,7 +7,7 @@ Bridges to synchronous provider.stream() via run_worker(thread=True).
 import os
 import time
 from collections import deque
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Iterator
 
@@ -41,7 +41,7 @@ from ..widgets.message import (
 from ..widgets.autocomplete import AutocompleteDropdown
 from ..widgets.input_frame import InputFrame, ChatTextArea
 from ..widgets.cascade_panel import CascadeRunPanel
-from ..widgets.run_panel import RunPanel
+from ..widgets.run_panel import RUN_ID_WIDTH, RunPanel
 from ..widgets.status_bar import StatusBar
 from ..widgets.stream_message import StreamMessage
 from ..widgets.tool_call import append_tool_activity
@@ -172,6 +172,29 @@ def _joined(*blocks: str) -> str:
     return "\n\n".join(block.strip() for block in blocks if block and block.strip())
 
 
+def describe_run_failure(
+    error: str, *, launched: bool, plan_path: str = "",
+) -> str:
+    """Frame a failed run as event, consequence, and next step.
+
+    A raw exception string tells the user that something went wrong and
+    nothing else: not where the run got to, not whether her checkout was
+    touched, not what to do now (Norman pp.39-40, 114-116). The wording of the
+    error itself belongs to whatever raised it; this is the framing around it.
+    """
+    detail = error.strip() or "no reason was reported"
+    where = "after the plan was launched" if launched else "before any worker ran"
+    lines = [
+        f"The run stopped {where}: {detail.rstrip('.')}.",
+        "Work happens in isolated worktrees, so nothing in your tree changed.",
+    ]
+    if plan_path:
+        lines.append(f"/cascade replay {plan_path} re-runs the same plan.")
+    else:
+        lines.append("Send the prompt again to plan it afresh.")
+    return "\n".join(lines)
+
+
 class MainScreen(Screen):
     """The core chat interface."""
 
@@ -236,6 +259,10 @@ class MainScreen(Screen):
         # The one live widget that streamed text_delta fragments append to, open
         # between the first delta and the next non-delta event (or turn end).
         self._live_narration: StreamMessage | None = None
+        # The turn's answer block, mounted on its first chunk (never at submit),
+        # and the moment the turn began -- which is what its receipt reports.
+        self._stream_msg: StreamMessage | None = None
+        self._turn_started_at: float | None = None
         self._last_route_decision = None
         self._input_hook_pending = False
         self._exit_armed = False
@@ -308,7 +335,10 @@ class MainScreen(Screen):
         run.finish(RunOutcome.CANCELLED, error=reason)
         self._active_run = None
         # Discard queued type-ahead prompts: cancelling means "stop", not
-        # "run the next thing I typed".
+        # "run the next thing I typed". Said out loud, with the way back --
+        # the prompts are still in the composer's history (Universal
+        # Principles, Forgiveness pp.64-66).
+        dropped = len(self._queued_prompts)
         self._queued_prompts.clear()
         self._refresh_queue_preview()
         try:
@@ -316,8 +346,20 @@ class MainScreen(Screen):
         except Exception:
             pass
         self._reset_cancelled_ui()
+        # A chat turn's run id is an id the user cannot act on, so it is noise;
+        # a workflow run's is the name /apply and the ledger use for it.
+        named = (
+            f" run {run.id[:RUN_ID_WIDTH]}"
+            if str(run.workflow or "") not in ("", "chat", "routing") else ""
+        )
+        recall = "it" if dropped == 1 else "them"
+        queued = (
+            f" · {dropped} queued prompt{'' if dropped == 1 else 's'} dropped"
+            f" (↑ recalls {recall})" if dropped else ""
+        )
         self._post_system_message(
-            f"Cancelled run {run.id[:8]}. Provider work will stop at its next checkpoint."
+            f"stopped{named}{queued}"
+            " · provider work stops at its next checkpoint"
         )
         return True
 
@@ -650,7 +692,6 @@ class MainScreen(Screen):
 
     def _send_to_provider(self, prompt: str) -> None:
         """Start a background worker that calls the synchronous provider."""
-        chat = self.query_one(ChatHistory)
         self._set_input_locked(True)
 
         # Reveal the bottom-anchored turn indicator (stays visible all turn).
@@ -658,16 +699,14 @@ class MainScreen(Screen):
             self._thinking.start(self._active_provider)
         self.app.state.set_thinking(self._active_provider, True)
 
-        # Mount a StreamMessage that will accumulate chunks. It is named from
-        # the first frame: the gutter names the MODEL, and waiting for the
-        # closing receipt to supply one left every live answer labelled with a
-        # clipped billing lane ("openrout...") for its whole duration.
-        self._stream_msg = StreamMessage(
-            self._active_provider,
-            model=self._effective_provider(self._active_provider)[1],
-        )
-        chat.mount(self._stream_msg)
-        self._scroll_chat_end(chat, force=True)
+        # The answer block is NOT mounted here. A tool-loop or cascade turn
+        # never feeds it, so an empty provider-labelled row used to sit under
+        # the prompt for the whole turn and then be removed (Refactoring UI
+        # p.233). It mounts on the first chunk instead, the same way
+        # ``_open_narration`` does. The turn's clock still starts now, so a
+        # receipt reports the wait rather than the moment output began.
+        self._stream_msg = None
+        self._turn_started_at = time.monotonic()
 
         provider_name = self._active_provider
         session = self.app.ensure_session()
@@ -1039,6 +1078,12 @@ class MainScreen(Screen):
                 history_hint=decision.history_hint,
             )
             if decision.workflow != WorkflowKind.CHAT:
+                # Announced here, not above the branch: the row names a worker
+                # tier, a worktree and a key that stops the run, and a chat
+                # turn has none of the three. Posting it for every route left
+                # an ordinary answer preceded by a permanent promise of work
+                # that never happened.
+                _call(self._announce_route, decision)
                 # The focused lane runs the bare prompt in a fresh worktree, so a
                 # referential request ("fix the errors codex found") needs the
                 # referent carried in explicitly -- the current turn is already
@@ -1289,6 +1334,15 @@ class MainScreen(Screen):
         def phase(name: str, detail: str = "") -> None:
             on_event(RunPhase(phase=name, detail=detail))
 
+        # What this turn has shown the user, and where it got to. A failure
+        # outside run_cascade's own containment has to bank both: without
+        # them the turn vanishes from history and /resume contradicts what she
+        # just watched happen (Norman pp.39-40).
+        shown: list[str] = []
+        plan_parts: tuple = ()
+        launched = False
+        plan_path = ""
+
         try:
             # PLANNING. The toggle starts a conversation, not a run: the user
             # shapes the work with the orchestrator, which reads the repository
@@ -1472,6 +1526,9 @@ class MainScreen(Screen):
             # already knows. run_recon stays for the unattended path.
             phase("launching", f"{len(plan)} tasks")
             plan_block = describe_plan(plan, budget_tier_of(plan, tier), plan.notes)
+            shown.append(plan_block)
+            launched = True
+            plan_path = str(session.saved_path or "")
             self._emit_for_run(run, self._on_stream_chunk, plan_block + "\n\n")
 
             result = run_cascade(
@@ -1505,6 +1562,7 @@ class MainScreen(Screen):
                 handler.note_cascade_run(Path(log_path).parent.name)
 
             summary = "\n".join(transcript_lines(result.events))
+            shown.append(summary)
             self._emit_for_run(run, self._on_stream_chunk, summary)
             # What is persisted must match what was shown -- the whole turn,
             # not its conclusion. Recording only the summary dropped the plan
@@ -1612,10 +1670,30 @@ class MainScreen(Screen):
             )
         except RunCancelled as exc:
             live_run.finish(RunOutcome.CANCELLED, error=str(exc))
+            # Unconditional, NOT _emit_for_run, for the reason the finally
+            # block below is: cancelling is what CLEARS the run identity the
+            # dispatch gate checks, so routing the one path that always
+            # cancels through that gate banked nothing at all.
+            self.app.call_from_thread(
+                self._record_failed_run, provider_name,
+                _joined(narration(plan_parts), *shown), f"run cancelled: {exc}",
+            )
             self._emit_for_run(run, self._on_stream_error, str(exc), terminal=True)
         except Exception as exc:  # noqa: BLE001 - one run, not the session
             live_run.finish(RunOutcome.FAILED, error=str(exc))
-            self._emit_for_run(run, self._on_stream_error, str(exc), terminal=True)
+            # Bank what was displayed before framing the failure: the plan she
+            # read is part of this turn whether or not the run survived it.
+            self._emit_for_run(
+                run, self._record_failed_run, provider_name,
+                _joined(narration(plan_parts), *shown), f"run failed: {exc}",
+            )
+            self._emit_for_run(
+                run, self._on_stream_error, str(exc),
+                describe_run_failure(
+                    str(exc), launched=launched, plan_path=plan_path,
+                ),
+                terminal=True,
+            )
         finally:
             # Unconditional, NOT _emit_for_run: that path drops callbacks once
             # _active_run is None, and the terminal stream_done/stream_error
@@ -1625,6 +1703,24 @@ class MainScreen(Screen):
             # was worse, since _interrupt_active_run clears _active_run first.
             self.app.call_from_thread(self._on_cascade_stop)
 
+    @contextmanager
+    def _transcript_anchored(self):
+        """Keep the newest transcript lines in view across a dock resize.
+
+        The run dock grows as tasks and worker tails arrive, and it grows out
+        of the transcript's 1fr share -- so what she was reading walks off the
+        top (Norman pp.19-21). Only while she is following: a deliberate scroll
+        back is not something a dock resize may undo.
+        """
+        try:
+            chat = self.query_one(ChatHistory)
+            following = self._should_follow_chat(chat)
+        except Exception:
+            chat, following = None, False
+        yield
+        if following and chat is not None:
+            self.call_after_refresh(self._scroll_chat_end, chat, True)
+
     def _on_cascade_start(self, objective: str) -> None:
         # One dock, one clock: the checklist takes over from the turn
         # indicator, which otherwise stayed stacked above it -- frozen at its
@@ -1632,16 +1728,20 @@ class MainScreen(Screen):
         if self._thinking:
             self._thinking.stop()
         try:
-            self.query_one(CascadeRunPanel).start(objective)
+            with self._transcript_anchored():
+                self.query_one(CascadeRunPanel).start(objective)
         except Exception:
             pass
 
     def _on_cascade_event(self, events: list) -> None:
+        if self._thinking:
+            self._thinking.note_event()
         try:
             checklist = self.query_one(CascadeRunPanel)
         except Exception:
             return
-        checklist.update_from(events)
+        with self._transcript_anchored():
+            checklist.update_from(events)
         if checklist.active or not events or not isinstance(events[-1], RunPhase):
             return
         # Until launch the checklist is hidden, so a phase folded into it alone
@@ -1660,7 +1760,8 @@ class MainScreen(Screen):
     def _on_cascade_stop(self) -> None:
         """The dock vanishes; the appended summary is the permanent record."""
         try:
-            self.query_one(CascadeRunPanel).stop()
+            with self._transcript_anchored():
+                self.query_one(CascadeRunPanel).stop()
         except Exception:
             pass
 
@@ -2281,23 +2382,92 @@ class MainScreen(Screen):
         tokens = anchor.total + estimate_tokens_from_chars(unsent_tail_chars(active))
         bar.update_context(tokens, threshold, warn, state.compaction_count)
 
+    def _open_answer_slot(self) -> "StreamMessage | None":
+        """The turn's answer block, mounted on demand.
+
+        Lazy for the same reason ``_open_narration`` is: a turn that streams
+        nothing must leave no empty labelled block behind. The gutter names the
+        MODEL from the first frame -- waiting for the closing receipt to supply
+        one left every live answer labelled with a clipped billing lane
+        ("openrout...") for its whole duration.
+        """
+        existing = getattr(self, "_stream_msg", None)
+        if existing is not None:
+            return existing
+        try:
+            chat = self.query_one(ChatHistory)
+            lane = self._active_provider
+            body = StreamMessage(
+                lane,
+                model=self._effective_provider(lane)[1],
+                started_at=getattr(self, "_turn_started_at", None),
+            )
+            chat.mount(body)
+            self._stream_msg = body
+            self._scroll_chat_end(chat)
+            return body
+        except Exception:
+            return None
+
     def _on_stream_chunk(self, chunk: str) -> None:
         """Called from worker thread via app.call_from_thread."""
-        if hasattr(self, "_stream_msg"):
+        # Guarded like the tool-event renderer: a chunk that arrives while the
+        # screen is being torn down must not raise back into the worker thread.
+        try:
             chat = self.query_one(ChatHistory)
-            follow = self._should_follow_chat(chat)
-            self._stream_msg.feed(chunk)
-            if follow:
-                self._scroll_chat_end(chat, force=True)
+        except Exception:
+            return
+        if self._thinking:
+            # Text arriving IS the run doing something. Feeding the dock only
+            # from activity/tool callbacks left a turn that was visibly writing
+            # an answer -- every CLI-proxy turn, and any turn with no tools --
+            # ageing past the silence threshold and reporting itself stuck.
+            self._thinking.note_event()
+        follow = self._should_follow_chat(chat)
+        body = self._open_answer_slot()
+        if body is None:
+            return
+        body.feed(chunk)
+        if follow:
+            self._scroll_chat_end(chat, force=True)
 
     def _on_stream_activity(self, activity: str) -> None:
         """Show live provider activity while waiting for model output."""
         if self._thinking:
+            # A real event, so the dock's liveness figure resets: it reports
+            # work, never the passage of time.
+            self._thinking.note_event()
             if len(activity) > 100:
                 activity = activity[:97] + "..."
             self._thinking.set_label(activity)
             if "escalat" in activity.lower():
                 self._thinking.set_run(escalation=f"↑ {activity}")
+
+    def _announce_route(self, decision) -> None:
+        """Post the route as one transcript row, the moment it is decided.
+
+        The reason used to ride the RESULT, so it reached the user after the
+        money was spent (Norman p.37). One row, in the ledger idiom, naming
+        where the work will run and the key that stops it.
+        """
+        from ..swarm.auto import route_decision_line
+        from ..widgets.run_panel import lane_description
+
+        try:
+            workflow = decision.workflow.value
+        except AttributeError:
+            return
+        row = route_decision_line(
+            decision, lane=lane_description(workflow), stop_hint="esc stops it",
+        )
+        try:
+            chat = self.query_one(ChatHistory)
+            follow = self._should_follow_chat(chat)
+            chat.mount(MessageWidget("system", row))
+            if follow:
+                self._scroll_chat_end(chat, force=True)
+        except Exception:
+            pass
 
     def _on_run_route(self, workflow: str, run_id: str, model: str) -> None:
         if self._thinking:
@@ -2309,6 +2479,8 @@ class MainScreen(Screen):
 
     def _on_tool_event(self, event: ToolEvent) -> None:
         """Handle tool progress events on the main thread."""
+        if self._thinking:
+            self._thinking.note_event()
         if event.kind == "text_delta":
             # A prose fragment as it streams. Append it to the one open live
             # widget so a summary that arrives in many pieces renders as a
@@ -2460,26 +2632,32 @@ class MainScreen(Screen):
             pass
 
     def _reopen_answer_slot(self) -> None:
-        """Move the turn's empty answer widget below what planning rendered.
+        """Close out planning's live rendering before the turn's conclusion.
 
-        ``_send_to_provider`` mounts the answer widget before any work, so a
-        planning turn's narration and tool rows -- rendered live, exactly as a
-        chat turn's are -- land beneath it. The empty slot is moved to the
-        bottom so the conclusion reads after the reading, as ``_on_tool_
-        done`` arranges for a chat turn. A still-open streamed narration is
-        the final round's prose, which the reply repeats or the launch
-        discards; it is dropped for the same reason ``_on_tool_done`` drops it.
+        Two jobs. A still-open streamed narration is the final round's prose,
+        which the reply repeats or the launch discards; it is dropped for the
+        same reason ``_on_tool_done`` drops it. And any answer widget already
+        opened by a chunk sits ABOVE the narration and tool rows planning
+        rendered beneath it, so it is moved to the bottom -- the conclusion
+        reads after the reading, as ``_on_tool_done`` arranges for a chat turn.
         """
-        stream = getattr(self, "_stream_msg", None)
-        if stream is None:
-            return
-        live = self._live_narration
+        # Dropping the narration and moving the answer slot are two jobs, and
+        # only the second needs a slot. Gating both on ``_stream_msg`` -- which
+        # is None until the first chunk, so None for every planning turn --
+        # left the final round's prose on screen to be rendered again as the
+        # reply, and leaking into the next turn's stream.
+        # getattr for the same reason ``_stream_msg`` is read that way: this
+        # runs from a worker callback, and the screen may not be fully built.
+        live = getattr(self, "_live_narration", None)
         if live is not None:
             self._live_narration = None
             try:
                 live.remove()
             except Exception:
                 pass
+        stream = getattr(self, "_stream_msg", None)
+        if stream is None:
+            return
         try:
             chat = self.query_one(ChatHistory)
             # Moved, not replaced. A StreamMessage starts its elapsed-time
@@ -2526,7 +2704,9 @@ class MainScreen(Screen):
         # That widget was mounted when the turn began, so it -- not the
         # replacement built below -- knows how long the turn ran. Keep its
         # clock, or a turn of tool rounds reports 0.0s on its receipt.
-        turn_started_at = stream.started_at if stream is not None else None
+        turn_started_at = (
+            stream.started_at if stream is not None else self._turn_started_at
+        )
         if stream is not None:
             try:
                 stream.remove()
@@ -2653,6 +2833,22 @@ class MainScreen(Screen):
         except Exception:
             pass
 
+    def _record_failed_run(self, provider: str, shown: str, reason: str) -> None:
+        """Persist what a failed run displayed, with the reason it stopped.
+
+        The sibling of ``_record_partial_turn`` for the run path, which had no
+        parts to hand it: a cascade that failed outside its own containment
+        recorded nothing at all, so the plan the user had just read vanished
+        from history along with the failure (Norman pp.39-40).
+        """
+        note = f"[{reason}]"
+        content = f"{shown}\n\n{note}" if shown.strip() else note
+        try:
+            self.app.state.add_message(provider, content)
+            self.app.record_message(provider, content)
+        except Exception:
+            pass
+
     def _on_stream_done(
         self, provider: str, full_text: str, input_tokens: int, output_tokens: int,
         token_breakdown: "tuple[tuple[str, int, int], ...]" = (),
@@ -2690,9 +2886,21 @@ class MainScreen(Screen):
         self.app.state.set_thinking(provider, False)
         self._set_input_locked(False)
 
-        # Finalize the stream message
-        if hasattr(self, "_stream_msg"):
-            self._stream_msg.set_metadata(
+        # Finalize the stream message. A turn whose text arrives whole (a
+        # blocked replay, a lane that never streamed) has no block yet, so one
+        # is opened here -- and a turn with nothing to say still leaves none.
+        try:
+            chat = self.query_one(ChatHistory)
+            follow = self._should_follow_chat(chat)
+        except Exception:
+            chat, follow = None, True
+        stream = getattr(self, "_stream_msg", None)
+        if stream is None and chat is not None and full_text.strip():
+            stream = self._open_answer_slot()
+            if stream is not None:
+                stream.feed(full_text)
+        if stream is not None:
+            stream.set_metadata(
                 model=self._effective_provider(provider)[1],
                 tokens=output_tokens,
                 route=(
@@ -2700,15 +2908,19 @@ class MainScreen(Screen):
                     if self._last_route_decision is not None else ""
                 ),
             )
-            self._stream_msg.finish()
+            stream.finish()
             self._stream_msg = None
 
-        try:
-            chat = self.query_one(ChatHistory)
-            self._scroll_chat_end(chat)
-            self.call_later(chat.trim_overflow)
-        except Exception:
-            pass
+        if chat is not None:
+            try:
+                self._scroll_chat_end(chat)
+                self.call_later(chat.trim_overflow)
+            except Exception:
+                pass
+        if not follow:
+            # It landed where she is not looking. A long wait invites scrolling
+            # away, and a silent mount is no signal at all (Norman pp.19-21).
+            self.flash_status("↓ run finished", 4.0)
 
         # Record in state + history DB
         total = input_tokens + output_tokens
@@ -2757,8 +2969,13 @@ class MainScreen(Screen):
         self._refresh_context_display()
 
 
-    def _on_stream_error(self, error_msg: str) -> None:
-        """Called when streaming fails."""
+    def _on_stream_error(self, error_msg: str, notice: str = "") -> None:
+        """Called when streaming fails.
+
+        ``notice`` is an outcome already framed for the user -- what stopped,
+        what it left behind, what to do next. Given one, it is shown instead of
+        the raw exception text, which names an event and no consequence.
+        """
         self._stop_activity_poll()
 
         if self._thinking:
@@ -2766,15 +2983,22 @@ class MainScreen(Screen):
         self.app.state.set_thinking(self._active_provider, False)
         self._set_input_locked(False)
 
-        if hasattr(self, "_stream_msg") and self._stream_msg is not None:
-            self._stream_msg.finish()
+        stream = getattr(self, "_stream_msg", None)
+        if stream is not None:
+            stream.finish()
             self._stream_msg = None
+        # Whatever was said before the failure stays on screen, sealed. Left
+        # open it would leak into the next turn, which appends its own prose
+        # into the widget it finds.
+        self._close_narration()
 
         chat = self.query_one(ChatHistory)
         follow = self._should_follow_chat(chat)
-        chat.mount(MessageWidget("system", f"Error: {error_msg}"))
+        chat.mount(MessageWidget("system", notice or f"Error: {error_msg}"))
         if follow:
             self._scroll_chat_end(chat, force=True)
+        else:
+            self.flash_status("↓ error", 4.0)
 
     # ------------------------------------------------------------------
     # Mode cycling

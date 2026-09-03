@@ -140,6 +140,13 @@ async def test_a_live_answer_names_its_model_from_the_first_frame(tui, monkeypat
         screen._send_to_provider("hello")
         await pilot.pause()
 
+        # Submitting mounts nothing: a turn that streams no prose (a tool loop,
+        # a cascade run) must not leave an empty labelled row under the prompt.
+        assert screen._stream_msg is None
+
+        screen._on_stream_chunk("Hello")
+        await pilot.pause()
+
         stream = screen._stream_msg
         expected = display_name(screen._effective_provider(screen._active_provider)[1])
         assert expected

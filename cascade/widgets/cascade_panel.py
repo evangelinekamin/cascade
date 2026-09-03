@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import time
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual.widgets import Static
 
@@ -26,6 +27,7 @@ from ..swarm.events import RunView, TaskView, fold
 from ..swarm.lifecycle import TaskStatus
 from ..theme import PALETTE
 from ..ui.ledger import fields, section_rule, stack
+from .run_panel import since_last_event
 
 _STATUS_STYLE = {
     TaskStatus.SUCCEEDED: PALETTE.text_dim,
@@ -110,6 +112,10 @@ class CascadeRunPanel(Static):
         self._view = RunView()
         self._objective = ""
         self._started_at = time.monotonic()
+        # A wall clock cannot tell a run that is working from one that has
+        # hung: both count up at the same rate. This moves only when the run's
+        # own events change -- see ``since_last_event``.
+        self._last_event_at = self._started_at
         self._timer = None
 
     @property
@@ -120,6 +126,7 @@ class CascadeRunPanel(Static):
         self._objective = objective.strip()
         self._view = RunView()
         self._started_at = time.monotonic()
+        self._last_event_at = self._started_at
         self.add_class("active")
         if self._timer is None:
             try:
@@ -131,7 +138,12 @@ class CascadeRunPanel(Static):
 
     def update_from(self, events) -> None:
         """Re-fold the run's events. The panel holds no state of its own."""
-        self._view = fold(events)
+        previous, self._view = self._view, fold(events)
+        # Only a view that actually changed is an event. A re-fold of the same
+        # list is the caller talking, not the run, and must not make a stalled
+        # run look alive.
+        if self._view != previous:
+            self._last_event_at = time.monotonic()
         # The panel is height:auto, and Textual measures that height only on
         # layout. A repaint discards the old measurement but never retakes it,
         # so without layout=True the box stays the size start() gave it and
@@ -195,13 +207,16 @@ class CascadeRunPanel(Static):
                 + ("y" if self._view.retries == 1 else "ies"),
                 style=PALETTE.warn,
             )
-        tail = f" {elapsed}"
+        # Elapsed says how long this has cost; liveness says whether it is
+        # still happening. A long run needs both, and the second is the one a
+        # clock alone can never give.
+        liveness = since_last_event(time.monotonic() - self._last_event_at)
+        tail = liveness + Text(f"  {elapsed}", style=PALETTE.text_dim)
         # A header wider than the box wraps, and a wrapped header makes the
         # measured height disagree with the rows the panel thinks it drew.
-        head.truncate(max(1, width - len(tail) - 1))
-        rule_width = max(1, width - len(head.plain) - len(tail))
-        header = head + section_rule("", rule_width)
-        header.append(tail, style=PALETTE.text_dim)
+        head.truncate(max(1, width - cell_len(tail.plain) - 2))
+        rule_width = max(1, width - len(head.plain) - cell_len(tail.plain))
+        header = head + section_rule("", rule_width) + tail
 
         rows = [header]
 

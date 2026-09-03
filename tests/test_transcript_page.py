@@ -44,6 +44,23 @@ WIDE = (160, 50)
 # against the wide ledger overflows this one.
 NARROW = (80, 24)
 
+
+async def _laid_out(pilot, widget, tries: int = 20):
+    """Pause until *widget* has a real size, then return it.
+
+    A single pause is enough on an idle machine and not enough on a busy one:
+    mounting queues the layout, so a size read on the next tick is sometimes
+    still zero. Asserting against that raced with the whole suite's load and
+    failed about one run in three. Waiting for the size the assertion is about
+    keeps the assertion exact instead of loosening it to tolerate a zero.
+    """
+    for _ in range(tries):
+        await pilot.pause()
+        if widget.size.width:
+            return widget.size
+    return widget.size
+
+
 LONG_PROSE = (
     "The measure is the width of the text column, and a monospace terminal "
     "gives away its cells for free, which is exactly why a transcript widens "
@@ -220,6 +237,7 @@ async def test_the_gutter_holds_its_name_on_one_row_at_every_width(model, size):
 
         label = row.query_one(GutterLabel)
         gutter = fit(size[0]).gutter
+        await _laid_out(pilot, label)
         assert label.size.width == gutter
         assert label.size.height == 1, label.render().plain
         rendered = label.render().plain
@@ -243,6 +261,7 @@ async def test_a_streamed_answer_names_its_model_inside_the_gutter(size):
 
         label = answer.query_one(GutterLabel)
         gutter = fit(size[0]).gutter
+        await _laid_out(pilot, label)
         assert label.size.height == 1
         assert cell_len(label.render().plain) == gutter
         assert label.render().plain.strip() == display_name(

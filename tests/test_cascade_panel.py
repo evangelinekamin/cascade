@@ -1,5 +1,7 @@
 """The docked checklist renders folded events and nothing else."""
 
+import time
+
 import pytest
 import pytest_asyncio
 from textual.app import App, ComposeResult
@@ -315,3 +317,35 @@ async def test_the_header_fits_a_narrow_dock_instead_of_wrapping():
         lines = widget.render().plain.split("\n")
         assert max(len(line) for line in lines) <= 40
         assert widget.size.height == len(lines)
+
+
+@pytest.mark.asyncio
+async def test_the_cascade_dock_says_when_the_run_last_did_something(panel):
+    """A long run's dock is this one, not the turn indicator, and a wall clock
+    alone cannot tell a run that is working from one that has hung: both count
+    up at the same rate. The header carries the elapsed figure AND how long
+    ago the run last did something observable."""
+    widget, pilot = panel
+    widget._started_at = widget._last_event_at = time.monotonic() - 200
+    header = widget.render().plain.splitlines()[0]
+    assert "3:20" in header, header
+    assert "last event 3m" in header, header
+
+    widget.update_from(_declared())
+    await pilot.pause()
+    header = widget.render().plain.splitlines()[0]
+    assert "last event 0s" in header, header
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_fold_is_not_an_event(panel):
+    """The figure reports work. Re-folding the same event list is the poll
+    talking, not the run, so it must not reset the liveness figure."""
+    widget, pilot = panel
+    widget.update_from(_declared())
+    await pilot.pause()
+    widget._last_event_at = time.monotonic() - 200
+
+    widget.update_from(_declared())
+    await pilot.pause()
+    assert "last event 3m" in widget.render().plain.splitlines()[0]

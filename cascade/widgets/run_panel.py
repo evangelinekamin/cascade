@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual.widgets import Static
 
@@ -20,8 +21,8 @@ def progress_bar(done: int, total: int, width: int = 10, *, queued: bool = False
     """A stable state bar: completed, current head, then remaining cells.
 
     Drawn only from a real ``done``/``total``. The run panel no longer feeds it
-    a fraction guessed from the activity label -- see ``activity_track`` for the
-    indeterminate marker a model turn actually warrants.
+    a fraction guessed from the activity label -- see ``since_last_event`` for
+    the liveness figure a model turn actually warrants.
     """
     if queued or total <= 0:
         return Text("░" * width, style=PALETTE.ghost)
@@ -33,24 +34,31 @@ def progress_bar(done: int, total: int, width: int = 10, *, queued: bool = False
     return out
 
 
-def activity_track(width: int = 14, phase: int = 0) -> Text:
-    """An indeterminate liveness marker: one lit cell tracking across a ghost
-    rail, advancing once per second.
+# A run that has said nothing for this long is not obviously working any more,
+# so the figure changes ink rather than waiting to be asked.
+SILENT_SECONDS = 60
 
-    Deliberately not a progress bar. A model turn has no measurable percent-done,
-    so the marker asserts only that work is ongoing -- its position is driven by
-    elapsed time, never by a guessed completion fraction.
+# One width for a run id wherever one is shown: the eight characters /apply
+# takes. A shorter prefix in the dock and a longer one in the notices read as
+# two different ids for the same run.
+RUN_ID_WIDTH = 8
+
+
+def since_last_event(seconds: float) -> Text:
+    """How long ago the run last did something observable.
+
+    Replaces a marker that advanced once per second whatever happened: it
+    tracked the clock, so a hung provider call looked exactly like a working
+    one. This figure moves only when a real callback fires, and turns warn once
+    the run has gone quiet -- stuck and working must look different.
     """
-    if width <= 0:
-        return Text()
-    pos = max(0, phase) % width
-    out = Text("░" * pos, style=PALETTE.ghost)
-    out.append("▓", style=PALETTE.accent)
-    out.append("░" * max(0, width - pos - 1), style=PALETTE.ghost)
-    return out
+    elapsed = max(0, int(seconds))
+    figure = f"{elapsed}s" if elapsed < SILENT_SECONDS else f"{elapsed // 60}m"
+    style = PALETTE.warn if elapsed >= SILENT_SECONDS else PALETTE.muted
+    return Text(f"last event {figure}", style=style)
 
 
-def _lane_description(workflow: str) -> str:
+def lane_description(workflow: str) -> str:
     """Where the work is happening, honestly.
 
     A cascade's turn indicator is only on screen through recon and planning,
@@ -88,6 +96,9 @@ class RunPanel(Static):
         self._model = ""
         self._escalation = ""
         self._started_at = time.monotonic()
+        # Liveness is measured from the last real callback, never from the
+        # clock alone -- see ``since_last_event``.
+        self._last_event_at = self._started_at
         self._timer = None
 
     @property
@@ -107,10 +118,11 @@ class RunPanel(Static):
         self._provider = provider
         self._label = label
         self._workflow = workflow
-        self._run_id = run_id[:4]
+        self._run_id = run_id[:RUN_ID_WIDTH]
         self._model = model
         self._escalation = escalation
         self._started_at = time.monotonic()
+        self._last_event_at = self._started_at
         self.add_class("active")
         if self._timer is None:
             self._timer = self.set_interval(1.0, self.refresh)
@@ -127,12 +139,26 @@ class RunPanel(Static):
         if workflow is not None:
             self._workflow = workflow
         if run_id is not None:
-            self._run_id = run_id[:4]
+            self._run_id = run_id[:RUN_ID_WIDTH]
         if model is not None:
             self._model = model
         if escalation is not None:
             self._escalation = escalation
         self.refresh()
+
+    def note_event(self) -> None:
+        """Record that the run just did something observable.
+
+        Fed from the callbacks that already fire -- provider activity, tool
+        events, cascade phases -- so the liveness figure reports work, not the
+        passage of time.
+        """
+        # The interval timer already redraws once a second, so a repaint per
+        # streamed chunk buys nothing; only a figure that has visibly moved
+        # warrants one.
+        previous, self._last_event_at = self._last_event_at, time.monotonic()
+        if self._last_event_at - previous >= 1.0:
+            self.refresh()
 
     def set_label(self, label: str) -> None:
         # The label is the one true fact about what the turn is doing right now.
@@ -151,32 +177,50 @@ class RunPanel(Static):
         width = max(1, self.size.width or 100)
         elapsed = _elapsed(self._started_at)
         header_label = Text("⏵ running ", style=f"bold {PALETTE.accent}")
-        header = header_label + section_rule("", max(1, width - len(header_label.plain)))
-        header = fitted(header, max(0, width - len(elapsed) - 1), ellipsis=False)
+        # The way out belongs beside the clock: an elapsed figure with no
+        # named stop key tells the user she is spending money and nothing else.
+        rule_width = max(
+            1, width - len(header_label.plain) - len(elapsed) - 1,
+        )
+        header = header_label + section_rule("", rule_width, hint="esc stops")
         header.append(f" {elapsed}", style=PALETTE.text_dim)
+        header = fitted(header, width, ellipsis=False)
 
+        # Two flexible fields share what the fixed columns leave: the lane
+        # description and, right-aligned, any escalation. Written-down widths
+        # drifted the moment one column changed -- and an over-wide row is
+        # answered by ``fields(fill=width)`` clipping its tail, which is
+        # exactly the warn-ink escalation nobody can afford to lose.
+        fixed = 4 + 8 + (RUN_ID_WIDTH + 2) + 24
+        flexible = max(0, width - fixed)
+        escalation_w = min(cell_len(self._escalation), max(0, flexible - 12))
         lane = fields([
             ("", 4, None, "left"),
             (self._workflow, 8, PALETTE.bright, "left"),
             # The run id is how a row is named in the ledger later, so it is
             # data and stays at the readable floor rather than in hint ink.
-            (self._run_id, 6, PALETTE.muted, "left"),
-            (_lane_description(self._workflow), 46, PALETTE.text_dim, "left"),
+            (self._run_id, RUN_ID_WIDTH + 2, PALETTE.muted, "left"),
+            (
+                lane_description(self._workflow),
+                flexible - escalation_w, PALETTE.text_dim, "left",
+            ),
             (self._model or self._provider, 24, PALETTE.text_dim, "left"),
-            (self._escalation, max(0, width - 88), PALETTE.warn, "right"),
+            (self._escalation, escalation_w, PALETTE.warn, "right"),
         ], fill=width)
 
-        # The current action plus an indeterminate, time-driven liveness marker.
-        # A model turn has no real completion fraction, so none is drawn -- the
-        # marker only says "still working", and there is no fabricated gate label.
-        # The label already leads with its verb ("planning: list_files"), so it
-        # is the whole row; a phase column cut from its prefix once doubled it.
-        label_w = max(12, width - 4 - 1 - 14)
-        phase = int(time.monotonic() - self._started_at)
+        # The current action, and how long ago the run last did something. No
+        # completion fraction: a model turn has none, and there is no
+        # fabricated gate label. The label already leads with its verb
+        # ("planning: list_files"), so it is the whole row; a phase column cut
+        # from its prefix once doubled it.
+        label_w = max(12, width - 4 - 1 - 15)
         activity = fields([
             ("", 4, None, "left"),
             (self._label, label_w, PALETTE.text, "left"),
             ("", 1, None, "left"),
-            (activity_track(14, phase), 14, None, "left"),
+            (
+                since_last_event(time.monotonic() - self._last_event_at),
+                15, None, "right",
+            ),
         ], fill=width)
         return stack([header, lane, activity])

@@ -500,13 +500,27 @@ class ChatHistory(VerticalScroll):
         count = len(self._overflow)
         if count == 0:
             return
-        if self._overflow_indicator is None:
+        # A banner whose parent is gone (a screen wipe removed every child)
+        # is absent, not present: keeping the detached object meant the next
+        # trim announced nothing and the rows became unreachable.
+        if self._overflow_indicator is None or self._overflow_indicator.parent is None:
             self._overflow_indicator = OverflowIndicator(
                 self._overflow_label(count), classes="overflow-indicator",
             )
             await self.mount(self._overflow_indicator, before=0)
         else:
             self._overflow_indicator.update(self._overflow_label(count))
+
+    def reset(self):
+        """Drop the whole transcript, buffered rows included.
+
+        A fresh conversation inherits nothing: leaving ``_overflow`` behind
+        kept the previous conversation's trimmed messages restorable into a
+        transcript they do not belong to.
+        """
+        self._overflow.clear()
+        self._overflow_indicator = None
+        return self.remove_children()
 
     async def on_overflow_indicator_restore_requested(
         self, event: OverflowIndicator.RestoreRequested,
@@ -533,15 +547,16 @@ class ChatHistory(VerticalScroll):
             for role, content, model, timestamp in page
         ]
         anchor = self._overflow_indicator
-        if anchor is not None:
+        if anchor is not None and anchor.parent is self:
             await self.mount_all(widgets, after=anchor)
         else:
             await self.mount_all(widgets, before=0)
 
-        if self._overflow:
+        if self._overflow and self._overflow_indicator is not None:
             self._overflow_indicator.update(self._overflow_label(len(self._overflow)))
         elif self._overflow_indicator is not None:
-            await self._overflow_indicator.remove()
+            if self._overflow_indicator.parent is not None:
+                await self._overflow_indicator.remove()
             self._overflow_indicator = None
 
         # Keep the freshly revealed history in view rather than jumping.
