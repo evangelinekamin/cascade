@@ -76,6 +76,54 @@ def unborn_head_reason(cwd: str | None = None) -> str | None:
     )
 
 
+class WorktreeSetupError(RuntimeError):
+    """A worktree could not be prepared, said as a sentence a user can act on."""
+
+
+# What git's own text means, and what to do about it. Each entry is a marker
+# git writes and the next step it implies; the list is deliberately short --
+# every entry is a failure seen in a real run, and a guess dressed up as advice
+# costs more than the silence it replaces.
+_GIT_ADVICE = (
+    ("already exists", "clear that path, or run `git worktree prune`, and try again"),
+    ("already checked out", "run `git worktree prune` and try again"),
+    ("missing but already registered", "run `git worktree prune` and try again"),
+    (
+        "No space left on device",
+        "free space in the worktree cache, or point CASCADE_WORKTREE_ROOT at a "
+        "disk with room, and try again",
+    ),
+    (
+        "Permission denied",
+        "check write permission on the worktree cache, or point "
+        "CASCADE_WORKTREE_ROOT somewhere writable, and try again",
+    ),
+    (
+        "index.lock",
+        "another git process is using this repository -- let it finish (or "
+        "remove the stale lock it left) and try again",
+    ),
+)
+
+
+def _worktree_failure(event: str, exc: BaseException) -> str:
+    """Say what happened, what it cost, and what to do -- git's text last.
+
+    A raw `fatal: ...` is an error message where help belongs (Norman, The
+    Design of Everyday Things, pp. 39-40): it names the mechanism and leaves
+    the consequence and the next step to be guessed. The consequence is always
+    the same and always worth stating, because it is the thing the user is
+    actually afraid of: the run did not start, and their own tree is untouched.
+    Advice is only ever offered for a failure we recognise.
+    """
+    detail = " ".join(str(exc).split()) or "git command failed"
+    consequence = "the run did not start and nothing in your working tree changed"
+    for marker, advice in _GIT_ADVICE:
+        if marker in detail:
+            return f"{event} -- {consequence}; {advice}. git said: {detail}"
+    return f"{event} -- {consequence}. git said: {detail}"
+
+
 @dataclass(frozen=True)
 class PreparedWorktree:
     """A per-provider git worktree prepared from the current repo state."""
@@ -116,20 +164,35 @@ class WorktreeManager:
 
     def __post_init__(self) -> None:
         base_cwd = Path(self.cwd or os.getcwd()).resolve()
-        self.repo_root = self._git(
-            ["rev-parse", "--show-toplevel"],
-            cwd=str(base_cwd),
-        ).strip()
-        # Upgrade git's cryptic unborn-HEAD fatal into the actionable message
-        # for any entry point that skipped the execute_auto preflight.
-        reason = unborn_head_reason(self.repo_root)
+        # Asked before `rev-parse`, not after it: outside a repository git's own
+        # answer is a bare fatal, while this one says why a worktree workflow
+        # needs a repo and what to run. It is raised rather than wrapped because
+        # nothing here failed -- the precondition was never met.
+        reason = unborn_head_reason(str(base_cwd))
         if reason:
             raise RuntimeError(reason)
-        cache_root = self._cache_root()
-        cache_root.mkdir(parents=True, exist_ok=True)
-        self.temp_root = tempfile.mkdtemp(prefix="cascade-compete-", dir=str(cache_root))
-        self._source_patch = self._git(["diff", "--binary", "HEAD"], cwd=self.repo_root)
-        self._untracked_files = self._list_untracked_files()
+        # Everything else is setup that can fail on the machine rather than in
+        # the request -- an unwritable cache, a full disk, a locked index. Those
+        # are exactly the failures `_GIT_ADVICE` has advice for, and they all
+        # happen here rather than in prepare(), so the wrapper belongs here too.
+        try:
+            self.repo_root = self._git(
+                ["rev-parse", "--show-toplevel"],
+                cwd=str(base_cwd),
+            ).strip()
+            cache_root = self._cache_root()
+            cache_root.mkdir(parents=True, exist_ok=True)
+            self.temp_root = tempfile.mkdtemp(
+                prefix="cascade-compete-", dir=str(cache_root)
+            )
+            self._source_patch = self._git(
+                ["diff", "--binary", "HEAD"], cwd=self.repo_root
+            )
+            self._untracked_files = self._list_untracked_files()
+        except Exception as exc:
+            raise WorktreeSetupError(
+                _worktree_failure("could not prepare the isolated worktree", exc)
+            ) from exc
 
     def prepare(self, provider: str) -> PreparedWorktree:
         """Create a detached worktree for *provider* and sync dirty repo state into it."""
@@ -137,17 +200,38 @@ class WorktreeManager:
             return self._prepared[provider]
 
         worktree_path = Path(self.temp_root, provider)
-        self._git(["worktree", "add", "--detach", str(worktree_path), "HEAD"], cwd=self.repo_root)
+        try:
+            self._git(
+                ["worktree", "add", "--detach", str(worktree_path), "HEAD"],
+                cwd=self.repo_root,
+            )
+        except Exception as exc:
+            raise WorktreeSetupError(
+                _worktree_failure("could not create the isolated worktree", exc)
+            ) from exc
         try:
             self._apply_source_state(worktree_path)
             self._baseline_refs[str(worktree_path)] = self._capture_baseline(worktree_path)
-        except Exception:
+        except Exception as exc:
             self.remove_path(str(worktree_path))
-            raise
+            raise WorktreeSetupError(
+                _worktree_failure(
+                    "made the isolated worktree but could not set it up", exc
+                )
+            ) from exc
 
         prepared = PreparedWorktree(provider=provider, path=str(worktree_path))
         self._prepared[provider] = prepared
         return prepared
+
+    def baseline_ref(self, worktree_path: str) -> str:
+        """The ref *worktree_path*'s diffs are taken against, or "" if unknown.
+
+        Callers that show the user a review command need this: the run commits
+        its own guardrail baselines inside the worktree, so a diff against
+        HEAD there is not the run's contribution.
+        """
+        return self._baseline_refs.get(worktree_path, "")
 
     def rebaseline(self, worktree_path: str) -> None:
         """Treat the worktree's current contents as its new starting point.

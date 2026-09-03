@@ -359,7 +359,7 @@ def test_focused_route_delegates_to_verified_solve(monkeypatch):
     called.assert_called_once()
     assert result.outcome == RunOutcome.SUCCEEDED
     assert (result.input_tokens, result.output_tokens) == (34, 12)
-    assert "Review + apply: git -C /tmp/solve-wt diff" in result.text
+    assert "review: git -C /tmp/solve-wt diff" in result.text
 
 
 def test_unborn_head_reason_states_the_fix(tmp_path):

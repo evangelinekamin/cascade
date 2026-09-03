@@ -475,7 +475,23 @@ def run_fanout(
             )
     test_cmd = _test_command(app)
     verification_kind = classify_verification(test_cmd)
-    manager = WorktreeManager()
+    # Built here rather than left to raise: a setup failure means the run never
+    # started, and an exception escaping the lane reaches the screen as a raw
+    # `Error: <repr>`. The manager's own message already names the consequence
+    # and the next step, so it is carried through as the blocked reason.
+    try:
+        manager = WorktreeManager()
+    except Exception as exc:
+        return FanoutResult(
+            objective=objective,
+            provider=provider_name,
+            worktree_path="",
+            subs=(),
+            passed=False,
+            outcome=RunOutcome.BLOCKED,
+            verification_kind=verification_kind,
+            error=str(exc),
+        )
     integration = None
     subs: List[FanoutSub] = []
 

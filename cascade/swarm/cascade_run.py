@@ -35,6 +35,7 @@ from .events import (
     TaskFinished,
     TaskSkipped,
     TaskStarted,
+    apply_command,
     fold,
 )
 from .lifecycle import CancellationToken, RunCancelled, TaskStatus
@@ -170,6 +171,20 @@ def run_cascade(
         except Exception:
             pass  # a display fault must never take the run down
 
+    def baseline_of(worktree: str) -> str:
+        """The ref *worktree*'s diffs are against, or "" when it has none.
+
+        Read from the manager rather than assumed, and never raising: the
+        summary is written on the failure paths too, including the one where
+        the manager was never built.
+        """
+        if not worktree:
+            return ""
+        try:
+            return manager.baseline_ref(worktree)
+        except Exception:
+            return ""
+
     def finish(
         *, passed: bool, outcome: RunOutcome, worktree: str = "",
         diff_stat: str = "", changed: tuple[str, ...] = (), error: str = "",
@@ -183,7 +198,13 @@ def run_cascade(
             verify_passed=verify[0],
             verify_total=verify[1],
             worktree=worktree,
-            land_command=f"git -C {worktree} diff HEAD" if worktree else "",
+            # The integration worktree's own baseline, not HEAD: the run
+            # commits inside it, so a diff against HEAD there shows only the
+            # last thing that happened rather than the run's contribution.
+            baseline_ref=baseline_of(worktree),
+            # Only a run that merged something can be landed, and it is landed
+            # by its id -- the log outlives the session that made it.
+            land_command=apply_command(run_log.run_id) if integration_patch else "",
             error=error,
         ))
         # The merged diff, saved to a sidecar so /apply can land the run after
@@ -297,19 +318,17 @@ def run_cascade(
 
     # A run is built entirely out of git worktrees: isolation, per-task diffs,
     # integration and the checkpoint the user is told to inspect all depend on
-    # one. Outside a repository there is nothing to build on, and letting git's
-    # own "fatal: not a git repository" surface as the run's error tells the user
-    # what happened but not what to do about it.
+    # one. The manager already says why it could not build one -- no repository,
+    # an unborn HEAD, an unwritable cache -- as a sentence with a next step in
+    # it, so the run reports that rather than guessing at the cause. Guessing is
+    # what the old wording did, and inside a real repository whose cache was
+    # merely unwritable it confidently advised `git init`.
     try:
         manager = WorktreeManager()
-    except Exception:
+    except Exception as exc:
         return finish(
             passed=False, outcome=RunOutcome.BLOCKED, started=started_at,
-            error=(
-                "cascade runs work in isolated git worktrees, and this directory "
-                "is not a git repository. Run `git init` here first, or switch to "
-                "a repository."
-            ),
+            error=str(exc).strip() or "the isolated worktree could not be prepared",
         )
     integration_path = ""
     outcomes: list[TaskOutcome] = []

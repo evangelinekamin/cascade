@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Callable, Optional
 
+from .events import apply_command, landing_lines
 from .fanout import run_fanout
 from .lifecycle import CancellationToken, RunCancelled, RunContext, TaskStatus
 from ..context.cost_source import REPORTED
@@ -454,13 +455,53 @@ def select_workflow(
         return _safe_fallback("routing model failed; handled as chat")
 
 
-def _route_header(decision: RouteDecision, actual: WorkflowKind | None = None) -> str:
+# The workflows that build in a throwaway git worktree rather than editing the
+# user's tree. It is the first thing a user wants to know about a route: it
+# says whether anything of theirs is at stake while the run goes.
+_ISOLATED_WORKFLOWS = (WorkflowKind.SOLVE, WorkflowKind.PIPELINE, WorkflowKind.FANOUT)
+
+
+def route_decision_line(
+    decision: RouteDecision,
+    *,
+    lane: str = "",
+    actual: "WorkflowKind | None" = None,
+    stop_hint: str = "",
+) -> str:
+    """The route as a fact about the run, said the one way it is said.
+
+    A decision that only ever appears above the finished result is a preamble;
+    the user needed it at the start, when it explains what is about to happen
+    to their tree and who is about to do it (Norman p.37). So it is posted live
+    AND heads the result -- which is only one wording if both come from here.
+    The screen had its own second implementation, and the two drifted.
+
+    ``lane`` lets a caller that knows better name where the work runs (a
+    cascade plans read-only before its worktrees exist); ``actual`` records a
+    route the run diverged from; ``stop_hint`` is the key that cancels, and is
+    offered only while there is still a run to cancel.
+    """
     route = decision.workflow.value
     if actual is not None and actual != decision.workflow:
         route = f"{route} -> {actual.value}"
-    model = f" via {decision.router_model}" if decision.router_model else ""
-    tier = f" ({decision.worker_tier} worker)" if decision.workflow == WorkflowKind.SOLVE else ""
-    return f"Auto route: {route}{tier}{model}\nReason: {decision.reason}"
+    parts = [f"route: {route}"]
+    isolated = decision.workflow in _ISOLATED_WORKFLOWS
+    if isolated and decision.worker_tier:
+        parts.append(f"{decision.worker_tier} worker")
+    parts.append(lane or ("isolated worktree" if isolated else "this tree"))
+    if decision.router_model:
+        parts.append(f"routed by {decision.router_model}")
+    reason = " ".join((decision.reason or "").split())
+    if reason:
+        parts.append(reason)
+    if stop_hint:
+        parts.append(stop_hint)
+    return " · ".join(parts)
+
+
+def _route_header(decision: RouteDecision, actual: WorkflowKind | None = None) -> str:
+    """The result's own route row -- the same row, not a second wording."""
+    return route_decision_line(decision, actual=actual)
 
 
 def _format_solve(decision: RouteDecision, result) -> str:
@@ -479,9 +520,14 @@ def _format_solve(decision: RouteDecision, result) -> str:
         lines.append(result.diff_stat.strip())
     elif result.changed_files:
         lines.append("Files: " + ", ".join(result.changed_files[:8]))
-    if result.worktree_path:
-        ref = getattr(result, "apply_ref", "") or ""
-        lines.append(f"Review + apply: git -C {result.worktree_path} diff {ref}".rstrip())
+    # Only a verified solve leaves a patch /apply can land; an unverified one
+    # leaves a worktree to read and nothing to commit.
+    appliable = bool(getattr(result, "patch", "")) and result.outcome is RunOutcome.SUCCEEDED
+    lines.extend(landing_lines(
+        result.worktree_path,
+        getattr(result, "apply_ref", "") or "",
+        apply_command() if appliable else "",
+    ))
     return "\n".join(lines)
 
 
@@ -505,9 +551,11 @@ def _format_pipeline(decision: RouteDecision, result, rerouted: bool = False) ->
             lines.append(f"    {step.error}")
     if result.diff_stat:
         lines.append(result.diff_stat.strip())
-    if result.worktree_path:
-        ref = getattr(result, "apply_ref", "") or ""
-        lines.append(f"Review + apply: git -C {result.worktree_path} diff {ref}".rstrip())
+    # A pipeline builds no re-appliable patch, so there is no land row to
+    # offer: the worktree is the artifact.
+    lines.extend(landing_lines(
+        result.worktree_path, getattr(result, "apply_ref", "") or "",
+    ))
     return "\n".join(lines)
 
 
@@ -529,9 +577,11 @@ def _format_fanout(decision: RouteDecision, result) -> str:
             lines.append(f"    {sub.error}")
     if result.diff_stat:
         lines.append(result.diff_stat.strip())
-    if result.worktree_path:
-        ref = getattr(result, "apply_ref", "") or ""
-        lines.append(f"Review + apply: git -C {result.worktree_path} diff {ref}".rstrip())
+    # As with a pipeline, the merged worktree is the artifact and there is no
+    # re-appliable patch to land from here.
+    lines.extend(landing_lines(
+        result.worktree_path, getattr(result, "apply_ref", "") or "",
+    ))
     return "\n".join(lines)
 
 

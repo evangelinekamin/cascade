@@ -18,6 +18,7 @@ Failures carry a structured reason rather than a status enum. "Retrying" without
 string formatting at the call site cannot be rendered differently later.
 """
 
+import time
 from dataclasses import dataclass, field, replace
 from typing import Optional
 
@@ -31,9 +32,18 @@ class RunEvent:
     ``appended`` marks events that are facts about the past and therefore
     belong in immutable scrollback. Events without it describe only the present
     and belong exclusively to the live dock.
+
+    ``at`` is stamped when the event is constructed, on the monotonic clock, so
+    a consumer can tell working from stuck. A widget reading its own clock can
+    only say how long IT has been waiting, which is the wall clock's answer to
+    a different question -- it cannot distinguish a run that is emitting
+    actions every two seconds from one whose last sign of life was a minute
+    ago. It is deliberately not an init field: an event's time is a fact about
+    when it happened, not something a call site chooses.
     """
 
     appended: bool = field(default=True, init=False)
+    at: float = field(default_factory=time.monotonic, init=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -129,6 +139,12 @@ class RunFinished(RunEvent):
     verify_passed: int = 0
     verify_total: int = 0
     worktree: str = ""
+    # What the worktree's diffs are against. The review row must name it: the
+    # run commits guardrail baselines inside the worktree, so a bare `git diff`
+    # there shows only the last step's leftovers rather than the contribution.
+    baseline_ref: str = ""
+    # The command that lands the work -- always ``/apply``, never a git
+    # incantation. Empty when the run produced nothing appliable.
     land_command: str = ""
     error: str = ""
 
@@ -169,6 +185,11 @@ class RunView:
     finished: Optional[RunFinished] = None
     phase: str = ""
     phase_detail: str = ""
+    # When the most recent event arrived, on the same monotonic clock the
+    # events carry. Zero for an empty run, and excluded from equality: it is a
+    # liveness reading rather than a fact about the run, and a monotonic time
+    # does not survive being written to a log and read back in a new process.
+    last_event_at: float = field(default=0.0, compare=False)
 
     @property
     def done(self) -> int:
@@ -247,7 +268,43 @@ def fold(events: "list[RunEvent] | tuple[RunEvent, ...]") -> RunView:
         finished=finished,
         phase=phase,
         phase_detail=phase_detail,
+        last_event_at=events[-1].at if events else 0.0,
     )
+
+
+# -- one vocabulary for landing work ----------------------------------------
+
+
+def apply_command(run_id: str = "") -> str:
+    """The command that lands finished work, named the one way it is named.
+
+    Landing is ``/apply`` everywhere -- a run is landed by its short id, and a
+    just-finished solve by the bare command, which reaches for exactly the
+    patch that produced it. Building the string here rather than at each call
+    site is what keeps the four result formatters from inventing a fifth name.
+    """
+    short = (run_id or "").strip()[:8]
+    return f"/apply {short}".rstrip()
+
+
+def landing_lines(
+    worktree: str = "", baseline_ref: str = "", land: str = "",
+) -> list[str]:
+    """The two rows a result offers: see the change, then commit it.
+
+    Carbon's action labels (pp. 68-70) separate the two: Review displays
+    changes, Apply saves them. The review row names *baseline_ref* because a
+    bare ``git diff`` inside the worktree is taken against the run's own
+    guardrail commits and shows only the final step's leftovers. The land row
+    is omitted entirely when nothing is appliable -- offering a command that
+    would land nothing is worse than offering none.
+    """
+    lines: list[str] = []
+    if worktree:
+        lines.append(f"review: git -C {worktree} diff {baseline_ref}".rstrip())
+    if land:
+        lines.append(f"land: {land}")
+    return lines
 
 
 # -- the transcript projection ----------------------------------------------
@@ -342,10 +399,9 @@ def _finish_lines(event: RunFinished, view: RunView) -> list[str]:
         lines.append(f"verify: {event.verify_passed}/{event.verify_total} pass")
     for task in view.failed:
         lines.append(f"  ! {task.description} — {task.reason or 'no reason recorded'}")
-    if event.worktree:
-        lines.append(f"worktree: {event.worktree}")
-    if event.land_command:
-        lines.append(f"land: {event.land_command}")
+    lines.extend(landing_lines(
+        event.worktree, event.baseline_ref, event.land_command,
+    ))
     if event.error:
         lines.append(f"error: {event.error}")
     return lines

@@ -179,6 +179,13 @@ def test_the_summary_names_the_worktree_and_how_to_land_it(repo, harness):
     text = summarize(result)
     assert "cascade done" in text
     assert result.worktree_path in text
+    # The two rows, in the one vocabulary: read the change, then land it. The
+    # review row names the run's own baseline, because the run commits inside
+    # the worktree and a diff against HEAD there is not its contribution.
+    review = next(line for line in text.splitlines() if line.startswith("review: "))
+    assert review.startswith(f"review: git -C {result.worktree_path} diff ")
+    assert not review.endswith(" diff HEAD")
+    assert f"land: /apply {Path(result.run_log_path).parent.name[:8]}" in text
 
 
 def test_a_plan_larger_than_the_budget_is_refused_before_any_work(repo, harness):
@@ -714,3 +721,33 @@ def test_landing_only_owned_files_names_what_was_dropped():
 
     assert _dropped_paths(whole, owned) == ["package.json", "docs/x.md"]
     assert _dropped_paths(whole, whole) == []
+
+
+def test_a_setup_failure_inside_a_repo_is_not_diagnosed_as_a_missing_repo(
+    repo, harness, monkeypatch
+):
+    """The manager's own sentence, not a guess at what went wrong.
+
+    Every construction failure was reported as `git init here first`, so a real
+    repository with an unwritable worktree cache was told to become a
+    repository -- confident, wrong, and with the actual reason discarded.
+    """
+    import cascade.swarm.cascade_run as mod
+    from cascade.swarm.worktree import WorktreeSetupError
+
+    def _boom():
+        raise WorktreeSetupError(
+            "could not prepare the isolated worktree -- the run did not start "
+            "and nothing in your working tree changed; check write permission "
+            "on the worktree cache. git said: Permission denied"
+        )
+
+    monkeypatch.setattr(mod, "WorktreeManager", _boom)
+
+    result = _run(_plan(_task("1")))
+
+    assert result.outcome is RunOutcome.BLOCKED
+    assert "Permission denied" in result.error
+    assert "nothing in your working tree changed" in result.error
+    assert "not a git repository" not in result.error
+    assert any(type(e).__name__ == "RunFinished" for e in result.events)

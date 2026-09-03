@@ -1139,7 +1139,26 @@ def run_solve(
     escalation_provider, escalation_name, escalation_model = _resolve_escalation(
         app, escalate_to
     )
-    manager = WorktreeManager()
+    # Built here rather than left to raise: a setup failure means the run never
+    # started, and an exception escaping the lane reaches the screen as a raw
+    # `Error: <repr>`. The manager's own message already names the consequence
+    # and the next step, so it is carried through as the blocked reason.
+    try:
+        manager = WorktreeManager()
+    except Exception as exc:
+        if run_context is not None:
+            run_context.task_status("solve", task, TaskStatus.BLOCKED, error=str(exc))
+        return SolveResult(
+            task=task,
+            provider=provider_name,
+            passed=False,
+            iterations=0,
+            attempts=(),
+            worktree_path="",
+            outcome=RunOutcome.BLOCKED,
+            verification_kind=verification_kind,
+            error=str(exc),
+        )
     token_totals = [0, 0]
     cost_total = [0.0]
     path = ""

@@ -603,7 +603,10 @@ class TestCompeteCommand:
         progress.remove.assert_called_once()
         app.record_message.assert_any_call("user", "/compete-code --providers claude,openai --judge gemini fix bug", token_count=0)
         app.record_message.assert_any_call("system", posted[-1], token_count=0)
-        assert "Winner worktree: /tmp/cascade-compete/openai" in posted[-1]
+        # One vocabulary: the review row names the winner's worktree, so the
+        # separate "Winner worktree:" label is gone rather than doubled.
+        assert "review: git -C /tmp/cascade-compete/openai diff" in posted[-1]
+        assert "Winner worktree:" not in posted[-1]
         assert "[openai] OK (1.0s, 140 tok, 100 tok/s) | 1 file changed, 1 insertion(+), 1 deletion(-)" in posted[-1]
         assert "Files: app.txt, tests.txt" in posted[-1]
 
