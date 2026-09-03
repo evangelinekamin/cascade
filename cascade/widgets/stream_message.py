@@ -432,6 +432,11 @@ class _ProseBody(Static):
         self._frozen_line_count = 0
         self._raw_lines: list[str] = []
         self._finalized = False
+        # The measure lists and quotes were folded to. Freezing is what makes
+        # a long stream cheap, so the width the buffer was built at has to be
+        # remembered: a widget that learns a new one has to rebuild, or the
+        # frozen rows and the column they are painted into disagree.
+        self._wrap_width = 0
         # The measure is set inline rather than in DEFAULT_CSS, so it is the
         # widget's own value and nothing can silently reinstate it. This body
         # holds prose only: a table is split out into a _TableBody, which is
@@ -440,13 +445,41 @@ class _ProseBody(Static):
         if content:
             self.append_lines(content.split("\n"))
 
+    def get_content_height(self, container, viewport, width: int) -> int:
+        # Lists and quotes are folded during render, so the row count only
+        # matches the painted rows if the frozen buffer was folded to the
+        # width the layout is measuring against (see MessageBody). Rebuilding
+        # here keeps the two in step across the first layout pass and every
+        # resize after it.
+        if width != self._wrap_width:
+            self._wrap_width = width
+            self._freeze()
+        return super().get_content_height(container, viewport, width)
+
+    def _freeze(self) -> None:
+        """Rebuild the frozen buffer at the current measure.
+
+        A finished segment is re-rendered block-aware, the way finalize left
+        it; a live one line by line, the way the stream built it.
+        """
+        if self._finalized:
+            self._frozen = render_content("\n".join(self._raw_lines), self._wrap_width)
+        else:
+            frozen = Text()
+            for index, line in enumerate(self._raw_lines):
+                if index:
+                    frozen.append("\n")
+                frozen.append_text(render_md_line(line, self._wrap_width))
+            self._frozen = frozen
+        self._frozen_line_count = len(self._raw_lines)
+
     def append_lines(self, lines: list[str]) -> None:
         """Render and freeze newly-completed lines (each rendered once)."""
         for line in lines:
             self._raw_lines.append(line)
             if self._frozen_line_count > 0:
                 self._frozen.append("\n")
-            self._frozen.append_text(render_md_line(line))
+            self._frozen.append_text(render_md_line(line, self._wrap_width))
             self._frozen_line_count += 1
         self.refresh(layout=True)
 
@@ -460,13 +493,13 @@ class _ProseBody(Static):
         """
         if self._finalized or not self._raw_lines:
             return
-        self._finalized = True
-        text = "\n".join(self._raw_lines)
         if self._partial:
-            text = text + ("\n" if self._raw_lines else "") + self._partial
+            # The stream has ended, so the trailing partial is a completed
+            # line like any other and joins them.
+            self._raw_lines.append(self._partial)
             self._partial = ""
-        self._frozen = render_content(text)
-        self._frozen_line_count = len(self._raw_lines)
+        self._finalized = True
+        self._freeze()
         self.refresh(layout=True)
 
     def set_partial(self, partial: str) -> None:
@@ -500,6 +533,12 @@ class _ProseBody(Static):
         return not self._raw_lines and not self._partial
 
     def render(self) -> Text:
+        # A render can arrive without the measuring pass that records the
+        # width having run first. The painted fold must not depend on which
+        # pass won the race, so a live size stands in when no measure landed.
+        if not self._wrap_width and self.size.width:
+            self._wrap_width = self.size.width
+            self._freeze()
         if self._frozen_line_count == 0 and not self._partial:
             return Text("")
         if not self._partial:
@@ -507,7 +546,7 @@ class _ProseBody(Static):
         out = self._frozen.copy()
         if self._frozen_line_count > 0:
             out.append("\n")
-        out.append_text(render_md_line(self._partial))
+        out.append_text(render_md_line(self._partial, self._wrap_width))
         return out
 
 

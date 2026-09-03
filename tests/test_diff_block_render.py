@@ -2,7 +2,7 @@
 
 import io
 
-from rich.console import Console, Group
+from rich.console import Console
 from rich.text import Text
 
 from cascade.widgets.diff_block import DiffBlock, WriteBlock
@@ -20,9 +20,12 @@ def test_write_block_renders_without_card_chrome():
         '{\n  "name": "x"\n}\n',
         language="json",
     ).render()
-    assert isinstance(rendered, Group)
+    # One Text, like the diff block it is meant to look like: a Group printed
+    # the body's leading break as a bare row between header and first line.
+    assert isinstance(rendered, Text)
     output = _print(rendered)
     assert "write" in output and "package.json" in output
+    assert all(line.strip() for line in output.splitlines())
 
 
 def test_diff_block_is_borderless_and_aligned():

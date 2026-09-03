@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from rich.console import Group
-from rich.syntax import Syntax
 from rich.text import Text
 from textual.widgets import Static
 
 from ..theme import PALETTE
 from ..ui.grid import fit
 from ..ui.ledger import fields, ledger_row
+from .code_block import NUMBER_FIELD, code_rows, syntax_lines
 
 
 def _fold_context(
@@ -81,7 +80,7 @@ class DiffBlock(Static):
             margin="↵ open in $EDITOR",
             margin_style=PALETTE.faint,
         )
-        code_width = max(0, grid.prose - 7)
+        code_width = max(0, grid.prose - NUMBER_FIELD)
         for line_no, op, source in _fold_context(self._diff_lines):
             out.append("\n")
             if op == "fold":
@@ -92,7 +91,7 @@ class DiffBlock(Static):
                 fold.append("┄ ", style=PALETTE.ghost)
                 fold.append(source, style=PALETTE.muted)
                 prose = fields([
-                    ("", 7, None, "left"),
+                    ("", NUMBER_FIELD, None, "left"),
                     (fold, code_width, None, "left"),
                 ], fill=grid.prose)
                 out.append_text(ledger_row(width, prose=prose))
@@ -105,7 +104,7 @@ class DiffBlock(Static):
                 PALETTE.err if op == "-" else PALETTE.text_dim
             )
             prose = fields([
-                (f"{line_no:>4} {sign}", 7, number_style, "right"),
+                (f"{line_no:>4} {sign}", NUMBER_FIELD, number_style, "right"),
                 (source, code_width, code_style, "left"),
             ], fill=grid.prose)
             row = ledger_row(width, prose=prose)
@@ -128,7 +127,12 @@ class DiffBlock(Static):
 
 
 class WriteBlock(Static):
-    """Syntax-highlighted full-file write without card chrome."""
+    """A written file rendered as numbered ledger rows, like a diff hunk.
+
+    The body used to be a full-width Rich Syntax sitting outside the grid in a
+    second syntax theme, so one transcript carried two code palettes and a
+    code column that started nowhere near the diff's.
+    """
 
     DEFAULT_CSS = """
     WriteBlock {
@@ -144,23 +148,22 @@ class WriteBlock(Static):
         self._code = code
         self._language = language
 
-    def render(self) -> Group:
+    def render(self) -> Text:
         width = max(1, self.size.width or 140)
+        lines = syntax_lines(self._code, self._language)
         header = Text()
         header.append("write  ", style=PALETTE.warn)
         header.append(self._file_path, style=PALETTE.bright)
-        top = ledger_row(
+        out = ledger_row(
             width,
             prose=header,
-            margin=f"{len(self._code.splitlines())} lines",
+            margin=f"{len(lines)} lines",
             margin_style=PALETTE.muted,
         )
-        syntax = Syntax(
-            self._code,
-            self._language,
-            theme="monokai",
-            line_numbers=True,
-            word_wrap=False,
-            background_color=PALETTE.surface,
-        )
-        return Group(top, syntax)
+        # One Text, appended into, exactly as DiffBlock builds a hunk. Handing
+        # a header and a body to a Group printed the body's leading break as a
+        # row of its own, so an unspined blank sat under every write header.
+        if lines:
+            out.append("\n")
+            out.append_text(code_rows(width, lines))
+        return out

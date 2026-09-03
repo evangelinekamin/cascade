@@ -11,9 +11,11 @@ class TestFreezeRender:
         calls = []
         real = sm.render_md_line
 
-        def counting(line):
+        # The double mirrors the real signature: a line is rendered at the
+        # measure its segment was frozen to.
+        def counting(line, width=0):
             calls.append(line)
-            return real(line)
+            return real(line, width)
 
         with patch.object(sm, "render_md_line", counting):
             body = _ProseBody()

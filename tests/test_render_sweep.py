@@ -31,14 +31,13 @@ from __future__ import annotations
 
 import importlib
 import inspect
-import os
 import pkgutil
+from io import StringIO
 from typing import Callable
 
 import pytest
 from rich.console import Console
 from rich.errors import MissingStyle
-from rich.console import Group
 from rich.panel import Panel
 from rich.text import Text
 from textual.app import App, ComposeResult
@@ -230,31 +229,53 @@ def _is_rich_renderable(widget: Widget) -> bool:
 # the exception is swallowed and a degraded Text is returned. Asserting the
 # type turns that silent degradation back into a failure.
 RENDER_TYPE = {
-    "CodeBlock": Panel,
+    "CodeBlock": Text,
     "DiffBlock": Text,
-    "WriteBlock": Group,
+    "WriteBlock": Text,
+}
+
+# What each of those renders must actually SAY. The type alone stopped being a
+# guard the day the fence left its Panel for the ledger: ``Text`` is both the
+# new contract and the shape a degraded render collapses to, so a block that
+# silently produced nothing would satisfy the type and no more. These are the
+# prose-column marks each block owes -- its header, and a line of its body.
+RENDER_CONTAINS = {
+    "CodeBlock": ("python", "def f():"),
+    "DiffBlock": ("edit", "src/main.py", "new line"),
+    "WriteBlock": ("write", "package.json", '"name"'),
 }
 
 
 def _force_rich_render(widget: Widget) -> None:
-    """Resolve the widget's ``render()`` through Rich to the null device.
+    """Resolve the widget's ``render()`` through Rich and read the result back.
 
     Paint alone catches most style faults, but this is the direct reproduction
     of the ``Panel(background=...)`` / ``border_style "40%"`` crashes: Rich
     validates a Panel at construction and resolves its border on print. Where a
-    widget promises a specific renderable, assert it, so a self-swallowed render
-    fault (which degrades to Text) cannot slip through.
+    widget promises a specific renderable, assert it and the marks it owes, so
+    an empty or degraded render cannot slip through behind the right type.
+
+    Printed at the full grid width, never the terminal's: a block asked for its
+    rows before layout has sized it falls back to 140 cells, and a narrower
+    console would wrap those rows and split the very marks asserted below.
     """
     rendered = widget.render()
-    expected = RENDER_TYPE.get(type(widget).__name__)
+    name = type(widget).__name__
+    expected = RENDER_TYPE.get(name)
     if expected is not None:
         assert isinstance(rendered, expected), (
-            f"{type(widget).__name__}.render() returned {type(rendered).__name__}, "
+            f"{name}.render() returned {type(rendered).__name__}, "
             f"expected {expected.__name__} -- its Rich path likely raised and was "
             "swallowed by its own except (the Panel(background=)/bad-style class)."
         )
-    with open(os.devnull, "w") as devnull:
-        Console(file=devnull, width=80).print(rendered)
+    buffer = StringIO()
+    Console(file=buffer, width=140).print(rendered)
+    painted = buffer.getvalue()
+    for mark in RENDER_CONTAINS.get(name, ()):
+        assert mark in painted, (
+            f"{name}.render() painted nothing carrying {mark!r} -- the widget "
+            "returned its promised type but not its content."
+        )
 
 
 # ---------------------------------------------------------------------------

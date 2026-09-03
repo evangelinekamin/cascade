@@ -121,7 +121,8 @@ AutocompleteDropdown {
 CommandSuggestion {
     height: 1;
     width: 100%;
-    padding: 0 1;
+    /* No padding: the row seats itself on the ledger columns in render(). */
+    padding: 0;
 }
 
 CommandSuggestion.selected {

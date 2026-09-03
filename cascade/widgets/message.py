@@ -11,6 +11,7 @@ from collections import OrderedDict
 from hashlib import md5
 
 from rich.cells import cell_len
+from rich.console import Console
 from rich.text import Text
 from textual import events
 from textual.message import Message
@@ -21,7 +22,7 @@ from textual.widgets import Static
 
 from ..models import display_name
 from ..theme import PALETTE, family_tint, get_provider_tint
-from ..ui.grid import GUTTER, fit
+from ..ui.grid import GUTTER, fit, lead
 
 
 # ---------------------------------------------------------------------------
@@ -104,8 +105,13 @@ def apply_measure(widget, wide: bool) -> None:
 _MD_CACHE_MAX = 500
 _md_cache: OrderedDict[str, Text] = OrderedDict()
 
-# Fast-path: skip markdown parsing for content with no syntax markers
-_MD_SYNTAX_RE = re.compile(r"[#*`|>\[~_]|\n\n|\d+\. ")
+# Fast-path: skip markdown parsing for content with no syntax markers. Every
+# list marker the renderer accepts has to be listed here explicitly -- `-`,
+# `+`, and an ordered marker closed by either `.` or `)`. None of those
+# characters is rare enough to live in the character class, so each is matched
+# at the start of a line instead; a list that took the fast path came out as
+# flat prose with no marker column at all.
+_MD_SYNTAX_RE = re.compile(r"[#*`|>\[~_]|\n\n|(?m:^\s*(?:\d+[.)]|[-+]) )")
 
 
 def _cache_key(content: str) -> str:
@@ -121,16 +127,66 @@ _BOLD = re.compile(r"\*\*(.+?)\*\*")
 _ITALIC = re.compile(r"(?<!\*)\*([^*]+)\*(?!\*)")
 _LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 _HEADER = re.compile(r"^(#{1,6})\s+(.*)")
+_BULLET = re.compile(r"^(\s*)([-*+])\s+(.*)$")
+_NUMBERED = re.compile(r"^(\s*)(\d+[.)])\s+(.*)$")
+_QUOTE = re.compile(r"^(\s*)>\s?(.*)$")
+
+# Beier, Typeface Legibility pp.62-63: two rules that mean different things
+# need a distinguishing feature. The quote bar used to be the transcript
+# spine's own glyph two cells away, told apart by colour alone, which WCAG 2.2
+# SC 1.4.1 does not accept as a distinction. A thinner vertical is a different
+# form, so the two rules cannot be read as one.
+QUOTE_BAR = "\u258f"
 # A markdown table separator row: | --- | :--: | ---: |
 _TABLE_SEP = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$")
 
 
-def render_md_line(line: str) -> Text:
+# Wrapping is done here rather than left to Rich because a hanging indent has
+# to survive the fold, and a plain Text has no notion of one. The console is a
+# measuring instrument only -- nothing is ever printed through it.
+_WRAP_CONSOLE = Console(width=1024, no_color=True)
+
+
+def _hang(body: Text, indent: int, width: int) -> Text:
+    """Fold *body* into *width* cells, indenting every line after the first.
+
+    Bringhurst pp.70-72: a list is clarified by spatial position, the marker
+    hanging in the margin while the item aligns on its text edge. Universal
+    Principles of Design p.55 says the same of alignment -- items align on the
+    text, not on the bullet. With *width* unknown the text is returned flat and
+    Rich folds it back to the marker column, which is the old behaviour.
+    """
+    if width <= 0:
+        return body
+    available = max(1, width - indent)
+    out = Text()
+    for index, line in enumerate(body.wrap(_WRAP_CONSOLE, available)):
+        line.rstrip()
+        if index:
+            out.append("\n" + " " * indent)
+        out.append_text(line)
+    return out
+
+
+def _render_list_item(indent: int, marker: str, body: str, width: int) -> Text:
+    """A list item as two columns: the marker, then the text it introduces."""
+    # Depth rather than the model's own spacing: two, three and four space
+    # nestings all mean "one level in", and the ledger keeps a regular step.
+    lead = "  " * (indent // 2)
+    text_column = len(lead) + cell_len(marker) + 1
+    out = Text(lead)
+    out.append(marker, style=PALETTE.text_dim)
+    out.append(" ")
+    out.append_text(_hang(_inline_format(body), text_column, width))
+    return out
+
+
+def render_md_line(line: str, width: int = 0) -> Text:
     """Public: render a single markdown line (used by the stream renderer)."""
-    return _render_md_line(line)
+    return _render_md_line(line, width)
 
 
-def _render_md_line(line: str) -> Text:
+def _render_md_line(line: str, width: int = 0) -> Text:
     """Convert a single markdown line to styled Rich Text."""
     # Headers
     m = _HEADER.match(line)
@@ -139,23 +195,12 @@ def _render_md_line(line: str) -> Text:
         style = f"bold {PALETTE.bright}" if level <= 2 else f"bold {PALETTE.text}"
         return Text(m.group(2), style=style)
 
-    # Bullet lists
-    stripped = line.lstrip()
-    if stripped.startswith(("- ", "* ", "+ ")):
-        indent = len(line) - len(stripped)
-        t = Text()
-        t.append(" " * indent)
-        t.append(stripped[0], style=PALETTE.text_dim)
-        t.append_text(_inline_format(f" {stripped[2:]}"))
-        return t
-
-    # Numbered lists
-    num_match = re.match(r"^(\s*\d+\.)\s+(.*)", line)
-    if num_match:
-        t = Text()
-        t.append(num_match.group(1), style=PALETTE.text_dim)
-        t.append_text(_inline_format(f" {num_match.group(2)}"))
-        return t
+    for pattern in (_BULLET, _NUMBERED):
+        item = pattern.match(line)
+        if item:
+            return _render_list_item(
+                len(item.group(1)), item.group(2), item.group(3), width,
+            )
 
     return _inline_format(line)
 
@@ -210,8 +255,12 @@ def _inline_format(text: str) -> Text:
     return result
 
 
-def render_content(content: str) -> Text:
+def render_content(content: str, width: int = 0) -> Text:
     """Render multi-line markdown content (prose only, no fenced blocks).
+
+    *width* is the prose column in cells. Lists and blockquotes are folded to
+    it here so their structure survives the wrap; passing zero leaves the fold
+    to Rich, which returns every line to column one.
 
     Uses an LRU cache keyed by content hash and a fast-path that skips
     parsing for plain text with no markdown syntax markers.
@@ -223,8 +272,9 @@ def render_content(content: str) -> Text:
     if not _MD_SYNTAX_RE.search(content):
         return Text(content, style=PALETTE.text)
 
-    # Check cache
-    key = _cache_key(content)
+    # The width is part of the rendering, so it is part of the cache key: two
+    # column widths fold the same markdown into different rows.
+    key = f"{width}:{_cache_key(content)}"
     if key in _md_cache:
         _md_cache.move_to_end(key)
         return _md_cache[key].copy()
@@ -249,9 +299,9 @@ def render_content(content: str) -> Text:
         if not first:
             result.append("\n")
         if line.lstrip().startswith("> "):
-            result.append_text(_render_blockquote(line))
+            result.append_text(_render_blockquote(line, width))
         else:
-            result.append_text(_render_md_line(line))
+            result.append_text(_render_md_line(line, width))
         first = False
         i += 1
         # Bringhurst pp.39-40: a head binds to the text it introduces. Models
@@ -374,13 +424,32 @@ def _pad_inline(
     return padded
 
 
-def _render_blockquote(line: str) -> Text:
-    """Render a `> quoted` line with a dim vertical bar."""
-    content = line.lstrip()[2:]
-    t = Text()
-    t.append("│ ", style=PALETTE.text_dim)
-    t.append_text(_inline_format(content))
-    return t
+def _render_blockquote(line: str, width: int = 0) -> Text:
+    """Render a `> quoted` line, the bar repeated on every line it folds to.
+
+    Drawing the bar once left a wrapped quote's later lines indistinguishable
+    from body text, which is the one thing the bar exists to prevent.
+    """
+    match = _QUOTE.match(line)
+    indent, content = (match.group(1), match.group(2)) if match else ("", line)
+    # A quote written inside a list is part of the item that introduces it,
+    # so it keeps that item's step. The step is counted in levels, the way
+    # _render_list_item counts one, rather than in the model's own spacing:
+    # rendered flush the bar reads as a sibling of the list instead.
+    bar = f"{'  ' * (len(indent) // 2)}{QUOTE_BAR} "
+    body = _inline_format(content)
+    out = Text()
+    if width <= 0:
+        out.append(bar, style=PALETTE.text_dim)
+        out.append_text(body)
+        return out
+    for index, folded in enumerate(body.wrap(_WRAP_CONSOLE, max(1, width - cell_len(bar)))):
+        folded.rstrip()
+        if index:
+            out.append("\n")
+        out.append(bar, style=PALETTE.text_dim)
+        out.append_text(folded)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -739,9 +808,23 @@ class MessageBody(Static):
         super().__init__(**kwargs)
         self._content = content
         self._role = role
+        self._wrap_width = 0
         apply_measure(self, holds_table(content.split("\n")))
 
+    def get_content_height(self, container, viewport, width: int) -> int:
+        # Lists and quotes are folded during render, so the row count only
+        # matches the painted rows if the render folds to the width the layout
+        # is measuring against. Recording it here keeps the two in step.
+        self._wrap_width = width
+        return super().get_content_height(container, viewport, width)
+
     def render(self) -> Text:
+        # A render can arrive without the measuring pass that records the
+        # width having run first, and a fold at width zero returns every line
+        # to the marker column -- the shape this widget exists to prevent. A
+        # live size stands in so the paint never depends on which pass won.
+        if not self._wrap_width and self.size.width:
+            self._wrap_width = self.size.width
         if self._role == "you":
             # The prompt already carries an accent gutter label and a clock;
             # setting it in the brightest ink as well spends three signals on
@@ -749,7 +832,7 @@ class MessageBody(Static):
             # (Universal Principles of Design, Highlighting pp.77-78).
             rendered = Text(self._content, style=PALETTE.text)
         else:
-            rendered = render_content(self._content)
+            rendered = render_content(self._content, self._wrap_width)
         # The final blank ledger row belongs to the message block, allowing the
         # sibling spine widget to remain continuous between turns.
         rendered.append("\n")
@@ -824,7 +907,10 @@ class ThinkingIndicator(Static):
     ThinkingIndicator {
         height: 1;
         width: 100%;
-        padding: 0 0 0 12;
+        /* The lead comes from fit() in render(): the gutter is seven cells
+           below 100 columns, so a literal twelve sat two cells right of the
+           composer on a narrow terminal. */
+        padding: 0;
     }
     """
 
@@ -848,6 +934,11 @@ class ThinkingIndicator(Static):
         if self._timer:
             self._timer.stop()
 
+    def on_resize(self, event: events.Resize) -> None:
+        # See QueuedPromptRow: the responsive lead needs a redraw once the
+        # row actually has a width.
+        self.refresh()
+
     def set_label(self, label: str) -> None:
         """Update activity label while the spinner is active."""
         self._label = label
@@ -858,7 +949,7 @@ class ThinkingIndicator(Static):
         color = PALETTE.accent
         ch = self.SPINNER_FRAMES[self._idx]
         elapsed = max(0, int(time.monotonic() - self._started_at))
-        t = Text()
+        t = Text(" " * lead(max(1, self.size.width or 140)))
         t.append(ch, style=f"bold {color}")
         label = self._label.strip()
         if elapsed > 0:
@@ -925,7 +1016,9 @@ class QueuedPromptRow(Static):
     QueuedPromptRow {{
         height: 1;
         width: 100%;
-        padding: 0 0 0 12;
+        /* See ThinkingIndicator: the lead is responsive and lives in
+           render(), because the gutter narrows below 100 columns. */
+        padding: 0;
     }}
     QueuedPromptRow:hover {{
         background: {PALETTE.surface};
@@ -937,8 +1030,13 @@ class QueuedPromptRow(Static):
         self._index = index
         self._prompt = prompt
 
+    def on_resize(self, event: events.Resize) -> None:
+        # The lead is read from the live width, so the row has to be redrawn
+        # once layout gives it one: its first render happens at width zero.
+        self.refresh()
+
     def render(self) -> Text:
-        t = Text()
+        t = Text(" " * lead(max(1, self.size.width or 140)))
         t.append("× ", style=PALETTE.text_dim)  # retract affordance
         t.append(summarize_queued_prompt(self._prompt), style=PALETTE.text_dim)
         t.append("  queued", style=PALETTE.faint)
