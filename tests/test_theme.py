@@ -116,3 +116,23 @@ def test_ledger_breakpoints_and_single_cell_glyphs():
     assert fit(100).total == 100 and fit(100).margin >= 24
     assert fit(99).margin == 0 and fit(99).gutter == 7
     assert all(cell_len(glyph) == 1 for glyph in "▁▔▚▌█▓░│┄❯⏵↑↵O")
+
+
+def test_muted_is_an_honest_reading_tier():
+    """Data that must be read gets a tier that actually clears WCAG AA.
+
+    Contrast is the WCAG 2.x formula: (L1 + 0.05) / (L2 + 0.05) over relative
+    luminance, computed in _contrast above. faint and ghost stay where they are
+    -- they are hints and non-text ink, not readable data -- so muted is the
+    quietest step a value may be set in.
+    """
+    assert _contrast(PALETTE.muted, PALETTE.bg) >= 4.5
+    # The tiers stay ordered: muted sits between text_dim and faint.
+    ladder = [PALETTE.bright, PALETTE.text, PALETTE.text_dim, PALETTE.muted,
+              PALETTE.faint, PALETTE.ghost]
+    ratios = [_contrast(color, PALETTE.bg) for color in ladder]
+    assert ratios == sorted(ratios, reverse=True)
+    # Every token stays reachable from Textual CSS, muted included.
+    variables = theme_variables()
+    assert variables["muted"] == PALETTE.muted
+    assert {"bright", "text", "text-dim", "faint", "ghost"} <= set(variables)

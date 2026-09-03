@@ -141,3 +141,40 @@ def test_exit_receipt_reports_the_cache_share():
     assert "cache" in plain
     assert "95%" in plain  # 3.8M of 4.01M prompt tokens
     assert "saved" in plain
+
+
+# -- the subscription lane -------------------------------------------------
+
+def test_a_subscription_lane_is_not_metered_rather_than_unknown():
+    """priced_cost must be TOLD; it never guesses at an OAuth CLI proxy.
+
+    The provider knows it is proxying through `claude -p` on a subscription;
+    the rate table does not and must not try to infer it from the model id.
+    """
+    from cascade.context.cost_source import FREE, SUBSCRIPTION, UNKNOWN
+    from cascade.context.pricing import priced_cost
+
+    usage = Usage(input=100_000, output=10_000)
+    # Same call, one flag apart.
+    assert priced_cost("claude", "claude-fable-5", usage) == (None, UNKNOWN)
+    assert priced_cost("claude", "claude-fable-5", usage, subscription=True) == (
+        None, SUBSCRIPTION,
+    )
+    # Even a model that HAS a rate is not metered when the lane is a proxy;
+    # the table would otherwise invent a bill nobody was sent.
+    assert priced_cost("claude", "claude-opus-5", usage, subscription=True) == (
+        None, SUBSCRIPTION,
+    )
+    # A cost field riding along on the response is not a bill either.
+    billed = Usage(input=10, output=10, cost=0.42)
+    assert priced_cost("claude", "claude-opus-5", billed, subscription=True) == (
+        None, SUBSCRIPTION,
+    )
+    # A keyless self-hosted lane still wins: it cannot be a subscription.
+    assert priced_cost("local", "qwen36", usage, subscription=True) == (0.0, FREE)
+
+
+def test_estimate_cost_passes_the_subscription_flag_through():
+    from cascade.context.pricing import estimate_cost as estimate
+
+    assert estimate("claude", "claude-opus-5", Usage(input=10), subscription=True) is None

@@ -2,7 +2,13 @@
 
 No other Cascade module defines a color. Palette values encode their intended
 brightness directly; callers must not layer Rich's ``dim`` modifier on them.
-Provider colors identify a lane and are rendered only as a one-cell ``▌``.
+
+Two identity systems live here and they answer different questions. A LANE is
+where a request was billed (PROVIDER_TINT, get_provider_tint) and is rendered
+only as a one-cell ``▌`` or in the provider table. A FAMILY is who the model is
+(family_tint), and it is what a transcript labels a speaker with: kimi-k3 looks
+like kimi whether openrouter or a mesh host delivered it. Names for the same
+grammar live in cascade.models (display_name, model_family).
 """
 
 from __future__ import annotations
@@ -10,12 +16,31 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Collection
 
-from .models import MODE_BINDINGS
+from .models import MODE_BINDINGS, model_family
 
 
 @dataclass(frozen=True)
 class Palette:
-    """Graphite surfaces, readable text levels, and semantic colors."""
+    """Graphite surfaces, readable text levels, and semantic colors.
+
+    The text tiers are a contract about legibility, not a free dimmer. Measured
+    against ``bg``: bright 16.7:1, text 11.0:1, text_dim 5.9:1, muted 4.6:1,
+    faint 3.0:1, ghost 1.8:1. WCAG 2.2 SC 1.4.3 asks 4.5:1 of text, and reading
+    speed collapses below a contrast threshold rather than degrading smoothly
+    (Mansfield, Legge & Bane 1996), so the last two tiers are not text tiers:
+
+    * ``bright`` -- the thing itself: the value the row exists to show.
+    * ``text``   -- body prose.
+    * ``text_dim`` -- data and secondary values.
+    * ``muted``  -- the quietest a readable value may be set; the audited
+      #767D79 measured 4.49:1, one notch short, so it sits one step up at
+      4.56:1 -- the threshold is a floor, not a target to land near.
+    * ``faint``  -- genuine hints only: keyboard affordances, "open in EDITOR".
+    * ``ghost``  -- NON-TEXT ink only: empty bar cells, fold dashes, rules.
+
+    Data never goes below ``muted``, and nothing a user must read goes into
+    ``faint`` or ``ghost``.
+    """
 
     # Surface
     bg: str = "#0F1110"
@@ -27,6 +52,7 @@ class Palette:
     bright: str = "#EEF2EC"
     text: str = "#C2C7C0"
     text_dim: str = "#8A918C"
+    muted: str = "#777E7A"
     faint: str = "#5A615D"
     ghost: str = "#3A3F3C"
 
@@ -62,6 +88,27 @@ UNCONFIGURED_TINT = PALETTE.ghost
 PROVIDER_ORDER = tuple(PROVIDER_TINT)
 
 
+# Model identity, keyed by family rather than by lane. Same hues as the lane
+# table -- a family that has a lane of its own keeps that lane's colour, so
+# nothing changes hue -- extended to the families that only ever arrive through
+# a gateway. Two peripheral pairs share a hue rather than inventing one:
+# stepfun and qwen are both small worker-tier models, and voyage is an
+# embedding model that never speaks in a transcript, so it takes the neutral.
+FAMILY_TINT: dict[str, str] = {
+    "anthropic": PROVIDER_TINT["claude"],
+    "openai": PROVIDER_TINT["openai"],
+    "moonshot": PROVIDER_TINT["kimi"],
+    "google": PROVIDER_TINT["gemini"],
+    "zhipu": PROVIDER_TINT["glm"],
+    "deepseek": PROVIDER_TINT["deepseek"],
+    "xiaomi": PROVIDER_TINT["openrouter"],
+    "minimax": PROVIDER_TINT["vercel"],
+    "stepfun": PROVIDER_TINT["local"],
+    "qwen": PROVIDER_TINT["local"],
+    "voyage": PALETTE.text_dim,
+}
+
+
 # Bindings are data so setup and /model can make them user-configurable.
 # Defined in cascade.models (the one place model names live); re-exported here
 # because the widget layer historically imports them from the theme.
@@ -83,6 +130,11 @@ MODE_CYCLE = tuple(MODE_BINDINGS)
 def get_provider_tint(name: str) -> str:
     """Return the single-cell identity tint for *name*."""
     return PROVIDER_TINT.get(str(name or "").lower(), UNCONFIGURED_TINT)
+
+
+def family_tint(model: str) -> str:
+    """Return the identity tint for the model *model*, by family not by lane."""
+    return FAMILY_TINT.get(model_family(model), UNCONFIGURED_TINT)
 
 
 def get_default_mode(provider: str) -> str:
@@ -118,6 +170,7 @@ def theme_variables() -> dict[str, str]:
         "bright": p.bright,
         "text": p.text,
         "text-dim": p.text_dim,
+        "muted": p.muted,
         "faint": p.faint,
         "ghost": p.ghost,
         "accent": p.accent,

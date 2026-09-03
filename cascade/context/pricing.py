@@ -27,10 +27,13 @@ from .cost_source import (  # noqa: F401
     ESTIMATED,
     FREE,
     REPORTED,
+    SUBSCRIPTION,
     UNKNOWN,
     CostSource,
     format_ledger_cost,
+    format_money,
     is_measured,
+    is_subscription,
     merge_cost_source,
     total_cost_source,
 )
@@ -169,22 +172,36 @@ def rate_for(model: str) -> Rate | None:
     return None
 
 
-def priced_cost(provider: str, model: str, usage: Usage) -> tuple[float | None, str]:
+def priced_cost(
+    provider: str,
+    model: str,
+    usage: Usage,
+    subscription: bool = False,
+) -> tuple[float | None, str]:
     """USD for *usage* AND where that figure came from.
 
     A self-hosted/keyless lane is free, full stop -- checked first so a cost
     field that rode along on an OpenAI-compatible response (some inference
     servers echo a computed price) cannot make a genuinely free lane look
-    billed. Otherwise a provider-reported cost is authoritative and returned
-    as-is. Failing both, the rate table prices the four token kinds
-    separately; None means the model's price is unknown (never guess).
+    billed. Then *subscription*: the CALLER says whether this lane proxies
+    through a flat-rate CLI (``claude -p`` and friends), because the provider
+    knows about its OAuth proxy and this table must never guess it from a model
+    id. Such a lane has no per-token bill at all, so it returns no figure --
+    pricing it from the table would invent a charge nobody was sent, and
+    calling it unknown would let it render as $0.00.
+
+    Otherwise a provider-reported cost is authoritative and returned as-is.
+    Failing that, the rate table prices the four token kinds separately; None
+    means the model's price is unknown (never guess).
 
     The source is the half that makes the number honest downstream: only
     ``reported`` and ``free`` are measurements, and everything else must be
-    displayed as the arithmetic it is.
+    displayed as the arithmetic -- or the absence -- that it is.
     """
     if provider in FREE_PROVIDERS:
         return 0.0, FREE
+    if subscription:
+        return None, SUBSCRIPTION
     if usage.cost is not None:
         return float(usage.cost), REPORTED
     rate = rate_for(model)
@@ -193,9 +210,14 @@ def priced_cost(provider: str, model: str, usage: Usage) -> tuple[float | None, 
     return rate.cost(usage), ESTIMATED
 
 
-def estimate_cost(provider: str, model: str, usage: Usage) -> float | None:
+def estimate_cost(
+    provider: str,
+    model: str,
+    usage: Usage,
+    subscription: bool = False,
+) -> float | None:
     """The figure alone, for callers that do not carry provenance."""
-    return priced_cost(provider, model, usage)[0]
+    return priced_cost(provider, model, usage, subscription)[0]
 
 
 def full_price_cost(provider: str, model: str, usage: Usage) -> float | None:
@@ -217,7 +239,14 @@ def cache_hit_rate(usage: Usage) -> float:
 
 
 def format_cost(cost: float | None) -> str:
-    """Compact USD for a status row: sub-cent costs still read as nonzero."""
+    """Compact USD for a figure with no provenance attached.
+
+    Superseded by ``format_money``, which needs the source and can therefore
+    tell "we were billed nothing" from "we do not know". Kept for the couple of
+    callers that hold a bare float (the cache-savings baseline), and left with
+    its own contract -- "$?" and "<$0.01" -- rather than re-expressed through
+    format_money, which renders neither.
+    """
     if cost is None:
         return "$?"
     if cost <= 0:
