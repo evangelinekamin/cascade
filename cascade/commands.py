@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .context.cost_source import format_ledger_cost
+from .models import DEFAULT_MODELS, FAST_MODELS, display_name
 from .theme import MODES, PALETTE, PROVIDER_TINT
 
 if TYPE_CHECKING:
@@ -73,6 +74,58 @@ def _parse_iso_timestamp(value) -> "float | None":
         return None
 
 
+def _unknown_command_line(name: str) -> str:
+    """The answer to a mistyped command: what missed, and what was probably meant.
+
+    A dead end that only says "unknown" leaves the reader to guess whether the
+    command exists under another spelling; naming the nearest registered one
+    turns the miss into a correction (WCAG SC 3.2.4, consistent identification).
+    """
+    from difflib import get_close_matches
+
+    nearest = get_close_matches(name.lower(), list(_COMMANDS_BY_NAME), n=1, cutoff=0.6)
+    suggestion = f" · nearest: /{nearest[0]}" if nearest else ""
+    return f"unknown command /{name}{suggestion} · /help lists commands"
+
+
+def result_action_lines(
+    worktree_path: str,
+    ref: str = "",
+    *,
+    appliable: bool = False,
+    run_id: str = "",
+) -> list[str]:
+    """The rows a finished lane offers: "review:" displays, "land:" writes.
+
+    One idea carried four labels here, and the loudest of them offered review
+    and apply together on a git diff -- a command that can only ever display,
+    so the row that read as the way to land work was the one that never landed
+    any (IBM Carbon action labels pp.68-70). The wording is not restated here:
+    the swarm lanes and these slash lanes print the same two rows because they
+    are built by the same function, which is the only way two formatters stay
+    one vocabulary.
+    """
+    from .swarm.events import apply_command, landing_lines
+
+    land = apply_command(run_id) if (appliable or run_id) else ""
+    return landing_lines(worktree_path, ref, land)
+
+
+# The keys, written down. Every binding carries a description Textual would
+# render in a footer, Cascade has no footer, and the composer's own hint
+# disappears under 80 columns -- so a chord registered only in the source is a
+# control nobody can find (Universal Principles, Recognition over Recall p.17;
+# Norman p.37). Each line says what the key DOES here: ctrl+x ctrl+k cancels
+# the run rather than killing a line of text, and a hint that borrowed the
+# readline meaning would be the same lie as an exit screen promising a close.
+_KEYS_BLOCK = """
+
+Keys:
+  esc stop · ctrl+c clear then exit · shift+tab mode
+  shift+enter newline · up history · pgup/pgdn scroll
+  ctrl+x ctrl+k cancel the run · ctrl+x ctrl+e export · ctrl+x ctrl+h hooks"""
+
+
 @dataclass(frozen=True)
 class CommandDef:
     """Definition of a slash command for autocomplete."""
@@ -104,7 +157,7 @@ COMMANDS: tuple[CommandDef, ...] = (
     CommandDef("cascade", "/cascade", "Toggle cascade mode: every prompt becomes an orchestrated run"),
     CommandDef("fast", "/fast", "Toggle fast model for current provider"),
     CommandDef("ultrafast", "/ultrafast", "Switch to the ultrafast model (step-3.7-flash via openrouter)"),
-    CommandDef("model", "/model <provider|reset>", "Switch active provider"),
+    CommandDef("model", "/model [name|reset]", "Show or switch the active provider and model"),
     CommandDef("mode", "/mode <name>", "Switch mode (plan, build, test)"),
     CommandDef("mode-provider", "/mode-provider <mode> <provider>", "Assign a provider to a mode"),
     CommandDef("mode-model", "/mode-model <mode> <model|reset>", "Set or clear a mode-specific model"),
@@ -125,7 +178,7 @@ COMMANDS: tuple[CommandDef, ...] = (
     CommandDef("doctor", "/doctor [refresh]", "Check local CLI and provider capabilities"),
     CommandDef("login", "/login [provider]", "Sync provider auth from installed CLIs"),
     CommandDef("config", "/config reload", "Reload config from disk"),
-    CommandDef("clear", "/clear", "Clear chat history from screen"),
+    CommandDef("clear", "/clear [screen]", "Start a fresh conversation, or wipe only the display"),
     CommandDef("compact", "/compact", "Compact conversation memory now"),
     CommandDef("permissions", "/permissions [posture <p>]", "Permission posture + audit trail"),
     CommandDef("hooks", "/hooks", "Show registered hooks and recent outcomes"),
@@ -393,7 +446,7 @@ class CommandHandler:
         if handler:
             handler(args)
         else:
-            self.app.notify(f"Unknown command: /{cmd}")
+            self._post_system(_unknown_command_line(cmd))
 
         return True
 
@@ -402,10 +455,20 @@ class CommandHandler:
     # ------------------------------------------------------------------
 
     def _post_system(self, text: str, *, force_scroll: bool = True) -> None:
-        """Mount a system message in the chat."""
+        """Answer in the transcript, falling back to a toast only if there is none.
+
+        Everything that answers a typed command comes through here: an answer
+        that vanishes after five seconds cannot be re-read, and the same class
+        of message arriving on two channels is what taught a reader to watch
+        both (Pickering, Inclusive Components pp.58-62). The toast survives for
+        hosts that have no transcript at all -- a stand-in app in a test, an
+        early boot -- where it is the only channel there is.
+        """
         try:
             from .widgets.message import ChatHistory, MessageWidget
             chat = self.app.screen.query_one(ChatHistory)
+            if not isinstance(chat, ChatHistory):
+                raise TypeError("no transcript is mounted")
             chat.mount(MessageWidget("system", text))
             screen = getattr(self.app, "screen", None)
             if screen is not None and hasattr(screen, "_scroll_chat_end"):
@@ -928,7 +991,7 @@ class CommandHandler:
 
         cli_app = getattr(self.app, "cli_app", None)
         if cli_app is None:
-            self.app.notify("No app available")
+            self._post_system("No app available")
             return
 
         state = self.app.state
@@ -1013,20 +1076,20 @@ class CommandHandler:
     def _cmd_fast(self, args: list[str]) -> None:
         cli_app = getattr(self.app, "cli_app", None)
         if cli_app is None:
-            self.app.notify("No app available")
+            self._post_system("No app available")
             return
 
         provider_name = self.app.state.active_provider
         prov = cli_app.providers.get(provider_name)
         if prov is None:
-            self.app.notify(f"Provider '{provider_name}' not active")
+            self._post_system(f"Provider '{provider_name}' not active")
             return
 
         provider_data = cli_app.config.data.get("providers", {}).get(provider_name, {})
         fast_model = str(provider_data.get("fast_model", "") or "").strip()
 
         if not fast_model:
-            self.app.notify(f"No fast_model configured for {provider_name}")
+            self._post_system(f"No fast_model configured for {provider_name}")
             return
 
         # Toggle
@@ -1056,14 +1119,24 @@ class CommandHandler:
             pass
 
         mode_label = "fast" if state.fast_mode else "default"
-        self.app.notify(f"{provider_name}: {label} ({mode_label})")
+        self._post_system(f"{provider_name}: {label} ({mode_label})")
 
     def _cmd_model(self, args: list[str]) -> None:
-        if not args:
-            self.app.notify("Usage: /model <provider|reset>")
-            return
-        name = args[0].lower()
+        """Show what is running, or switch it -- provider first, then model.
+
+        Bare /model used to be a usage error, and the argument only ever meant
+        a provider, so the one question the command is named after ("what am I
+        running?") was answered nowhere and the model lived behind
+        /mode-model. It answers now, and an argument is resolved as a provider
+        and then as a model for the active lane (Universal Principles,
+        Recognition over Recall p.17).
+        """
         cli_app = getattr(self.app, "cli_app", None)
+        if not args:
+            self._post_system(self._model_ledger_text(cli_app))
+            return
+        raw = args[0]
+        name = raw.lower()
         configured = self._configured_providers(cli_app)
         if name == "reset":
             mode_name = self.app.state.mode
@@ -1071,25 +1144,131 @@ class CommandHandler:
             if configured and provider_name not in configured:
                 available_modes = self._available_modes(cli_app)
                 if not available_modes:
-                    self.app.notify("No configured providers available")
+                    self._post_system("No configured providers available")
                     return
                 mode_name = available_modes[0]
                 provider_name = self._mode_provider(cli_app, mode_name)
             self._set_active_mode_and_provider(provider_name, mode_name, fast=False)
-            self.app.notify(f"Provider reset to {provider_name} for {mode_name} mode")
+            self._post_system(f"Provider reset to {provider_name} for {mode_name} mode")
             return
-        if configured:
-            if name not in configured:
-                self.app.notify(
-                    f"Provider '{name}' is not configured. Available: {', '.join(configured)}"
-                )
-                return
-        elif name not in PROVIDER_TINT:
-            self.app.notify(f"Provider '{name}' not found. Available: {', '.join(PROVIDER_TINT)}")
+        lanes = configured or list(PROVIDER_TINT)
+        if name in lanes:
+            mode_name = self._mode_for_provider(cli_app, name)
+            self._set_active_mode_and_provider(name, mode_name, fast=False)
+            self._post_system(f"Switched to {name} ({mode_name} mode)")
             return
-        mode_name = self._mode_for_provider(cli_app, name)
-        self._set_active_mode_and_provider(name, mode_name, fast=False)
-        self.app.notify(f"Switched to {name} ({mode_name} mode)")
+        if name in PROVIDER_TINT:
+            # A lane that exists but carries no credentials: the answer is
+            # about configuration, not about spelling.
+            self._post_system(
+                f"Provider '{name}' is not configured. Available: {', '.join(configured)}"
+            )
+            return
+        if self._looks_like_model_id(raw, cli_app):
+            self._set_active_model(cli_app, raw)
+            return
+        self._post_system(
+            f"no provider or model named '{raw}'"
+            f" · providers: {', '.join(lanes)}"
+            f" · a model id names the model for the active provider"
+            f" (/model {DEFAULT_MODELS.get('openrouter', 'vendor/model-id')})"
+        )
+
+    def _model_ledger_text(self, cli_app) -> str:
+        """What is running now, and what each mode is bound to.
+
+        The active pair and the bindings are the same three facts in the same
+        column order used by /status and /providers, so this reads as another
+        view of one table rather than a fourth spelling of it.
+        """
+        from .swarm.roles import format_participant_line
+
+        state = self.app.state
+        provider_name = str(getattr(state, "active_provider", "") or "")
+        mode_name = str(getattr(state, "mode", "") or "")
+        lines = [
+            "Model:",
+            "  " + format_participant_line(
+                "active",
+                self._provider_model(cli_app, provider_name),
+                provider_name or "no provider",
+                source=f"mode:{mode_name}" if mode_name else "",
+            ),
+        ]
+        lines.append("  modes")
+        for mode, binding in live_mode_bindings(cli_app).items():
+            lines.append("  " + format_participant_line(
+                mode, binding["model"], binding["provider"],
+            ))
+        lines.append(
+            "  /model <provider|model-id> switches"
+            " · /mode-model <mode> <model-id> rebinds a mode"
+        )
+        return "\n".join(lines)
+
+    @staticmethod
+    def _provider_model(cli_app, provider_name: str) -> str:
+        """The model a lane is set to right now, or "" when there is no lane."""
+        prov = getattr(cli_app, "providers", {}).get(provider_name) if cli_app else None
+        return str(getattr(getattr(prov, "config", None), "model", "") or "")
+
+    @staticmethod
+    def _looks_like_model_id(candidate: str, cli_app) -> bool:
+        """True when *candidate* can only be meant as a model, not a lane.
+
+        A routed id ("vendor/model") is unmistakable in shape, though not
+        checked against any catalogue -- gateways route ids this install has
+        never heard of, so a whitelist here would reject working models.
+        Anything else has to be a model this install already knows, because
+        accepting free-form words as model ids would take a plain typo for an
+        instruction.
+        """
+        if "/" in candidate:
+            return True
+        known = {
+            *DEFAULT_MODELS.values(),
+            *FAST_MODELS.values(),
+            *(binding["model"] for binding in live_mode_bindings(cli_app).values()),
+        }
+        return candidate in known
+
+    def _set_active_model(self, cli_app, model: str) -> None:
+        """Point the active provider at *model* for the rest of this session."""
+        provider_name = str(getattr(self.app.state, "active_provider", "") or "")
+        prov = getattr(cli_app, "providers", {}).get(provider_name) if cli_app else None
+        if prov is None or getattr(prov, "config", None) is None:
+            self._post_system(
+                f"no active provider to run '{model}' · /model <provider> first"
+            )
+            return
+        prov.config.model = model
+        # The status bar is the one surface a trained hand glances at. Leaving
+        # it on the previous model made the persistent chrome contradict the
+        # run that /model had just changed.
+        self._refresh_model_chrome(provider_name, model)
+        self._post_system(
+            f"{provider_name}: {display_name(model)}"
+            f" · {model}"
+            " · until the next /mode, /model <provider> or shift+tab"
+            " (/mode-model <mode> <model-id> to persist)"
+        )
+
+    def _refresh_model_chrome(self, provider_name: str, model: str) -> None:
+        """Point the always-visible readouts at the pair that will run next."""
+        try:
+            from .widgets.status_bar import StatusBar
+
+            self.app.screen.query_one(StatusBar).set_mode(
+                self.app.state.mode, provider_name, model,
+            )
+        except Exception:
+            pass
+        try:
+            from .widgets.header import ProviderGhostTable
+
+            self.app.screen.query_one(ProviderGhostTable).refresh()
+        except Exception:
+            pass
 
     def _cmd_ultrafast(self, args: list[str]) -> None:
         """Switch to the ultrafast model for quick, speed-over-quality one-shots.
@@ -1102,7 +1281,7 @@ class CommandHandler:
         cli_app = getattr(self.app, "cli_app", None)
         configured = self._configured_providers(cli_app)
         if configured and provider_name not in configured:
-            self.app.notify(
+            self._post_system(
                 f"Provider '{provider_name}' is not configured. "
                 f"Available: {', '.join(configured)}"
             )
@@ -1112,47 +1291,47 @@ class CommandHandler:
         model = ""
         if cli_app is not None and hasattr(cli_app, "config"):
             model = cli_app.config.get_model_for(provider_name, mode_name, fast=True)
-        self.app.notify(f"Ultrafast: {model or provider_name} ({mode_name} mode)")
+        self._post_system(f"Ultrafast: {model or provider_name} ({mode_name} mode)")
 
     def _cmd_mode(self, args: list[str]) -> None:
         if not args:
-            self.app.notify("Usage: /mode <name>")
+            self._post_system("Usage: /mode <name>")
             return
         mode_name = args[0].lower()
         cli_app = getattr(self.app, "cli_app", None)
         configured = self._configured_providers(cli_app)
         available_modes = self._available_modes(cli_app)
         if mode_name not in MODES:
-            self.app.notify(f"Mode '{mode_name}' not found. Available: {', '.join(available_modes)}")
+            self._post_system(f"Mode '{mode_name}' not found. Available: {', '.join(available_modes)}")
             return
         provider = self._mode_provider(cli_app, mode_name)
         if configured and provider not in configured:
-            self.app.notify(
+            self._post_system(
                 f"Mode '{mode_name}' is unavailable because provider '{provider}' is not configured. "
                 f"Available modes: {', '.join(available_modes)}"
             )
             return
         self._set_active_mode_and_provider(provider, mode_name, fast=False)
-        self.app.notify(f"Switched to {mode_name} mode")
+        self._post_system(f"Switched to {mode_name} mode")
 
     def _cmd_mode_provider(self, args: list[str]) -> None:
         if len(args) != 2:
-            self.app.notify("Usage: /mode-provider <mode> <provider>")
+            self._post_system("Usage: /mode-provider <mode> <provider>")
             return
         mode_name = args[0].lower()
         provider_name = args[1].lower()
         if mode_name not in MODES:
-            self.app.notify(f"Mode '{mode_name}' not found. Available: {', '.join(MODES)}")
+            self._post_system(f"Mode '{mode_name}' not found. Available: {', '.join(MODES)}")
             return
         if provider_name not in PROVIDER_TINT:
-            self.app.notify(
+            self._post_system(
                 f"Provider '{provider_name}' not found. Available: {', '.join(PROVIDER_TINT)}"
             )
             return
 
         cli_app = getattr(self.app, "cli_app", None)
         if cli_app is None:
-            self.app.notify("No app available")
+            self._post_system("No app available")
             return
 
         modes = cli_app.config.data.setdefault("modes", {})
@@ -1164,23 +1343,23 @@ class CommandHandler:
             configured = self._configured_providers(cli_app)
             if configured and provider_name in configured:
                 self._set_active_mode_and_provider(provider_name, mode_name, fast=False)
-                self.app.notify(f"{mode_name} mode now uses {provider_name}")
+                self._post_system(f"{mode_name} mode now uses {provider_name}")
                 return
 
-        self.app.notify(f"Saved {mode_name} provider: {provider_name}")
+        self._post_system(f"Saved {mode_name} provider: {provider_name}")
 
     def _cmd_mode_model(self, args: list[str]) -> None:
         if len(args) < 2:
-            self.app.notify("Usage: /mode-model <mode> <model|reset>")
+            self._post_system("Usage: /mode-model <mode> <model|reset>")
             return
         mode_name = args[0].lower()
         if mode_name not in MODES:
-            self.app.notify(f"Mode '{mode_name}' not found. Available: {', '.join(MODES)}")
+            self._post_system(f"Mode '{mode_name}' not found. Available: {', '.join(MODES)}")
             return
 
         cli_app = getattr(self.app, "cli_app", None)
         if cli_app is None:
-            self.app.notify("No app available")
+            self._post_system("No app available")
             return
 
         raw_model = " ".join(args[1:]).strip()
@@ -1192,7 +1371,7 @@ class CommandHandler:
             provider_name = self._mode_provider(cli_app, mode_name)
             if self.app.state.mode == mode_name and self.app.state.active_provider == provider_name:
                 self._set_active_mode_and_provider(provider_name, mode_name, fast=False)
-            self.app.notify(f"Cleared {mode_name} mode model override")
+            self._post_system(f"Cleared {mode_name} mode model override")
             return
 
         entry["model"] = raw_model
@@ -1201,10 +1380,10 @@ class CommandHandler:
         provider_name = self._mode_provider(cli_app, mode_name)
         if self.app.state.mode == mode_name and self.app.state.active_provider == provider_name:
             self._set_active_mode_and_provider(provider_name, mode_name, fast=False)
-            self.app.notify(f"{mode_name} mode now uses {raw_model}")
+            self._post_system(f"{mode_name} mode now uses {raw_model}")
             return
 
-        self.app.notify(f"Saved {mode_name} mode model: {raw_model}")
+        self._post_system(f"Saved {mode_name} mode model: {raw_model}")
 
     def _cmd_help(self, args: list[str]) -> None:
         show_all = bool(args and args[0].lower() in {"all", "advanced"})
@@ -1221,7 +1400,7 @@ class CommandHandler:
             else "All commands (advanced workflows are optional overrides):\n"
         )
         suffix = "\n\nUse /help all for advanced/debug overrides." if not show_all else ""
-        self._post_system(intro + "\n".join(lines) + suffix)
+        self._post_system(intro + "\n".join(lines) + _KEYS_BLOCK + suffix)
 
     def _provider_list_text(self, header: str = "Available providers:") -> str:
         """Every lane and the model it is set to, in the one column order.
@@ -1292,7 +1471,7 @@ class CommandHandler:
 
         cli_app = getattr(self.app, "cli_app", None)
         if cli_app is None:
-            self.app.notify("No app available")
+            self._post_system("No app available")
             return
 
         name = args[0]
@@ -1327,7 +1506,7 @@ class CommandHandler:
 
         cli_app = getattr(self.app, "cli_app", None)
         if cli_app is None:
-            self.app.notify("No app available")
+            self._post_system("No app available")
             return
 
         name = args[0]
@@ -1347,7 +1526,7 @@ class CommandHandler:
     def _cmd_verify(self, args: list[str]) -> None:
         cli_app = getattr(self.app, "cli_app", None)
         if cli_app is None:
-            self.app.notify("No app available")
+            self._post_system("No app available")
             return
 
         verify_config = cli_app.config.get_workflows_config().get("verify", {})
@@ -1361,7 +1540,7 @@ class CommandHandler:
     def _cmd_review(self, args: list[str]) -> None:
         cli_app = getattr(self.app, "cli_app", None)
         if cli_app is None:
-            self.app.notify("No app available")
+            self._post_system("No app available")
             return
 
         base_ref = args[0] if args else ""
@@ -1375,7 +1554,7 @@ class CommandHandler:
     def _cmd_checkpoint(self, args: list[str]) -> None:
         cli_app = getattr(self.app, "cli_app", None)
         if cli_app is None:
-            self.app.notify("No app available")
+            self._post_system("No app available")
             return
 
         label = " ".join(args) if args else "checkpoint"
@@ -1504,7 +1683,7 @@ class CommandHandler:
     def _cmd_upload(self, args: list[str]) -> None:
         cli_app = getattr(self.app, "cli_app", None)
         if cli_app is None:
-            self.app.notify("No app available")
+            self._post_system("No app available")
             return
 
         ctx = cli_app.context_builder
@@ -1696,7 +1875,7 @@ class CommandHandler:
     def _cmd_context(self, args: list[str]) -> None:
         cli_app = getattr(self.app, "cli_app", None)
         if cli_app is None:
-            self.app.notify("No app available")
+            self._post_system("No app available")
             return
 
         ctx = cli_app.context_builder
@@ -1817,7 +1996,7 @@ class CommandHandler:
         """Sync provider credentials from installed CLI tools."""
         cli_app = getattr(self.app, "cli_app", None)
         if cli_app is None:
-            self.app.notify("No app available")
+            self._post_system("No app available")
             return
 
         from .auth import detect_claude, detect_codex, detect_gemini
@@ -1916,7 +2095,7 @@ class CommandHandler:
 
         cli_app = getattr(self.app, "cli_app", None)
         if cli_app is None:
-            self.app.notify("No app available")
+            self._post_system("No app available")
             return
 
         # Re-read config from disk
@@ -1972,14 +2151,116 @@ class CommandHandler:
     # ------------------------------------------------------------------
 
     def _cmd_clear(self, args: list[str]) -> None:
-        """Clear the chat display (state/history preserved)."""
+        """Start a fresh conversation; "screen" wipes only the display.
+
+        Everywhere else /clear resets the conversation, so a hand trained on
+        that types it to STOP PAYING for the context it has accumulated
+        (Universal Principles, Consistency pp.1995-1997). Removing the widgets
+        and keeping every token attached to the next turn answered the gesture
+        with its opposite -- and said so in a toast that was gone before the
+        next prompt. The cosmetic wipe is still available, under the name that
+        describes it.
+        """
+        if args and args[0].lower() == "screen":
+            self._clear_transcript_widgets()
+            self._post_system(
+                "screen cleared · the conversation and its context are untouched"
+            )
+            return
+
+        state = self.app.state
+        previous = getattr(self.app, "_db_session", None)
+        previous_id = str((previous or {}).get("id") or "")
+        # What /clear drops is the CONTEXT -- the last round's real occupancy,
+        # the same anchor the context indicator reads. `total_tokens` is the
+        # running bill summed over every turn, so reporting it under the word
+        # "context" overstated the release by the number of turns taken.
+        anchor = getattr(state, "context_anchor", None)
+        shed = int(getattr(anchor, "total", 0) or 0) if anchor is not None else 0
+        dropped_todos = len(getattr(getattr(self.app, "cli_app", None), "todos", ()) or ())
+        new_id = self._start_fresh_session()
+        self._clear_transcript_widgets(reset=True)
+
+        lines = ["new conversation · nothing carried over"]
+        if shed:
+            lines.append(f"  context   {shed:,} tokens released")
+        if dropped_todos:
+            lines.append(f"  tasks     {dropped_todos} dropped")
+        if previous_id:
+            lines.append(f"  previous  {previous_id} · /resume {previous_id} to return")
+        if new_id:
+            lines.append(f"  session   {new_id}")
+        self._post_system("\n".join(lines))
+
+    def _clear_transcript_widgets(self, *, reset: bool = False) -> None:
+        """Empty the visible transcript, leaving state and history alone.
+
+        *reset* also drops the trimmed-row buffer behind the overflow banner:
+        those rows belong to the conversation being left, not to the one
+        replacing it.
+        """
         try:
             from .widgets.message import ChatHistory
-            chat = self.app.screen.query_one(ChatHistory)
-            chat.remove_children()
+            history = self.app.screen.query_one(ChatHistory)
+            history.reset() if reset else history.remove_children()
         except Exception:
             pass
-        self.app.notify("Chat cleared (history preserved)")
+
+    def _start_fresh_session(self) -> str:
+        """Reset conversation state onto a NEW history session; return its id.
+
+        The context a turn pays for is rebuilt from state, so shedding it means
+        emptying state -- every part of it, including the pieces the next turn
+        re-derives outside `CascadeState`: the agent's task list rides in each
+        payload as a system-reminder, and a queued plan would fire into the
+        wrong conversation.
+
+        The new session row is what keeps the shed conversation reachable from
+        /resume instead of merely discarded -- but only where there was
+        something to shed. On an untouched conversation /clear is a no-op
+        gesture, and minting a row for it filled /history and the /resume
+        picker with empty sessions.
+        """
+        from .history.wordid import generate_word_id
+
+        state = self.app.state
+        spoken = bool(getattr(state, "messages", None)) or (
+            getattr(self.app, "_db_session", None) is not None
+        )
+        state.reset_session(session_id=generate_word_id())
+        state.pending_plan_path = ""
+        cli_app = getattr(self.app, "cli_app", None)
+        if cli_app is not None and hasattr(cli_app, "set_todos"):
+            cli_app.set_todos([])
+        try:
+            self.app._db_session = None
+            self.app._branching_session = None
+            if not spoken:
+                self._refresh_session_chrome()
+                return ""
+            session = self.app.ensure_session()
+        except Exception:
+            return str(getattr(state, "session_id", "") or "")
+        new_id = str(session["id"]) if isinstance(session, dict) else ""
+        self._refresh_session_chrome()
+        return new_id
+
+    def _refresh_session_chrome(self) -> None:
+        """Point the token and context readouts at the conversation that exists now."""
+        try:
+            from .widgets.status_bar import StatusBar
+
+            self.app.screen.query_one(StatusBar).update_tokens(
+                self.app.state.provider_tokens
+            )
+        except Exception:
+            pass
+        try:
+            refresh = getattr(self.app.screen, "_refresh_context_display", None)
+            if callable(refresh):
+                refresh()
+        except Exception:
+            pass
 
     def _cmd_permissions(self, args: list[str]) -> None:
         """Show the permission posture and audit trail, or switch posture.
@@ -2072,7 +2353,7 @@ class CommandHandler:
         )
         compacted_count = max(len(active) - len(remaining), 0)
         if compacted_count <= 0 or not episodes:
-            self.app.notify("Nothing to compact (6 or fewer active messages)")
+            self._post_system("Nothing to compact (6 or fewer active messages)")
             return
         remaining_ids = {id(m) for m in remaining}
         compacted_msgs = [m for m in active if id(m) not in remaining_ids]
@@ -2084,7 +2365,7 @@ class CommandHandler:
         screen_now = self.app.screen
         if hasattr(screen_now, "_refresh_context_display"):
             screen_now._refresh_context_display()
-        self.app.notify(
+        self._post_system(
             f"Compacted {compacted_count} messages into {len(episodes)} episodes"
             f" (kept last {len(remaining)})"
         )
@@ -2685,7 +2966,7 @@ class CommandHandler:
             now = formatted_time(tz=get_timezone())
         except Exception:
             now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self.app.notify(f"Time: {now}")
+        self._post_system(f"Time: {now}")
 
     def _cmd_log(self, args: list[str]) -> None:
         """Open a scrollable view of the last /solve's activity + verified diff."""
@@ -3091,9 +3372,11 @@ class CommandHandler:
                     self.stash_solve_patch(
                         result.patch, result.changed_files, objective,
                     )
-                    lines.append("Run /apply to land these changes on your working tree.")
+                    lines.extend(result_action_lines(
+                        result.worktree_path, appliable=True,
+                    ))
                 elif result.worktree_path:
-                    lines.append(f"Review:  git -C {result.worktree_path} diff")
+                    lines.extend(result_action_lines(result.worktree_path))
 
                 final = "\n".join(lines)
                 _call_ui(self._clear_progress_indicator, progress)
@@ -3203,8 +3486,9 @@ class CommandHandler:
                 elif result.changed_files:
                     lines.append("Files: " + ", ".join(result.changed_files[:8]))
                 if result.worktree_path:
-                    _ref = getattr(result, "apply_ref", "") or ""
-                    lines.append(f"Review + apply:  git -C {result.worktree_path} diff {_ref}".rstrip())
+                    lines.extend(result_action_lines(
+                        result.worktree_path, getattr(result, "apply_ref", "") or "",
+                    ))
 
                 final = "\n".join(lines)
                 _call_ui(self._clear_progress_indicator, progress)
@@ -3300,8 +3584,9 @@ class CommandHandler:
                 elif result.changed_files:
                     lines.append("Files: " + ", ".join(result.changed_files[:8]))
                 if result.worktree_path:
-                    _ref = getattr(result, "apply_ref", "") or ""
-                    lines.append(f"Review + apply:  git -C {result.worktree_path} diff {_ref}".rstrip())
+                    lines.extend(result_action_lines(
+                        result.worktree_path, getattr(result, "apply_ref", "") or "",
+                    ))
 
                 final = "\n".join(lines)
                 _call_ui(self._clear_progress_indicator, progress)
@@ -3521,7 +3806,6 @@ class CommandHandler:
                         None,
                     )
                     if winner_entry is not None:
-                        lines.append(f"Winner worktree: {winner_entry.worktree_path}")
                         # Stage the winner's patch so /apply can land it on the real
                         # working tree -- same mechanism /solve uses. A fresh manager
                         # diffs the worktree against HEAD (the competition base).
@@ -3537,7 +3821,11 @@ class CommandHandler:
                             self.stash_solve_patch(
                                 winner_patch, winner_entry.changed_files, objective,
                             )
-                            lines.append("Run /apply to land the winner's changes here.")
+                        # The path used to be announced on its own labelled row
+                        # as well; the review row names it, so one row is enough.
+                        lines.extend(result_action_lines(
+                            winner_entry.worktree_path, appliable=bool(winner_patch),
+                        ))
 
                     lines.append("")
 
@@ -3561,16 +3849,16 @@ class CommandHandler:
                     changed = ", ".join(entry.changed_files[:6]) if entry.changed_files else "no file changes"
                     lines.append(f"    Files: {changed}")
                     if entry.retained and entry.worktree_path:
-                        lines.append(f"    Worktree: {entry.worktree_path}")
+                        lines.append(f"    worktree: {entry.worktree_path}")
                     elif entry.worktree_path:
-                        lines.append("    Worktree: removed")
+                        lines.append("    worktree: removed")
 
                 if result.judgment is None:
                     lines.append("")
                     if result.manifest_path:
                         lines.append(f"Per-model data (JSON): {result.manifest_path}")
                     lines.append(
-                        "Inspect any run with `git -C <worktree> diff`, or hand the "
+                        "review any run with `git -C <worktree> diff`, or hand the "
                         "manifest / worktrees to subagents to score."
                     )
                     if result.run_root:

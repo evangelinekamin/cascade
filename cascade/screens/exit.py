@@ -112,6 +112,7 @@ class ExitScreen(Screen):
             worktree=worktree,
             apply_command=apply_command,
         )
+        self._hint_timer = None
 
     def compose(self) -> ComposeResult:
         yield SessionReceipt(**self._receipt_args)
@@ -121,12 +122,30 @@ class ExitScreen(Screen):
             target_value=sum(self._receipt_args["tokens"].values()),
         )
 
+    def on_mount(self) -> None:
+        # The hint has to track motion the receipt cannot see: the odometer
+        # runs about four times as long as the cost roll, and a hint that
+        # promised a skip after everything had settled would be a lie in the
+        # other direction. Polling ends the moment nothing is moving, so a
+        # still screen carries no timer (Carbon motion pp.57-59).
+        self._sync_skip_hint()
+        self._hint_timer = self.set_interval(1 / 15, self._sync_skip_hint)
+
+    def _sync_skip_hint(self) -> None:
+        receipt = self.query_one(SessionReceipt)
+        moving = receipt.animating or self.query_one(OdometerCounter).animating
+        receipt.set_skip_hint(moving)
+        if not moving and self._hint_timer is not None:
+            self._hint_timer.stop()
+            self._hint_timer = None
+
     def on_key(self, event) -> None:
         receipt = self.query_one(SessionReceipt)
         odometer = self.query_one(OdometerCounter)
         if receipt.animating or odometer.animating:
             receipt.skip_animation()
             odometer.skip_animation()
+            self._sync_skip_hint()
             event.stop()
             return
         self.app.exit()
@@ -206,10 +225,34 @@ class SessionReceipt(Static):
         self._display_cost = 0.0
         self._animation_started = 0.0
         self._timer = None
+        # Set by the screen, the only place that can see every moving part of
+        # the receipt at once.
+        self._skips_first_key = False
 
     @property
     def animating(self) -> bool:
         return self._timer is not None
+
+    def _hint_text(self) -> str:
+        """What the next key actually does.
+
+        While anything is still moving the first key only lands the animation,
+        so "any key to close" named the wrong outcome and the second press --
+        the one that closed -- read as the screen ignoring the first
+        (Carbon motion pp.57-59: motion must not gate input).
+        """
+        return (
+            "any key skips · again to close"
+            if self._skips_first_key
+            else "any key to close"
+        )
+
+    def set_skip_hint(self, skipping: bool) -> None:
+        """Record whether a key would skip motion rather than close."""
+        if skipping == self._skips_first_key:
+            return
+        self._skips_first_key = skipping
+        self.refresh()
 
     def on_mount(self) -> None:
         no_motion = bool(
@@ -278,7 +321,14 @@ class SessionReceipt(Static):
                     action=bool(self._apply_command),
                 ),
             ])
-        rows.extend([Text(), fitted("    saved to history · any key to close", width, style=PALETTE.faint)])
+        rows.extend([
+            Text(),
+            fitted(
+                f"    saved to history · {self._hint_text()}",
+                width,
+                style=PALETTE.faint,
+            ),
+        ])
         return stack(rows)
 
     def _meta_row(
