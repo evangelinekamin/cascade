@@ -300,12 +300,25 @@ class WorktreeManager:
 
     @staticmethod
     def _patched_paths(patch: str) -> tuple[str, ...]:
-        """Repo-relative paths a unified diff writes to (its ``+++ b/`` targets)."""
-        paths = [
-            line[len("+++ b/"):].strip()
-            for line in patch.splitlines()
-            if line.startswith("+++ b/")
-        ]
+        """Repo-relative paths a unified diff writes to.
+
+        Not merely its ``+++ b/`` targets: a deletion writes ``+++ /dev/null``
+        and a ``--binary`` blob writes no ``+++`` line at all, so reading only
+        that one header makes the two changes a user can least afford to
+        misread -- a removed file, a rewritten binary -- look like no change.
+        The section header is the fallback because git always emits it.
+        """
+        sections = _diff_sections(patch)
+        if sections:
+            paths = [path for path in map(_section_path, sections) if path]
+        else:
+            # No `diff --git` anywhere: a hand-rolled unified diff, which we
+            # cannot section, so read its targets the one way that is safe.
+            paths = [
+                line[len("+++ b/"):].strip()
+                for line in patch.splitlines()
+                if line.startswith("+++ b/")
+            ]
         return tuple(dict.fromkeys(paths))
 
     @staticmethod
@@ -529,6 +542,46 @@ class WorktreeManager:
         if result.stderr and not output:
             output = _decode(result.stderr)
         return output
+
+
+def _diff_sections(patch: str) -> list[list[str]]:
+    """Split a git diff into one line list per file, or [] if it is not one.
+
+    ``diff --git`` starts every section git writes, and every patch Cascade
+    handles comes from git. Sectioning on anything weaker (a bare ``---``)
+    would mistake a removed line of a diff-of-a-diff for a new file, so a
+    patch with no such header is reported as unsectionable and read the old
+    ``+++ b/`` way by the caller.
+    """
+    sections: list[list[str]] = []
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            sections.append([])
+        if sections:
+            sections[-1].append(line)
+    return sections
+
+
+def _section_path(lines: list[str]) -> str:
+    """The repo-relative path one diff section writes to, or "".
+
+    Three shapes, in the order that keeps the most specific answer: an edit or
+    an addition names its target in ``+++ b/``; a deletion sends that target to
+    ``/dev/null`` and names the file only in ``--- a/``; a binary blob or a
+    pure rename has neither pair and leaves only the ``diff --git`` header.
+    """
+    for line in lines:
+        if line.startswith("+++ b/"):
+            return line[len("+++ b/"):].strip()
+    for line in lines:
+        if line.startswith("--- a/"):
+            return line[len("--- a/"):].strip()
+    head = lines[0] if lines else ""
+    if head.startswith("diff --git ") and " b/" in head:
+        # `a/<path> b/<path>`: the b-side is last, so split from the right to
+        # survive a path that itself contains " b/".
+        return head.rsplit(" b/", 1)[-1].strip()
+    return ""
 
 
 def _as_pathspecs(owns: "tuple[str, ...]") -> list[str]:

@@ -26,7 +26,7 @@ def test_a_session_starts_unlaunched():
     assert session.request.plan is None
 
 
-def test_a_valid_plan_launches_and_is_echoed_back():
+def test_a_valid_plan_launches_with_a_plain_status():
     session = PlanSession()
 
     out = _launch(session, tasks=_tasks(
@@ -37,9 +37,35 @@ def test_a_valid_plan_launches_and_is_echoed_back():
     assert session.launched
     assert [t.id for t in session.request.plan] == ["1", "2"]
     assert session.request.tier == "standard"
-    # The orchestrator sees what it just committed to.
-    assert "wave 1" in out and "wave 2" in out
-    assert "limiter core" in out
+    # A status, not an echo: the plan is shown to the user once, by the run,
+    # and the orchestrator wrote it, so it does not need it read back.
+    assert out == "Launched: 2 tasks queued."
+
+
+def test_the_launch_result_carries_no_instruction_to_the_model():
+    """The result used to end with "Stop now; the run takes over from here" --
+    an imperative the model paraphrased into its reply, which then rendered
+    in the transcript as if it were addressed to the user."""
+    session = PlanSession()
+
+    out = _launch(session, tasks=_tasks(("1", "a", "a", (), ())))
+
+    assert "stop" not in out.lower()
+    assert "takes over" not in out.lower()
+
+
+def test_a_second_launch_in_the_same_turn_is_refused():
+    """The first launch is the commitment. A later call must neither replace
+    the plan that is about to run nor save a second file."""
+    session = PlanSession()
+    _launch(session, tasks=_tasks(("1", "first", "first", (), ())))
+    first_plan, first_path = session.request.plan, session.saved_path
+
+    out = _launch(session, tasks=_tasks(("2", "second", "second", (), ())))
+
+    assert session.request.plan is first_plan
+    assert session.saved_path == first_path
+    assert "already launched" in out.lower()
 
 
 def test_dependencies_survive_into_the_plan():

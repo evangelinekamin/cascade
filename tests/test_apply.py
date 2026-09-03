@@ -72,13 +72,17 @@ class TestApplyCommand:
         _init_repo(tmp_path)
         monkeypatch.chdir(tmp_path)
         h, posted = self._handler()
-        h._last_solve_patch = (
+        h.stash_solve_patch(
             "diff --git a/mod.py b/mod.py\n--- a/mod.py\n+++ b/mod.py\n"
-            "@@ -1 +1 @@\n-value = 1\n+value = 2\n"
+            "@@ -1 +1 @@\n-value = 1\n+value = 2\n",
+            ("mod.py",),
+            "bump the value",
         )
-        h._last_solve_changed = ("mod.py",)
+        # Bare /apply names the object first; the second one lands it.
         h._cmd_apply([])
-        assert "Applied" in posted[0] and "mod.py" in posted[0]
+        assert posted[0].startswith("apply: solve ")
+        h._cmd_apply([])
+        assert "Applied" in posted[1] and "mod.py" in posted[1]
         assert (tmp_path / "mod.py").read_text() == "value = 2\n"
         # One-shot: a second apply is a no-op.
         h._cmd_apply([])

@@ -148,26 +148,31 @@ COMMANDS: tuple[CommandDef, ...] = (
     CommandDef("help", "/help", "Show available commands"),
 )
 
+_COMMANDS_BY_NAME: dict[str, CommandDef] = {c.name: c for c in COMMANDS}
+
 # The normal interface is ordinary language plus a small set of memorable
 # controls. The complete registry remains available for explicit power-user
-# overrides and `/help all`.
-_PRIMARY_COMMAND_NAMES = frozenset({
-    "help",
+# overrides and `/help all`. The order is the completion order: what a session
+# reaches for most often is offered first, and exit is deliberately last so a
+# stray Tab on a bare "/" never lands on it.
+_EVERYDAY_COMMANDS: tuple[str, ...] = (
     "status",
     "model",
     "mode",
+    "resume",
+    "history",
+    "compact",
+    "apply",
+    "help",
     "fast",
     "image",
     "context",
     "login",
     "doctor",
-    "history",
-    "resume",
     "export",
-    "apply",
     "init",
     "exit",
-})
+)
 
 _PROGRESS_DETAIL_RE = re.compile(r"^\[(?P<provider>[^\]]+)\]\s*(?P<message>.*)$")
 
@@ -181,10 +186,53 @@ def get_matching_commands(prefix: str) -> list[CommandDef]:
     """Autocomplete the intentionally small everyday command surface."""
     prefix = prefix.lower()
     return [
-        c
-        for c in COMMANDS
-        if c.name in _PRIMARY_COMMAND_NAMES and c.name.startswith(prefix)
+        _COMMANDS_BY_NAME[name]
+        for name in _EVERYDAY_COMMANDS
+        if name.startswith(prefix)
     ]
+
+
+def is_known_command(name: str) -> bool:
+    """True when *name* is exactly a registered command, everyday or advanced.
+
+    "Still partial" is decided against the full registry, not the everyday
+    list: /log is complete even though only /login is ever offered, and /mode
+    is complete even though /model is a match. Dispatch lowercases, so this
+    does too.
+    """
+    return name.lower() in _COMMANDS_BY_NAME
+
+
+def live_mode_bindings(cli_app) -> dict[str, dict[str, str]]:
+    """The mode table as this session actually runs it.
+
+    ``MODES`` is frozen at import from repo defaults; the user's config rebinds
+    modes underneath it (the bug class of commit ff5a15b). Every surface that
+    names a mode's provider or model reads the live binding through here, so
+    none can show a default the run will not use. With no core behind the UI
+    -- unit tests, the render sweep -- the static table is the truth.
+    """
+    config = getattr(cli_app, "config", None)
+    if config is None:
+        return MODES
+    return {
+        mode: _live_binding(config, mode, default) for mode, default in MODES.items()
+    }
+
+
+def _live_binding(config, mode: str, default: dict[str, str]) -> dict[str, str]:
+    """One mode's live pair, each half falling back to the static one.
+
+    The isinstance guards are what keep a stand-in config (a MagicMock answers
+    every call with a MagicMock) from leaking non-strings into a render.
+    """
+    provider = config.get_mode_provider(mode)
+    if not isinstance(provider, str) or not provider:
+        provider = default["provider"]
+    model = config.get_model_for(provider, mode, fast=False)
+    if not isinstance(model, str) or not model:
+        model = default["model"]
+    return {"provider": provider, "model": model}
 
 
 class CommandHandler:
@@ -202,9 +250,19 @@ class CommandHandler:
         # Full activity + diff of the most recent /solve, shown by /log.
         self._last_solve_log: list[str] = []
         self._last_solve_title = ""
-        # The most recent passing /solve's re-appliable patch, landed by /apply.
+        # The most recent passing /solve's re-appliable patch, landed by /apply,
+        # with the objective it was for -- /apply names the object before it
+        # touches the tree, and an unnamed patch cannot be confirmed.
         self._last_solve_patch: str = ""
         self._last_solve_changed: tuple[str, ...] = ()
+        self._last_solve_objective: str = ""
+        # Cascade runs produced in THIS session. Bare /apply only reaches for a
+        # run it watched happen; an older one has to be named by id, so a run
+        # from a different day can never land by accident.
+        self._session_run_ids: tuple[str, ...] = ()
+        # What the last bare /apply named. A second bare /apply on the same
+        # object lands it; a different object re-names instead of landing.
+        self._apply_armed: tuple = ()
         # Count of long-running lane workers (/solve, /pipeline, ...) in flight,
         # so the composer's type-ahead gate knows the session is busy and
         # queues a chat prompt instead of cancelling the lane's worker.
@@ -830,7 +888,20 @@ class CommandHandler:
     # ------------------------------------------------------------------
 
     def _cmd_exit(self, args: list[str]) -> None:
-        self.app.action_exit_app()
+        """A typed /exit exits. The press-again guard belongs to ctrl+c alone.
+
+        action_exit_app is that guard: a first press on an empty composer only
+        arms a second one, and the composer is always empty by the time a
+        command runs -- so routing /exit through it never exited, it showed the
+        "press ctrl+c again" hint. The screen's exit routine cancels any active
+        run itself before the receipt goes up.
+        """
+        screen = getattr(self.app, "screen", None)
+        perform = getattr(screen, "_perform_exit", None)
+        if callable(perform):
+            perform()
+        else:
+            self.app.exit()
 
     def _cmd_cascade(self, args: list[str]) -> None:
         """Toggle cascade mode, and say plainly what changed.
@@ -1127,7 +1198,7 @@ class CommandHandler:
         show_all = bool(args and args[0].lower() in {"all", "advanced"})
         lines = []
         for c in COMMANDS:
-            if c.name == "quit" or (not show_all and c.name not in _PRIMARY_COMMAND_NAMES):
+            if c.name == "quit" or (not show_all and c.name not in _EVERYDAY_COMMANDS):
                 continue
             lines.append(f"  {c.usage:<22s} {c.description}")
         intro = (
@@ -2570,16 +2641,64 @@ class CommandHandler:
         except Exception as e:
             self._post_system(f"Could not open log viewer: {e}")
 
+    def stash_solve_patch(
+        self, patch: str, changed_files, objective: str = ""
+    ) -> None:
+        """Make a finished verified change the target of the next bare /apply.
+
+        The routed path (a prompt the router sent to a solve) and the explicit
+        /solve command land here alike, so /apply always points at the thing
+        that just ran rather than at whatever run is newest on disk.
+        """
+        self._last_solve_patch = patch
+        self._last_solve_changed = tuple(changed_files)
+        self._last_solve_objective = objective
+        # A new object invalidates whatever the last /apply named.
+        self._apply_armed = ()
+
+    def note_cascade_run(self, run_id: str) -> None:
+        """Remember a cascade run this session produced.
+
+        Bare /apply reaches only for runs in this set: the run log outlives the
+        session, and reaching into an earlier one unasked lands work the user
+        never saw start.
+        """
+        run_id = (run_id or "").strip()
+        if run_id and run_id not in self._session_run_ids:
+            self._session_run_ids = self._session_run_ids + (run_id,)
+
+    @staticmethod
+    def _apply_naming_line(
+        workflow: str, description: str, files: int, origin: str
+    ) -> str:
+        """Name the action AND the object, before either one is acted on.
+
+        A confirmation that shows only the verb ("apply?") tells the user
+        nothing about what is about to change; the object is the half that
+        carries the risk (Norman, The Design of Everyday Things, pp. 108-109).
+        """
+        desc = " ".join((description or "").split())
+        if len(desc) > 60:
+            desc = desc[:57] + "..."
+        named = f' "{desc}"' if desc else ""
+        noun = "file" if files == 1 else "files"
+        return (
+            f"apply: {workflow}{named} · {files} {noun} · {origin}"
+            "   run /apply again to land"
+        )
+
     def _cmd_apply(self, args: list[str]) -> None:
         """Land a finished cascade run, or the most recent /solve, on the tree.
 
-        ``/apply <run-id>`` always lands that cascade run's merged diff. ``/apply``
-        alone prefers a solve patch produced this session -- a fresh, explicit
-        intent -- over the latest cascade run, which may be from an earlier
-        session; only when there is no pending solve does it fall back to the
-        latest run. Either way the apply is a plain ``git apply`` (atomic: it
-        changes nothing on conflict), so a failed apply leaves the tree exactly
-        as it was.
+        ``/apply <run-id>`` always lands that cascade run's merged diff: the id
+        the user typed already names the object, so it acts at once. Bare
+        ``/apply`` has to work out what it would land, so it names that first
+        and lands it on the next bare ``/apply`` -- and it will only ever
+        consider work from this session, because the run log outlives the
+        session and an unnamed reach into an earlier one is exactly the silent
+        mistake this command must not make. Either way the apply is a plain
+        ``git apply`` (atomic: it changes nothing on conflict), so a failed
+        apply leaves the tree exactly as it was.
         """
         import os
 
@@ -2591,6 +2710,7 @@ class CommandHandler:
         # An explicit argument is a run id (or its 8-char prefix from the exit
         # screen), and always targets that cascade run.
         if arg:
+            self._apply_armed = ()
             run = load_run(arg)
             if run is None:
                 self._post_system(
@@ -2609,16 +2729,64 @@ class CommandHandler:
         # No argument: a solve patch from this session is the most recent, most
         # explicit thing the user did, so it wins over a run sitting in the log.
         if self._last_solve_patch:
-            self._apply_solve_patch(cwd)
+            self._confirm_then(
+                ("solve", self._last_solve_objective, self._last_solve_changed),
+                self._apply_naming_line(
+                    "solve",
+                    self._last_solve_objective,
+                    len(self._last_solve_changed),
+                    "this session",
+                ),
+                lambda: self._apply_solve_patch(cwd),
+            )
             return
 
         run_id = latest_run_id()
         run = load_run(run_id) if run_id else None
-        if run is not None and run.get("integration_patch"):
-            self._apply_cascade_run(run, cwd)
+        if run is None or not run.get("integration_patch"):
+            self._apply_armed = ()
+            # Nothing appliable anywhere: _apply_solve_patch owns that wording.
+            self._apply_solve_patch(cwd)
             return
 
-        self._apply_solve_patch(cwd)
+        full_id = str(run.get("run_id") or "")
+        if full_id not in self._session_run_ids:
+            self._apply_armed = ()
+            short = full_id[:8]
+            self._post_system(
+                f"The newest appliable run {short} is from an earlier session; "
+                f"run /apply {short} to land it deliberately."
+            )
+            return
+
+        from .swarm.worktree import WorktreeManager
+
+        patch = run.get("integration_patch") or ""
+        self._confirm_then(
+            ("cascade", full_id),
+            self._apply_naming_line(
+                "cascade",
+                str(run.get("objective") or ""),
+                len(WorktreeManager._patched_paths(patch)),
+                "this session",
+            ),
+            lambda: self._apply_cascade_run(run, cwd),
+        )
+
+    def _confirm_then(self, key: tuple, line: str, land) -> None:
+        """Name *key* on the first bare /apply; run *land* on the second.
+
+        Cascade has no in-transcript keypress prompt, so the second invocation
+        of the same command is the confirmation: it is explicit, it needs no
+        new modal, and the naming line stays in the scrollback as the record of
+        what was agreed to.
+        """
+        if self._apply_armed == key:
+            self._apply_armed = ()
+            land()
+            return
+        self._apply_armed = key
+        self._post_system(line)
 
     def _apply_cascade_run(self, run: dict, cwd: str) -> None:
         """Land a finished cascade run's merged diff on the working tree.
@@ -2672,6 +2840,7 @@ class CommandHandler:
             # One-shot: clear so a second /apply doesn't double-apply.
             self._last_solve_patch = ""
             self._last_solve_changed = ()
+            self._last_solve_objective = ""
         else:
             self._post_system(f"Apply failed: {message}")
 
@@ -2857,8 +3026,9 @@ class CommandHandler:
                 elif result.changed_files:
                     lines.append("Files: " + ", ".join(result.changed_files[:8]))
                 if result.passed and getattr(result, "patch", ""):
-                    self._last_solve_patch = result.patch
-                    self._last_solve_changed = tuple(result.changed_files)
+                    self.stash_solve_patch(
+                        result.patch, result.changed_files, objective,
+                    )
                     lines.append("Run /apply to land these changes on your working tree.")
                 elif result.worktree_path:
                     lines.append(f"Review:  git -C {result.worktree_path} diff")
@@ -3302,8 +3472,9 @@ class CommandHandler:
                         except Exception:
                             winner_patch = ""
                         if winner_patch:
-                            self._last_solve_patch = winner_patch
-                            self._last_solve_changed = tuple(winner_entry.changed_files)
+                            self.stash_solve_patch(
+                                winner_patch, winner_entry.changed_files, objective,
+                            )
                             lines.append("Run /apply to land the winner's changes here.")
 
                     lines.append("")

@@ -26,7 +26,7 @@ from typing import Optional
 from ..tools.schema import ToolDef
 from .dag import Plan
 from .plan_store import save_plan
-from .planner import describe_plan, parse_plan
+from .planner import parse_plan
 
 LAUNCH_TOOL = "launch_cascade"
 
@@ -174,6 +174,11 @@ class PlanSession:
         """The launch tool, validating the plan before it accepts it."""
 
         def launch(tasks=None, budget: str = "standard", notes: str = "") -> str:
+            if self.launched:
+                # The first launch is the commitment: the run starts from it
+                # the moment this turn ends. A later call must neither swap
+                # the plan out from under it nor save a second file.
+                return "Already launched; the first plan is the one that runs."
             payload = {"tasks": tasks or [], "budget": budget, "notes": notes}
             plan, tier, error = parse_plan("", _as_json(payload))
             if error:
@@ -193,11 +198,13 @@ class PlanSession:
             # through a second time.
             self.saved_path = save_plan(payload, self.prompt)
             self.request = LaunchRequest(plan=plan, tier=tier, notes=notes)
-            return (
-                "Launching.\n\n"
-                + describe_plan(plan, tier, notes)
-                + "\n\nStop now; the run takes over from here."
-            )
+            # A status, never an instruction. This result used to end with
+            # "Stop now; the run takes over from here", which the model
+            # paraphrased into its reply -- and the reply rendered in the
+            # transcript as if it were addressed to the user. The plan is not
+            # echoed either: the orchestrator wrote it, and the run shows it
+            # to the user once, when it starts.
+            return f"Launched: {len(plan)} tasks queued."
 
         return ToolDef(
             name=LAUNCH_TOOL,

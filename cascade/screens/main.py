@@ -13,6 +13,7 @@ from typing import Iterator
 
 from rich.text import Text
 from textual import events
+from textual.binding import Binding
 from textual.screen import Screen
 from textual.app import ComposeResult
 from textual.widgets import Static
@@ -47,6 +48,7 @@ from ..theme import PALETTE, MODE_CYCLE, MODES, get_default_mode
 from ..commands import CommandHandler
 from ..hooks import HookContext, HookEvent
 from ..keybindings import ChordManager, ChordState
+from ..swarm.events import RunPhase
 from ..swarm.lifecycle import RunCancelled, RunContext
 from ..swarm.outcome import RunOutcome
 
@@ -120,6 +122,16 @@ def _tool_pending_label(tool_name: str) -> str:
     return f"{verb}..." if verb else f"preparing {tool_name}..."
 
 
+def _joined(*blocks: str) -> str:
+    """Blank-line separated, skipping the empty ones.
+
+    A planning turn's record is assembled from pieces that are each optional --
+    the narration, the plan, the run summary -- and a missing one must not
+    leave a hole of blank lines in what /resume replays.
+    """
+    return "\n\n".join(block.strip() for block in blocks if block and block.strip())
+
+
 class MainScreen(Screen):
     """The core chat interface."""
 
@@ -141,9 +153,16 @@ class MainScreen(Screen):
         ("shift+tab", "cycle_mode", "Cycle Mode"),
         ("ctrl+c", "exit_app", "Exit"),
         ("ctrl+d", "exit_app", "Exit"),
-        ("escape", "escape", "Interrupt / Focus Chat"),
-        ("pageup", "scroll_up", "Scroll Up"),
-        ("pagedown", "scroll_down", "Scroll Down"),
+        ("escape", "escape", "Interrupt / Dismiss"),
+        # Paging is the transcript's, not the composer's: TextArea binds
+        # pageup/pagedown to cursor moves, and the composer is at most a few
+        # rows tall, so those moves are worth nothing while the way back
+        # through the transcript is worth everything. Escape always leaves
+        # focus in the composer, so without priority there is no keyboard
+        # route back. home/end stay composer-local -- there they mean
+        # start-of-line, which a text box does need.
+        Binding("pageup", "scroll_up", "Scroll Up", priority=True),
+        Binding("pagedown", "scroll_down", "Scroll Down", priority=True),
         ("home", "scroll_home", "Scroll Top"),
         ("end", "scroll_end", "Scroll Bottom"),
     ]
@@ -198,7 +217,9 @@ class MainScreen(Screen):
 
     def on_key(self, event: events.Key) -> None:
         """Route keypresses through the chord manager first."""
-        if self._pending_mode is not None and event.key != "shift+tab":
+        # Any key but a further shift+tab commits the staged mode -- except
+        # Escape, which dismisses the strip and must leave the binding alone.
+        if self._pending_mode is not None and event.key not in ("shift+tab", "escape"):
             self._commit_pending_mode()
         result = self._chords.feed(event.key)
         if result.state == ChordState.PENDING:
@@ -297,6 +318,16 @@ class MainScreen(Screen):
             callback,
             args,
         )
+
+    def _command_handler(self) -> "CommandHandler | None":
+        """The mounted command handler, or None.
+
+        Workers run off the UI thread and the handler is built in on_mount, so
+        a worker cannot assume the attribute is there yet -- what it records on
+        the handler is a convenience for the next command, never part of the
+        run.
+        """
+        return getattr(self, "_cmd_handler", None)
 
     def _emit_for_run(
         self,
@@ -1004,7 +1035,11 @@ class MainScreen(Screen):
         self, cli_app, prompt: str, orchestrator, context: str, live_run,
         orchestrator_provider: str = "openrouter",
     ):
-        """One turn of the planning conversation. Returns (session, reply).
+        """One turn of the planning conversation.
+
+        Returns ``(session, reply, parts)``, where ``parts`` is the ordered
+        narration the turn rendered live -- the same structure a chat turn
+        accumulates, so what the screen showed is what history can keep.
 
         The orchestrator gets the repository's read-only tools plus
         ``launch_cascade``. Whether it launches is its own call, surfaced by the
@@ -1047,13 +1082,43 @@ class MainScreen(Screen):
             {"role": "user", "content": prompt, "provider": "openrouter"}
         ]
 
+        # The prose this turn renders, in order. Streamed narration arrives as
+        # many fragments and is buffered until something else happens, exactly
+        # as the live widget buffers it -- one round of prose, one part.
+        parts: list[dict] = []
+        streaming: list[str] = []
+
+        def seal() -> None:
+            part = text_part("".join(streaming))
+            streaming.clear()
+            if part:
+                parts.append(part)
+
         def tool_event(event) -> None:
             live_run.checkpoint()
-            name = getattr(event, "tool_name", "")
-            if getattr(event, "kind", "") == "tool_start" and name:
-                self.app.call_from_thread(
-                    self._on_stream_activity, f"planning: {name}",
-                )
+            if session.launched and event.kind in ("assistant_text", "text_delta"):
+                # Past the commitment. The run starts the moment this turn
+                # ends, so anything said now is the model answering its own
+                # tool result, addressed to nobody. Dropped at the source
+                # rather than at the widget: a later round that calls a tool
+                # seals the open narration, and a sealed widget is never
+                # removed -- the sentence would then be permanent.
+                return
+            if event.kind == "text_delta":
+                streaming.append(event.text)
+            elif event.kind == "assistant_text":
+                seal()
+                part = text_part(event.text)
+                if part:
+                    parts.append(part)
+            elif event.kind in ("tool_start", "tool_done"):
+                seal()
+            # The chat renderer already knows every kind of event -- narration,
+            # tool rows, notices, the pending label -- so the planning turn
+            # borrows it whole. Forwarding one label per tool_start, as this
+            # once did, left ten minutes of orchestrator reading rendering as
+            # nothing at all.
+            self.app.call_from_thread(self._on_tool_event, event)
 
         reply, _log = orchestrator.ask_with_tools(
             messages,
@@ -1073,7 +1138,11 @@ class MainScreen(Screen):
             ),
             on_tool_event=tool_event,
         )
-        return session, (reply or "").strip()
+        # Whatever is still buffered is the final round's prose, which the
+        # reply repeats or the launch discards -- dropped here for the same
+        # reason ``_reopen_answer_slot`` drops the widget holding it.
+        streaming.clear()
+        return session, (reply or "").strip(), tuple(parts)
 
     def _cascade_worker(
         self,
@@ -1190,7 +1259,7 @@ class MainScreen(Screen):
                 # validated, so no orchestrator is called and nothing is spent
                 # before the first worker starts.
                 self.app.state.pending_plan_path = ""
-                session, reply = session_from_file(replay_path), ""
+                session, reply, plan_parts = session_from_file(replay_path), "", ()
                 if session.request.error:
                     self._emit_for_run(
                         run, self._on_stream_chunk,
@@ -1204,18 +1273,30 @@ class MainScreen(Screen):
                     return
                 prompt = session.prompt or prompt
             else:
-                session, reply = self._cascade_planning_turn(
+                session, reply, plan_parts = self._cascade_planning_turn(
                     cli_app, prompt, orchestrator, planning_context, live_run,
                     roles[ORCHESTRATOR].provider,
                 )
             live_run.checkpoint()
-            if reply:
-                self._emit_for_run(run, self._on_stream_chunk, reply)
+            # Planning rendered live -- narration and tool rows -- beneath the
+            # answer slot that was mounted before any work. Whatever follows
+            # must read after what the orchestrator read, not above it.
+            self._emit_for_run(run, self._reopen_answer_slot)
             if not session.launched:
                 # Still talking. Close the turn as an ordinary answer -- no run,
-                # no dock, nothing spent beyond this one conversation.
+                # no dock, nothing spent beyond this one conversation. A
+                # launched turn's reply is never shown: it is the model
+                # answering its own tool result, addressed to nobody, and
+                # everything it said before launching already arrived live.
+                if reply:
+                    self._emit_for_run(run, self._on_stream_chunk, reply)
+                # What is persisted must match what was shown. The reading
+                # rendered live above the answer is part of this turn; storing
+                # the closing sentence alone left /resume replaying a turn
+                # whose first half had silently gone missing.
+                talked = _joined(narration(plan_parts), reply)
                 if hasattr(cli_app, "record_turn"):
-                    cli_app.record_turn(provider_name, prompt, reply)
+                    cli_app.record_turn(provider_name, prompt, talked)
                 usage = getattr(orchestrator, "last_usage", None)
                 plan_in = getattr(usage, "prompt_total", 0) or 0
                 plan_out = getattr(usage, "output", 0) or 0
@@ -1251,7 +1332,7 @@ class MainScreen(Screen):
                     + _estimated_part(plan_cost, plan_source)
                 )
                 self._emit_for_run(
-                    run, self._on_stream_done, provider_name, reply,
+                    run, self._on_stream_done, provider_name, talked,
                     recon_in + plan_in,
                     recon_out + plan_out,
                     (),
@@ -1299,13 +1380,23 @@ class MainScreen(Screen):
                 recon_error=report.error,
             )
             live_run.checkpoint()
+            # This session watched the run happen, so bare /apply may reach for
+            # it; a run left in the log by an earlier session may not. The run
+            # id is the log's directory name, and a run whose log never made it
+            # to disk simply is not registered.
+            log_path = str(getattr(result, "run_log_path", "") or "")
+            handler = self._command_handler()
+            if handler is not None and log_path:
+                handler.note_cascade_run(Path(log_path).parent.name)
 
             summary = "\n".join(transcript_lines(result.events))
             self._emit_for_run(run, self._on_stream_chunk, summary)
-            # What is persisted must match what was shown. Recording only the
-            # summary dropped the plan block from history, so /resume replayed a
+            # What is persisted must match what was shown -- the whole turn,
+            # not its conclusion. Recording only the summary dropped the plan
+            # block; recording plan and summary dropped the orchestrator's
+            # reading, which now renders live. Either way /resume replayed a
             # turn whose first half had silently gone missing.
-            full_text = f"{plan_block}\n\n{summary}"
+            full_text = _joined(narration(plan_parts), plan_block, summary)
             if hasattr(cli_app, "record_turn"):
                 cli_app.record_turn(provider_name, prompt, full_text)
 
@@ -1393,6 +1484,11 @@ class MainScreen(Screen):
             self.app.call_from_thread(self._on_cascade_stop)
 
     def _on_cascade_start(self, objective: str) -> None:
+        # One dock, one clock: the checklist takes over from the turn
+        # indicator, which otherwise stayed stacked above it -- frozen at its
+        # last planning label, running an elapsed timer of its own.
+        if self._thinking:
+            self._thinking.stop()
         try:
             self.query_one(CascadeRunPanel).start(objective)
         except Exception:
@@ -1400,9 +1496,24 @@ class MainScreen(Screen):
 
     def _on_cascade_event(self, events: list) -> None:
         try:
-            self.query_one(CascadeRunPanel).update_from(events)
+            checklist = self.query_one(CascadeRunPanel)
         except Exception:
-            pass
+            return
+        checklist.update_from(events)
+        if checklist.active or not events or not isinstance(events[-1], RunPhase):
+            return
+        # Until launch the checklist is hidden, so a phase folded into it alone
+        # is invisible. The turn indicator is the one dock on screen then: it
+        # carries the run's true workflow and the phase as its label. Recon
+        # used to spend its whole minute behind a frozen "routing" row.
+        phase = events[-1]
+        run = self._active_run
+        self._on_run_route(
+            "cascade", run.id if run else "", run.model if run else "",
+        )
+        self._on_stream_activity(
+            f"{phase.phase}: {phase.detail}" if phase.detail else phase.phase,
+        )
 
     def _on_cascade_stop(self) -> None:
         """The dock vanishes; the appended summary is the permanent record."""
@@ -1491,6 +1602,15 @@ class MainScreen(Screen):
                     episode_id=episode.id,
                 ),
             )
+            # A routed solve is what /apply should land. Without this the
+            # command handler learned nothing from the routed path and bare
+            # /apply reached back to whatever run was newest on disk, possibly
+            # from another session entirely. The gate matches /solve's: only a
+            # run that actually passed verification is offered.
+            handler = self._command_handler()
+            if result.patch and result.outcome == RunOutcome.SUCCEEDED and handler:
+                handler.stash_solve_patch(result.patch, result.changed_files, prompt)
+
             live_run.annotate(
                 execution_provider=result.execution_provider,
                 changed_files=list(result.changed_files),
@@ -2094,15 +2214,21 @@ class MainScreen(Screen):
             self._close_narration()
             if self._thinking:
                 self._thinking.set_label(f"{event.tool_name} done")
-            chat = self.query_one(ChatHistory)
-            follow = self._should_follow_chat(chat)
-            # Consecutive calls stay in a visible 12-row ledger table; rich
-            # writes/edits remain standalone and failures add one diagnostic.
-            append_tool_activity(
-                chat, event.tool_name, event.tool_input, event.tool_output,
-            )
-            if follow:
-                self._scroll_chat_end(chat, force=True)
+            # Guarded like the notice branch: the planning worker dispatches
+            # here from a thread, so a teardown-time miss would raise back
+            # into that worker and end the turn.
+            try:
+                chat = self.query_one(ChatHistory)
+                follow = self._should_follow_chat(chat)
+                # Consecutive calls stay in a visible 12-row ledger table; rich
+                # writes/edits remain standalone and failures add one diagnostic.
+                append_tool_activity(
+                    chat, event.tool_name, event.tool_input, event.tool_output,
+                )
+                if follow:
+                    self._scroll_chat_end(chat, force=True)
+            except Exception:
+                pass
 
     def _capture_checkpoint(self) -> None:
         """Pin the pre-turn worktree under Cascade's private ref namespace."""
@@ -2189,6 +2315,38 @@ class MainScreen(Screen):
         except Exception:
             pass
 
+    def _reopen_answer_slot(self) -> None:
+        """Move the turn's empty answer widget below what planning rendered.
+
+        ``_send_to_provider`` mounts the answer widget before any work, so a
+        planning turn's narration and tool rows -- rendered live, exactly as a
+        chat turn's are -- land beneath it. The empty slot is moved to the
+        bottom so the conclusion reads after the reading, as ``_on_tool_
+        done`` arranges for a chat turn. A still-open streamed narration is
+        the final round's prose, which the reply repeats or the launch
+        discards; it is dropped for the same reason ``_on_tool_done`` drops it.
+        """
+        stream = getattr(self, "_stream_msg", None)
+        if stream is None:
+            return
+        live = self._live_narration
+        if live is not None:
+            self._live_narration = None
+            try:
+                live.remove()
+            except Exception:
+                pass
+        try:
+            chat = self.query_one(ChatHistory)
+            # Moved, not replaced. A StreamMessage starts its elapsed-time
+            # clock at construction, so minting a new slot here would date the
+            # turn from the end of planning -- a ten-minute wait reporting
+            # 0.0s, erasing the one number that made the wait legible.
+            chat.move_child(stream, after=-1)
+            self._scroll_chat_end(chat, force=True)
+        except Exception:
+            pass
+
     def _on_tool_done(
         self,
         provider: str,
@@ -2221,6 +2379,10 @@ class MainScreen(Screen):
         # conclusion). Drop the empty pre-mounted widget and render the answer
         # fresh at the bottom so reading order is tools -> answer.
         stream = getattr(self, "_stream_msg", None)
+        # That widget was mounted when the turn began, so it -- not the
+        # replacement built below -- knows how long the turn ran. Keep its
+        # clock, or a turn of tool rounds reports 0.0s on its receipt.
+        turn_started_at = stream.started_at if stream is not None else None
         if stream is not None:
             try:
                 stream.remove()
@@ -2244,7 +2406,7 @@ class MainScreen(Screen):
                 # gets the SAME fenced-code-block and table handling as the
                 # streaming path -- a plain MessageWidget renders raw ``` as
                 # text, losing code blocks.
-                answer = StreamMessage(provider)
+                answer = StreamMessage(provider, started_at=turn_started_at)
                 chat.mount(answer)
                 answer.feed(full_text)
                 answer.set_metadata(
@@ -2522,11 +2684,31 @@ class MainScreen(Screen):
         elif next_mode is not None:
             # A first press only opened the strip. Restore the committed view
             # as it collapses, even if a custom binding changed underneath it.
-            composer = self.query_one(InputFrame)
-            composer.active_provider = self._active_provider
+            self._restore_committed_mode_view()
+
+    def _cancel_pending_mode(self) -> None:
+        """Drop the staged mode and put the committed one back on screen.
+
+        The strip previews its staged mode in the composer and the status bar,
+        so backing out has to undo the preview as well as the staging.
+        """
+        if self._pending_mode is None:
+            return
+        self._pending_mode = None
+        try:
+            self.query_one(InputFrame).hide_mode_switcher()
+        except Exception:
+            pass
+        self._restore_committed_mode_view()
+
+    def _restore_committed_mode_view(self) -> None:
+        try:
+            self.query_one(InputFrame).active_provider = self._active_provider
             self.query_one(StatusBar).set_mode(
                 self._mode, self._active_provider, self._current_model()
             )
+        except Exception:
+            pass
 
     def _apply_mode(self, next_mode: str) -> None:
         """Commit one staged binding and refresh its live indicators."""
@@ -2778,17 +2960,26 @@ class MainScreen(Screen):
         ))
 
     def action_escape(self) -> None:
-        """Esc interrupts a running generation (like Claude Code); if nothing
-        is running, it falls back to moving focus to the chat scroll."""
+        """Esc interrupts a running generation (like Claude Code). Idle, it
+        closes whatever is open above the composer -- the mode strip, the
+        command menu -- and leaves focus where typing goes. It used to move
+        focus to the transcript instead, so the next keystrokes went nowhere
+        until Tab; the transcript scrolls from PgUp/PgDn (priority bindings,
+        so they work from the composer) and from the wheel.
+
+        Dismissing the strip *discards* the staged mode. Every other key
+        commits it; Escape is the one that backs out.
+        """
         if self._active_run is not None:
             self._interrupt_active_run()
             return
-        self.action_blur_input()
-
-    def action_blur_input(self) -> None:
+        self._cancel_pending_mode()
         try:
-            self.query_one("#main_input").blur()
-            self.query_one(ChatHistory).focus()
+            self.query_one(AutocompleteDropdown).hide()
+        except Exception:
+            pass
+        try:
+            self.query_one("#main_input").focus()
         except Exception:
             pass
 

@@ -63,3 +63,38 @@ def test_run_panel_shows_real_run_identity():
     assert "calling read_file..." in plain
     assert "0:03" in plain
     assert "⏵ running" in plain
+
+
+def test_the_activity_row_does_not_double_the_verb():
+    """An 8-cell phase column cut from the label's own prefix sat flush
+    against the label: "planningplanning: list_files". The label leads with
+    the verb already, so it is the whole row."""
+    for label in ("planning: list_files", "verifying: pytest"):
+        panel = RunPanel(provider="openai", label=label)
+        panel._started_at = time.monotonic()
+        rows = panel.render().plain.splitlines()
+        activity = rows[2]
+        assert label in activity, activity
+        assert activity.count(label.split(":", 1)[0]) == 1, activity
+        # Still exactly one full-width row, the liveness marker included.
+        assert cell_len(activity) == 100
+        assert activity.count("▓") == 1
+
+
+def test_a_long_label_keeps_a_gap_before_the_marker():
+    panel = RunPanel(provider="openai", label="reading " + "x" * 200)
+    panel._started_at = time.monotonic()
+    activity = panel.render().plain.splitlines()[2]
+    assert cell_len(activity) == 100
+    assert " ░" in activity or " ▓" in activity
+
+
+def test_a_cascade_lane_reads_as_planning_not_a_worktree():
+    """Recon and planning read the user's checkout in place; the worktrees
+    only exist once the checklist has taken over the dock."""
+    panel = RunPanel(provider="openrouter", label="recon: reading the repository")
+    panel._workflow = "cascade"
+    plain = panel.render().plain
+    assert "read-only planning" in plain
+    assert "isolated worktree" not in plain
+    assert "direct session" not in plain

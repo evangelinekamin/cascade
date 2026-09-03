@@ -322,7 +322,7 @@ def test_emit_for_run_would_have_dropped_the_teardown(monkeypatch):
 # -- planning: the toggle starts a conversation, not a run ------------------
 
 
-def _worker_screen(monkeypatch, session, reply="here is what I found"):
+def _worker_screen(monkeypatch, session, reply="here is what I found", parts=()):
     """A MainScreen whose planning turn returns a prepared session."""
     from unittest.mock import MagicMock
 
@@ -330,7 +330,7 @@ def _worker_screen(monkeypatch, session, reply="here is what I found"):
 
     screen = MainScreen.__new__(MainScreen)
     screen._memory_policy = "off"
-    screen._cascade_planning_turn = MagicMock(return_value=(session, reply))
+    screen._cascade_planning_turn = MagicMock(return_value=(session, reply, parts))
     screen._emit_for_run = MagicMock(side_effect=lambda run, fn, *a, **k: fn(*a))
     screen._on_stream_chunk = MagicMock()
     screen._on_stream_done = MagicMock()
@@ -405,6 +405,87 @@ def test_calling_the_launch_tool_starts_the_run(monkeypatch):
     screen._on_cascade_start.assert_called_once()  # the dock appears now
 
 
+def _launched_session():
+    from cascade.swarm.plan_session import PlanSession
+
+    session = PlanSession()
+    session.build_tool().handler(tasks=[
+        {"id": "1", "description": "do it", "prompt": "do it"},
+    ], budget="quick")
+    assert session.launched
+    return session
+
+
+def _finished_run(monkeypatch, session):
+    from unittest.mock import MagicMock
+
+    import cascade.swarm.cascade_run as runmod
+
+    result = MagicMock()
+    result.events = []
+    result.changed_files = []
+    result.spend = None
+    result.plan = session.request.plan
+    monkeypatch.setattr(runmod, "run_cascade", MagicMock(return_value=result))
+
+
+def test_a_launched_turn_never_renders_the_orchestrators_reply(monkeypatch):
+    """After launching, the model answers its tool result -- "Stopping now;
+    the run takes over" -- a sentence addressed to nobody. It used to render
+    verbatim above the plan. Pre-launch narration now arrives live through the
+    tool events, so the reply has nothing left to say."""
+    session = _launched_session()
+    _finished_run(monkeypatch, session)
+    screen, app = _worker_screen(
+        monkeypatch, session, reply="Stopping now; the run takes over from here.",
+    )
+
+    screen._cascade_worker(app.cli_app, "add rate limiting", "openrouter")
+
+    shown = "".join(call.args[0] for call in screen._on_stream_chunk.call_args_list)
+    assert "takes over" not in shown
+    assert "takes over" not in app.cli_app.record_turn.call_args[0][2]
+    assert "takes over" not in screen._on_stream_done.call_args[0][1]
+
+
+def test_a_launched_turn_shows_and_persists_the_plan_exactly_once(monkeypatch):
+    """The launch tool used to echo the whole plan back to the model, which
+    repeated it, and the run then described it again: twice on screen, once
+    in history. What is shown must be what is persisted."""
+    session = _launched_session()
+    _finished_run(monkeypatch, session)
+    screen, app = _worker_screen(monkeypatch, session, reply="Launching.")
+
+    screen._cascade_worker(app.cli_app, "add rate limiting", "openrouter")
+
+    shown = "".join(call.args[0] for call in screen._on_stream_chunk.call_args_list)
+    assert shown.count("wave 1:") == 1
+    assert app.cli_app.record_turn.call_args[0][2].count("wave 1:") == 1
+    assert screen._on_stream_done.call_args[0][1].count("wave 1:") == 1
+
+
+def test_recon_is_reported_before_the_checklist_exists(monkeypatch):
+    """The recon phase reaches the screen before launch, where the checklist
+    is still hidden -- the screen decides which dock shows it."""
+    from unittest.mock import MagicMock
+
+    from cascade.swarm.events import RunPhase
+
+    session = _launched_session()
+    _finished_run(monkeypatch, session)
+    screen, app = _worker_screen(monkeypatch, session)
+    order = MagicMock()
+    order.attach_mock(screen._on_cascade_event, "event")
+    order.attach_mock(screen._on_cascade_start, "start")
+
+    screen._cascade_worker(app.cli_app, "add rate limiting", "openrouter")
+
+    first = order.mock_calls[0]
+    assert first[0] == "event"
+    phase = first.args[0][-1]
+    assert isinstance(phase, RunPhase) and phase.phase == "recon"
+
+
 def test_the_planning_turn_calls_its_collaborators_correctly(monkeypatch, tmp_path):
     """Exercises the REAL method. Mocking it wholesale hid a missing argument
     that crashed every launch: state_messages_to_provider needs a target
@@ -430,7 +511,7 @@ def test_the_planning_turn_calls_its_collaborators_correctly(monkeypatch, tmp_pa
         "recon_max_rounds": 12, "planning_max_rounds": 44,
     }
 
-    session, reply = screen._cascade_planning_turn(
+    session, reply, _parts = screen._cascade_planning_turn(
         cli_app, "add a flag", orchestrator, "", MagicMock(), "openrouter",
     )
 
@@ -526,3 +607,257 @@ def test_an_explicit_cascade_mode_block_still_wins(tmp_path):
     cm = ConfigManager(str(config_path))
 
     assert cm.get_mode_config("cascade")["model"] == "openai/gpt-5.6-luna"
+
+
+# -- planning: what the screen shows is what history keeps ------------------
+#
+# The tests above stub `_cascade_planning_turn` wholesale, so the narration
+# lifecycle -- `_on_tool_event`, `_close_narration`, `_reopen_answer_slot` --
+# is never exercised. These drive the real screen instead: a real orchestrator
+# event stream through the real renderer, then a comparison of the widgets
+# actually mounted against the text actually recorded.
+
+
+class _PlanningConfig:
+    """Enough config surface for a planning turn, and nothing more."""
+
+    def get_orchestration_config(self):
+        return {"planning_max_rounds": 6, "recon_max_rounds": 2}
+
+    def get_default_provider(self):
+        return "openrouter"
+
+    def get_default_mode_for_provider(self, provider):
+        return None
+
+    def get_model_for(self, *args, **kwargs):
+        return "test-model"
+
+    def __getattr__(self, name):
+        # Every other config read a screen makes on mount wants a mapping.
+        return lambda *a, **k: {}
+
+
+class _PlanningCore:
+    def __init__(self):
+        from unittest.mock import MagicMock
+
+        self.config = _PlanningConfig()
+        self.providers = {}
+        self.hook_runner = MagicMock()
+        self.recorded: list[str] = []
+
+    def record_turn(self, provider, prompt, text):
+        self.recorded.append(text)
+
+
+class _ScriptedOrchestrator:
+    """Replays a scripted round sequence on the real tool-event channel."""
+
+    def __init__(self, script):
+        self.script = script
+        self.last_usage = None
+        self.last_rounds = 1
+
+    def ask_with_tools(self, messages, tools, system="", max_rounds=1,
+                       on_tool_event=None, **kwargs):
+        from cascade.providers.base import ToolEvent
+
+        for kind, *rest in self.script:
+            if kind == "text":
+                on_tool_event(ToolEvent(
+                    kind="assistant_text", tool_name="", round_num=1,
+                    max_rounds=max_rounds, text=rest[0],
+                ))
+                continue
+            if kind == "stream":
+                # The same prose the other way round: many fragments into one
+                # open widget, which is how a streaming tool loop narrates.
+                for fragment in rest[0]:
+                    on_tool_event(ToolEvent(
+                        kind="text_delta", tool_name="", round_num=1,
+                        max_rounds=max_rounds, text=fragment,
+                    ))
+                continue
+            name, args = rest
+            on_tool_event(ToolEvent(
+                kind="tool_start", tool_name=name, round_num=1,
+                max_rounds=max_rounds, text="", tool_input=args,
+            ))
+            output = tools[name].handler(**args)
+            on_tool_event(ToolEvent(
+                kind="tool_done", tool_name=name, round_num=1,
+                max_rounds=max_rounds, text="", tool_input=args,
+                tool_output=output,
+            ))
+        return self.script_reply, []
+
+    script_reply = "final reply"
+
+
+@pytest.fixture
+def planning_app(tmp_path, monkeypatch):
+    from cascade.app import CascadeTUI
+    from cascade.history import HistoryDB
+
+    db_path = tmp_path / "history.db"
+    monkeypatch.setattr(
+        "cascade.app.HistoryDB", lambda: HistoryDB(db_path=str(db_path)),
+    )
+    application = CascadeTUI(cli_app=_PlanningCore())
+    yield application
+    application.db.close()
+
+
+def _stub_run(monkeypatch, tmp_path, orchestrator):
+    """Everything around the planning turn that would spend money or time."""
+    from unittest.mock import MagicMock
+
+    import cascade.swarm.auto as auto
+    import cascade.swarm.cascade_run as runmod
+    import cascade.swarm.plan_session as plan_session
+    import cascade.swarm.recon as recon
+    import cascade.swarm.roles as roles_mod
+    from cascade.swarm.roles import Role
+
+    report = MagicMock()
+    report.as_briefing.return_value = "briefing"
+    report.findings, report.rounds, report.error = [], 1, ""
+    monkeypatch.setattr(recon, "run_recon", MagicMock(return_value=report))
+    roles = {
+        name: Role(name=name, provider="openrouter", model="m", source="test")
+        for name in ("orchestrator", "recon", "worker", "verifier")
+    }
+    monkeypatch.setattr(roles_mod, "resolve_roles", lambda config: roles)
+    monkeypatch.setattr(auto, "_lane_provider", lambda *a, **k: orchestrator)
+    result = MagicMock()
+    result.events, result.changed_files, result.plan = [], [], []
+    result.spend, result.run_log_path = None, ""
+    result.diff_stat, result.worktree_path = "", ""
+    monkeypatch.setattr(runmod, "run_cascade", MagicMock(return_value=result))
+    monkeypatch.setattr(
+        plan_session, "save_plan", lambda payload, prompt: str(tmp_path / "plan.json"),
+    )
+
+
+_TASKS = [{"id": "1", "description": "limiter core", "prompt": "do it"}]
+
+
+async def _drive(pilot, app, prompt):
+    """Run one cascade turn the way the screen does: worker thread, real slot."""
+    import asyncio
+
+    from cascade.widgets.message import ChatHistory
+    from cascade.widgets.stream_message import StreamMessage
+
+    screen = app.screen
+    chat = screen.query_one(ChatHistory)
+    # `_send_to_provider` mounts the answer slot before any work starts, and
+    # `_reopen_answer_slot` moves it -- without one the turn's conclusion has
+    # nowhere to render.
+    screen._stream_msg = StreamMessage("openrouter")
+    chat.mount(screen._stream_msg)
+    await pilot.pause()
+    await asyncio.to_thread(screen._cascade_worker, app.cli_app, prompt, "openrouter")
+    await pilot.pause()
+    return screen
+
+
+def _mounted_prose(screen) -> list[str]:
+    """The prose of every message widget left on screen, in order."""
+    from cascade.widgets.message import ChatHistory
+    from cascade.widgets.stream_message import StreamMessage, _ProseBody
+
+    chat = screen.query_one(ChatHistory)
+    blocks = []
+    for message in chat.query(StreamMessage):
+        text = "\n".join(
+            "\n".join(body._raw_lines) for body in message.query(_ProseBody)
+        ).strip()
+        if text:
+            blocks.append(text)
+    return blocks
+
+
+@pytest.mark.asyncio
+async def test_post_launch_prose_never_reaches_the_screen(planning_app, monkeypatch, tmp_path):
+    """The commitment is the launch. Anything the model says after it is
+    answering its own tool result, addressed to nobody -- and a later round
+    that calls a tool seals that prose into the scrollback permanently."""
+    orchestrator = _ScriptedOrchestrator([
+        ("text", "I'll do this in two waves: the limiter, then the wiring."),
+        ("call", "launch_cascade", {"tasks": _TASKS, "budget": "quick"}),
+        ("text", "Stopping now; the run takes over from here."),
+        ("call", "launch_cascade", {"tasks": _TASKS, "budget": "quick"}),
+    ])
+    _stub_run(monkeypatch, tmp_path, orchestrator)
+
+    async with planning_app.run_test(size=(140, 50)) as pilot:
+        await pilot.pause()
+        screen = await _drive(pilot, planning_app, "add rate limiting")
+
+        shown = "\n\n".join(_mounted_prose(screen))
+        assert "takes over" not in shown
+        assert "takes over" not in "".join(planning_app.cli_app.recorded)
+
+
+@pytest.mark.asyncio
+async def test_a_launched_turn_persists_the_prose_it_displayed(planning_app, monkeypatch, tmp_path):
+    """/resume must replay the turn the user watched. Planning renders its
+    narration live; recording only the plan and the summary left history with
+    the orchestrator's reading silently missing."""
+    orchestrator = _ScriptedOrchestrator([
+        ("text", "I'll do this in two waves: the limiter, then the wiring."),
+        ("call", "launch_cascade", {"tasks": _TASKS, "budget": "quick"}),
+    ])
+    _stub_run(monkeypatch, tmp_path, orchestrator)
+
+    async with planning_app.run_test(size=(140, 50)) as pilot:
+        await pilot.pause()
+        screen = await _drive(pilot, planning_app, "add rate limiting")
+
+        recorded = "".join(planning_app.cli_app.recorded)
+        for block in _mounted_prose(screen):
+            assert block in recorded
+        assert recorded == planning_app.state.messages[-1].content
+
+
+@pytest.mark.asyncio
+async def test_a_talking_turn_persists_the_prose_it_displayed(planning_app, monkeypatch, tmp_path):
+    """Same invariant on the path that never launches: the reading the user
+    watched is part of the turn, not scrollback that evaporates."""
+    orchestrator = _ScriptedOrchestrator([
+        ("text", "The rate limiter lives in cascade/net/limit.py."),
+        ("call", "read_file", {"path": "README.md"}),
+    ])
+    _stub_run(monkeypatch, tmp_path, orchestrator)
+
+    async with planning_app.run_test(size=(140, 50)) as pilot:
+        await pilot.pause()
+        screen = await _drive(pilot, planning_app, "where is the limiter?")
+
+        recorded = "".join(planning_app.cli_app.recorded)
+        for block in _mounted_prose(screen):
+            assert block in recorded
+        assert "final reply" in recorded
+
+
+@pytest.mark.asyncio
+async def test_streamed_narration_is_persisted_as_one_block(planning_app, monkeypatch, tmp_path):
+    """Streamed prose arrives as fragments and renders as one widget, so it
+    must be recorded as one part -- not as a fragment per delta, and not lost
+    because no whole-round text event ever fired."""
+    orchestrator = _ScriptedOrchestrator([
+        ("stream", ["I'll do this ", "in two waves: ", "the limiter first."]),
+        ("call", "launch_cascade", {"tasks": _TASKS, "budget": "quick"}),
+    ])
+    _stub_run(monkeypatch, tmp_path, orchestrator)
+
+    async with planning_app.run_test(size=(140, 50)) as pilot:
+        await pilot.pause()
+        screen = await _drive(pilot, planning_app, "add rate limiting")
+
+        recorded = "".join(planning_app.cli_app.recorded)
+        assert "I'll do this in two waves: the limiter first." in recorded
+        for block in _mounted_prose(screen):
+            assert block in recorded

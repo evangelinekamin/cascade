@@ -378,6 +378,25 @@ def test_patched_paths_extracts_diff_targets():
     assert WorktreeManager._patched_paths(patch) == ("x.py", "y.py")
 
 
+def test_patched_paths_sees_deletions_and_binary_blobs():
+    """A deletion and a --binary blob write no `+++ b/` line, but do write.
+
+    /apply names the object by this count before landing it, and a conflict
+    rollback restores exactly these paths, so a patch that only removes or
+    rewrites files must not read back as touching nothing.
+    """
+    from cascade.swarm.worktree import WorktreeManager
+
+    patch = (
+        "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n"
+        "--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n"
+        "diff --git a/img.png b/img.png\nindex 8e70846..a22a244 100644\n"
+        "GIT binary patch\nliteral 13\nUcmeAS@N;M2\n\n"
+        "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1 +1,2 @@\n a\n+b\n"
+    )
+    assert WorktreeManager._patched_paths(patch) == ("gone.txt", "img.png", "x.py")
+
+
 def test_has_conflict_markers_detects_only_marked_files(tmp_path):
     from cascade.swarm.worktree import WorktreeManager
 

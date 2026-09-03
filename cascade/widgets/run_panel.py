@@ -50,6 +50,20 @@ def activity_track(width: int = 14, phase: int = 0) -> Text:
     return out
 
 
+def _lane_description(workflow: str) -> str:
+    """Where the work is happening, honestly.
+
+    A cascade's turn indicator is only on screen through recon and planning,
+    which read the user's checkout in place; the worktrees exist once the
+    checklist has taken over the dock.
+    """
+    if workflow in {"chat", "routing"}:
+        return "direct session"
+    if workflow == "cascade":
+        return "read-only planning"
+    return "isolated worktree"
+
+
 class RunPanel(Static):
     """Three-row live run panel that collapses completely while idle."""
 
@@ -145,7 +159,7 @@ class RunPanel(Static):
             ("", 4, None, "left"),
             (self._workflow, 8, PALETTE.bright, "left"),
             (self._run_id, 6, PALETTE.faint, "left"),
-            ("isolated worktree" if self._workflow not in {"chat", "routing"} else "direct session", 46, PALETTE.text_dim, "left"),
+            (_lane_description(self._workflow), 46, PALETTE.text_dim, "left"),
             (self._model or self._provider, 24, PALETTE.text_dim, "left"),
             (self._escalation, max(0, width - 88), PALETTE.warn, "right"),
         ], fill=width)
@@ -153,12 +167,14 @@ class RunPanel(Static):
         # The current action plus an indeterminate, time-driven liveness marker.
         # A model turn has no real completion fraction, so none is drawn -- the
         # marker only says "still working", and there is no fabricated gate label.
-        label_w = max(12, width - 4 - 8 - 14)
+        # The label already leads with its verb ("planning: list_files"), so it
+        # is the whole row; a phase column cut from its prefix once doubled it.
+        label_w = max(12, width - 4 - 1 - 14)
         phase = int(time.monotonic() - self._started_at)
         activity = fields([
             ("", 4, None, "left"),
-            (self._label.split(":", 1)[0][:8], 8, PALETTE.text_dim, "left"),
             (self._label, label_w, PALETTE.text, "left"),
+            ("", 1, None, "left"),
             (activity_track(14, phase), 14, None, "left"),
         ], fill=width)
         return stack([header, lane, activity])

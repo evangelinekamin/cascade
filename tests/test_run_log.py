@@ -302,7 +302,7 @@ def test_the_ledger_links_the_plan_and_base_sha(tmp_path, monkeypatch):
 
     screen = MainScreen.__new__(MainScreen)
     screen._memory_policy = "off"
-    screen._cascade_planning_turn = MagicMock(return_value=(session, ""))
+    screen._cascade_planning_turn = MagicMock(return_value=(session, "", ()))
     screen._emit_for_run = MagicMock(side_effect=lambda run, fn, *a, **k: fn(*a))
     for name in (
         "_on_stream_chunk", "_on_stream_done", "_on_stream_error",

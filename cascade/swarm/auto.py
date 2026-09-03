@@ -67,6 +67,10 @@ class AutoResult:
     cost_by_provider: tuple[tuple[str, float], ...] = ()
     worktree_path: str = ""
     changed_files: tuple[str, ...] = ()
+    # The re-appliable patch the underlying run produced, carried up so a routed
+    # workflow can feed /apply exactly as the explicit /solve command does.
+    # Only solve builds one; pipeline and fanout leave it empty.
+    patch: str = ""
     diff_stat: str = ""
     iterations: int = 0
     verification_kind: str = ""
@@ -1004,6 +1008,7 @@ def _execute_auto_impl(
             cost_bd,
             worktree_path=result.worktree_path,
             changed_files=tuple(getattr(result, "changed_files", ()) or ()),
+            patch=getattr(result, "patch", "") or "",
             diff_stat=getattr(result, "diff_stat", ""),
             iterations=getattr(result, "iterations", 0),
             verification_kind=getattr(result, "verification_kind", ""),
