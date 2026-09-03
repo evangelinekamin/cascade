@@ -15,6 +15,9 @@ import pytest
 from cascade.app import CascadeTUI
 from cascade.history import HistoryDB
 from cascade.screens.main import MainScreen
+from cascade.swarm.events import TaskAction, TaskDeclared, TaskStarted
+from cascade.widgets.cascade_panel import CascadeRunPanel
+from cascade.widgets.message import ChatHistory
 from cascade.widgets.autocomplete import AutocompleteDropdown
 from cascade.widgets.input_frame import (
     ChatTextArea, FramedInput, InputFrame, ModeSwitcher,
@@ -122,3 +125,33 @@ async def test_enter_submits_in_the_freshly_committed_mode(app):
         await pilot.press("enter")
         await pilot.pause()
         assert submitted == [("hello", staged)]
+
+
+@pytest.mark.asyncio
+async def test_a_long_cascade_dock_never_pushes_the_composer_off_screen(app):
+    """The dock grows with its content, so it must also be bounded: a run at
+    the thorough tier's 24-task ceiling used to take the composer, the status
+    bar and the whole transcript off a short terminal with it."""
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        panel = app.screen.query_one(CascadeRunPanel)
+        panel.start("add rate limiting to the api gateway")
+        panel.update_from(
+            [TaskDeclared(task_id=str(i), description=f"step {i}")
+             for i in range(1, 25)]
+            + [e for i in range(1, 6) for e in (
+                TaskStarted(task_id=str(i)),
+                TaskAction(task_id=str(i), action=f"editing file{i}.py"),
+            )]
+        )
+        await pilot.pause()
+
+        frame = app.screen.query_one(FramedInput)
+        bar = app.screen.query_one(StatusBar)
+        transcript = app.screen.query_one(ChatHistory)
+        _assert_stacked(panel, frame)
+        _assert_stacked(frame, bar)
+        assert frame.region.bottom <= 24
+        assert bar.region.bottom <= 24
+        # The transcript is what the dock borrows from; it must survive too.
+        assert transcript.region.height >= 3

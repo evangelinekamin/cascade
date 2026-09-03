@@ -221,3 +221,97 @@ async def test_the_phase_line_gives_way_to_the_checklist(panel):
     text = widget.render().plain
     assert "decomposing" not in text
     assert "plan the routes" in text
+
+
+def _five_tasks_two_tails():
+    declared = [
+        TaskDeclared(task_id=str(i), description=f"step {i}") for i in range(1, 6)
+    ]
+    return declared + [
+        TaskStarted(task_id="1"), TaskAction(task_id="1", action="reading app.py"),
+        TaskStarted(task_id="2"), TaskAction(task_id="2", action="editing routes.py"),
+    ]
+
+
+def _rendered_rows(widget) -> int:
+    return len(widget.render().plain.split("\n"))
+
+
+@pytest.mark.asyncio
+async def test_the_dock_grows_and_shrinks_with_the_rows_it_renders(panel):
+    """The panel is height:auto, so its box is measured from its render -- but
+    only on layout. A repaint alone leaves the box at whatever start() measured,
+    and every task row and worker tail added later is cut off below it."""
+    widget, pilot = panel
+    assert widget.size.height == _rendered_rows(widget)
+
+    widget.update_from(_five_tasks_two_tails())
+    await pilot.pause()
+
+    grown = widget.size.height
+    assert grown == _rendered_rows(widget)
+    assert grown > 2
+
+    widget.update_from(_five_tasks_two_tails() + [
+        TaskFinished(task_id=str(i)) for i in range(1, 6)
+    ])
+    await pilot.pause()
+
+    assert widget.size.height == _rendered_rows(widget)
+    assert widget.size.height < grown
+
+
+def _long_run(count: int, running: int = 5):
+    declared = [
+        TaskDeclared(task_id=str(i), description=f"step {i}")
+        for i in range(1, count + 1)
+    ]
+    live = []
+    for i in range(1, running + 1):
+        live.append(TaskStarted(task_id=str(i)))
+        live.append(TaskAction(task_id=str(i), action=f"editing file{i}.py"))
+    return declared + live
+
+
+@pytest.mark.asyncio
+async def test_the_dock_never_takes_more_than_its_share_of_the_screen(panel):
+    """A 24-task run is inside the thorough budget, and the dock sits in plain
+    flow above the composer: an uncapped box would push the composer and the
+    status bar off a short terminal entirely."""
+    widget, pilot = panel
+    widget.update_from(_long_run(24))
+    await pilot.pause()
+
+    rows = _rendered_rows(widget)
+    assert rows <= widget.screen.size.height * 0.4
+    assert widget.size.height == rows
+
+
+@pytest.mark.asyncio
+async def test_a_capped_dock_keeps_the_running_rows_and_says_what_it_folded(panel):
+    """What survives the cap must be the rows that are still moving."""
+    widget, pilot = panel
+    widget.update_from(_long_run(24, running=2))
+    await pilot.pause()
+
+    text = widget.render().plain
+    assert "step 1" in text and "step 2" in text
+    assert "editing file1.py" in text
+    assert "not shown" in text
+
+
+@pytest.mark.asyncio
+async def test_the_header_fits_a_narrow_dock_instead_of_wrapping():
+    """A header wider than the box wraps, and the wrap makes the measured
+    height disagree with the rows the panel believes it drew."""
+    app = _Harness()
+    async with app.run_test(size=(40, 24)) as pilot:
+        await pilot.pause()
+        widget = app.query_one(CascadeRunPanel)
+        widget.start("add rate limiting to the api gateway")
+        widget.update_from(_declared())
+        await pilot.pause()
+
+        lines = widget.render().plain.split("\n")
+        assert max(len(line) for line in lines) <= 40
+        assert widget.size.height == len(lines)

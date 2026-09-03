@@ -38,6 +38,51 @@ _STATUS_STYLE = {
 # glance and becomes something to read, which is the firehose again.
 _MAX_TAILS = 5
 
+# The dock sits in plain document flow above the composer, so its height is
+# taken from the transcript, not from the chrome below it. Two fifths is the
+# most a glance may borrow: past that the composer, the status bar or the
+# transcript itself start leaving a short terminal.
+_DOCK_SHARE = 0.4
+_MIN_ROWS = 3
+
+# Rows whose detail is already spent. These are the first to fold away when a
+# run outgrows the dock; a row that is running right now is the last.
+_SPENT = (TaskStatus.SUCCEEDED, TaskStatus.SKIPPED)
+
+
+def _fold_order(tasks: "tuple[TaskView, ...]") -> list[int]:
+    """Row indices in the order they may be given up: finished work first,
+    then the far end of the queue, then -- only if the box is truly tiny --
+    whatever is left."""
+    spent = [i for i, t in enumerate(tasks) if t.status in _SPENT]
+    queued = [i for i, t in enumerate(tasks) if t.status is TaskStatus.PENDING]
+    rest = [
+        i for i, t in enumerate(tasks)
+        if t.status not in _SPENT and t.status is not TaskStatus.PENDING
+    ]
+    return spent + queued[::-1] + rest
+
+
+def _fit_tasks(
+    tasks: "tuple[TaskView, ...]", room: int,
+) -> "tuple[list[TaskView], list[TaskView]]":
+    """Split the checklist into the rows that fit and the rows folded away."""
+    if len(tasks) <= room:
+        return list(tasks), []
+    # The summary line that names the fold costs a row of its own.
+    folded = set(_fold_order(tasks)[: len(tasks) - max(0, room - 1)])
+    return (
+        [t for i, t in enumerate(tasks) if i not in folded],
+        [t for i, t in enumerate(tasks) if i in folded],
+    )
+
+
+def _folded_label(folded: "list[TaskView]") -> str:
+    done = sum(1 for t in folded if t.status in _SPENT)
+    queued = len(folded) - done
+    parts = [f"{n} {name}" for n, name in ((done, "done"), (queued, "queued")) if n]
+    return " · ".join(parts) + " not shown"
+
 
 def _clock(seconds: float) -> str:
     total = max(0, int(seconds))
@@ -51,6 +96,7 @@ class CascadeRunPanel(Static):
     CascadeRunPanel {{
         display: none;
         height: auto;
+        max-height: 40%;
         width: 100%;
         background: {PALETTE.bg};
     }}
@@ -80,12 +126,17 @@ class CascadeRunPanel(Static):
                 self._timer = self.set_interval(1.0, self.refresh)
             except Exception:
                 self._timer = None
-        self.refresh()
+        # A new run replaces the whole content, so the box is re-measured.
+        self.refresh(layout=True)
 
     def update_from(self, events) -> None:
         """Re-fold the run's events. The panel holds no state of its own."""
         self._view = fold(events)
-        self.refresh()
+        # The panel is height:auto, and Textual measures that height only on
+        # layout. A repaint discards the old measurement but never retakes it,
+        # so without layout=True the box stays the size start() gave it and
+        # every row added since is cut off below it.
+        self.refresh(layout=True)
 
     def stop(self) -> None:
         """Vanish. Nothing in scrollback may look like it is still running."""
@@ -116,6 +167,14 @@ class CascadeRunPanel(Static):
             return f"needs {needs}", PALETTE.ghost
         return "queued", PALETTE.ghost
 
+    def _row_budget(self) -> int:
+        """How many rendered rows the dock may occupy on this terminal."""
+        try:
+            available = self.screen.size.height
+        except Exception:
+            available = 24
+        return max(_MIN_ROWS, int(available * _DOCK_SHARE))
+
     def render(self) -> Text:
         width = max(20, self.size.width or 100)
         elapsed = _clock(time.monotonic() - self._started_at)
@@ -137,6 +196,9 @@ class CascadeRunPanel(Static):
                 style=PALETTE.warn,
             )
         tail = f" {elapsed}"
+        # A header wider than the box wraps, and a wrapped header makes the
+        # measured height disagree with the rows the panel thinks it drew.
+        head.truncate(max(1, width - len(tail) - 1))
         rule_width = max(1, width - len(head.plain) - len(tail))
         header = head + section_rule("", rule_width)
         header.append(tail, style=PALETTE.text_dim)
@@ -154,7 +216,16 @@ class CascadeRunPanel(Static):
                 (self._view.phase_detail, max(0, width - 18), PALETTE.text_dim, "left"),
             ], fill=width))
 
-        for task in self._view.tasks:
+        # Split what is left of the budget between the checklist and the tails.
+        # Neither may starve the other: the checklist says what the run is, the
+        # tails say it is still alive.
+        remaining = max(1, self._row_budget() - len(rows))
+        wanted = [t for t in self._view.running if t.action][:_MAX_TAILS]
+        tail_block = 1 + len(wanted) if wanted else 0
+        tail_room = min(tail_block, remaining // 2)
+        tasks, folded = _fit_tasks(self._view.tasks, remaining - tail_room)
+
+        for task in tasks:
             trailer, trailer_style = self._trailer(task, numbers)
             label_width = max(12, width - 34)
             rows.append(fields([
@@ -170,7 +241,14 @@ class CascadeRunPanel(Static):
                 (trailer, max(0, width - 7 - label_width), trailer_style, "right"),
             ], fill=width))
 
-        tails = [t for t in self._view.running if t.action][:_MAX_TAILS]
+        if folded:
+            rows.append(fields([
+                ("…", 3, PALETTE.faint, "right"),
+                ("", 1, None, "left"),
+                (_folded_label(folded), max(0, width - 4), PALETTE.ghost, "left"),
+            ], fill=width))
+
+        tails = wanted[: max(0, tail_room - 1)]
         if tails:
             rows.append(section_rule("", width))
             for task in tails:
