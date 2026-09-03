@@ -68,10 +68,14 @@ ChatHistory {
     background: $bg;
 }
 
+/* A fenced block already sits between the one spined blank row above it and
+   the one below; its own vertical margin added a second, and a margin falls
+   outside the spine, so the rule broke either side of every code panel
+   (Bringhurst pp.37-38: intervals returning on beat and in phase). */
 .code-block, .diff-block {
     height: auto;
     width: 100%;
-    margin: 1 0;
+    margin: 0;
 }
 
 InputFrame {

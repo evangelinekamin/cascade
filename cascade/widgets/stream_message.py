@@ -17,8 +17,10 @@ from .message import (
     GutterLabel,
     GutterSeparator,
     MessageMargin,
+    apply_measure,
     render_content,
     render_md_line,
+    split_tables,
 )
 from .code_block import CodeBlock
 from ..ui.grid import fit
@@ -40,11 +42,16 @@ class StreamMessage(Widget):
         msg.finish()
     """
 
+    # The blank row that closes a turn lives on the INNER body column, inside
+    # the spine, so the rule runs through it unbroken. An outer bottom padding
+    # sat outside GutterSeparator, which is what made assistant -> user two
+    # rows -- one of them a bare break in the spine -- against user ->
+    # assistant's one (Bringhurst pp.37-38: intervals returning on beat).
     DEFAULT_CSS = """
     StreamMessage {
         height: auto;
         width: 100%;
-        padding: 0 0 1 0;
+        padding: 0;
         layout: horizontal;
     }
 
@@ -58,10 +65,18 @@ class StreamMessage(Widget):
     """
 
     def __init__(
-        self, provider: str, *, started_at: float | None = None, **kwargs
+        self,
+        provider: str,
+        *,
+        model: str = "",
+        started_at: float | None = None,
+        **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self._provider = provider
+        # The gutter names the model that spoke. A caller that only knows the
+        # lane at mount time hands the model over later, through set_metadata.
+        self._model = model
         self._state = _StreamState.PROSE
         self._line_buf = ""
         self._code_buf = ""
@@ -92,6 +107,12 @@ class StreamMessage(Widget):
         # the tool rows -- hands the original's start time on, so the receipt
         # times the turn rather than the widget that happens to display it.
         self._started_at = time.monotonic() if started_at is None else started_at
+        # The wall clock the turn began on, so an answer row carries the same
+        # clock a prompt row does rather than looking bare beside it. Derived
+        # from the monotonic start so a widget that inherits an earlier turn's
+        # start time -- the tool loop re-renders its answer below the tool rows
+        # -- reports when the turn began, not when it was re-mounted.
+        self._clock = time.time() - (time.monotonic() - self._started_at)
 
     @property
     def started_at(self) -> float:
@@ -99,7 +120,7 @@ class StreamMessage(Widget):
         return self._started_at
 
     def compose(self) -> ComposeResult:
-        yield GutterLabel(self._provider)
+        yield GutterLabel(self._provider, model=self._model)
         yield GutterSeparator(self._provider)
         with Vertical(classes="stream-body"):
             self._prose_widget = _ProseBody("")
@@ -134,11 +155,7 @@ class StreamMessage(Widget):
         # finish() ran before any prose body was mounted, so its block-aware
         # finalize found nothing to format. Replay it now that they exist.
         if self._finished:
-            try:
-                for body in self.query(_ProseBody):
-                    body.finalize()
-            except Exception:
-                pass
+            self._seal_bodies()
             self._refresh_layout()
         # set_metadata ran before the margin existed; hand it the receipt now.
         if self._pending_metadata is not None:
@@ -206,7 +223,16 @@ class StreamMessage(Widget):
             "tokens": tokens,
             "wall_time": f"{elapsed:.1f}s",
             "route": route,
+            "timestamp": time.strftime("%H:%M", time.localtime(self._clock)),
         }
+        # The receipt is also where the model's identity arrives, so the
+        # gutter stops naming the lane and names the speaker instead.
+        if model:
+            self._model = model
+            try:
+                self.query_one(GutterLabel).set_model(model)
+            except Exception:
+                pass
         margin = self._resolve_margin()
         if margin is None:
             self._pending_metadata = values
@@ -250,15 +276,60 @@ class StreamMessage(Widget):
             self._line_buf = ""
             self._refresh_prose()
 
-        # Re-render every prose segment block-aware so streamed markdown
-        # tables/blockquotes format properly now that the message is done.
-        try:
-            for body in self.query(_ProseBody):
-                body.finalize()
-        except Exception:
-            pass
+        self._seal_bodies()
         self._refresh_layout()
         self._finished = True
+
+    def _seal_bodies(self) -> None:
+        """Give every finished segment its final shape.
+
+        Three things, once, at the end of a turn: re-render each segment
+        block-aware (streaming renders line by line for responsiveness, so a
+        table is still pipe soup until now), lift any table into a widget of
+        its own so it keeps the full column while its prose keeps the measure,
+        and drop a segment that never received a line.
+        """
+        try:
+            bodies = list(self.query(_ProseBody))
+        except Exception:
+            return
+        for body in bodies:
+            if body.is_empty:
+                self._drop(body)
+                continue
+            runs = split_tables(body.raw_lines)
+            if not any(is_table for is_table, _ in runs):
+                body.finalize()
+                continue
+            self._split_out_tables(body, runs)
+
+    def _split_out_tables(self, body: "_ProseBody", runs: list) -> None:
+        """Replace *body* in place with its prose and table segments."""
+        replacements: list[Static] = []
+        for is_table, lines in runs:
+            if is_table:
+                replacements.append(_TableBody(lines))
+                continue
+            segment = _ProseBody()
+            segment.append_lines(lines)
+            segment.finalize()
+            replacements.append(segment)
+        try:
+            body.parent.mount_all(replacements, after=body)
+        except Exception:
+            return
+        self._drop(body)
+        prose = [w for w in replacements if isinstance(w, _ProseBody)]
+        if self._prose_widget is body:
+            self._prose_widget = prose[-1] if prose else None
+
+    def _drop(self, body: "_ProseBody") -> None:
+        if self._prose_widget is body:
+            self._prose_widget = None
+        try:
+            body.remove()
+        except Exception:
+            pass
 
     def _process_char(self, ch: str) -> None:
         if self._state == _StreamState.PROSE:
@@ -361,6 +432,11 @@ class _ProseBody(Static):
         self._frozen_line_count = 0
         self._raw_lines: list[str] = []
         self._finalized = False
+        # The measure is set inline rather than in DEFAULT_CSS, so it is the
+        # widget's own value and nothing can silently reinstate it. This body
+        # holds prose only: a table is split out into a _TableBody, which is
+        # how one answer can carry both widths.
+        apply_measure(self, False)
         if content:
             self.append_lines(content.split("\n"))
 
@@ -407,6 +483,22 @@ class _ProseBody(Static):
         self._partial = partial
         self.refresh(layout=True)
 
+    @property
+    def raw_lines(self) -> list[str]:
+        """The source lines this segment rendered, in order."""
+        return list(self._raw_lines)
+
+    @property
+    def is_empty(self) -> bool:
+        """Whether this segment ever received a line.
+
+        A fence closes by opening a fresh prose body; when the answer ends
+        there, that body renders an empty Text -- one row of nothing, which
+        put a second blank row between a code-terminated turn and the next
+        prompt. An empty segment is dropped rather than displayed.
+        """
+        return not self._raw_lines and not self._partial
+
     def render(self) -> Text:
         if self._frozen_line_count == 0 and not self._partial:
             return Text("")
@@ -417,3 +509,28 @@ class _ProseBody(Static):
             out.append("\n")
         out.append_text(render_md_line(self._partial))
         return out
+
+
+class _TableBody(Static):
+    """A markdown table, kept at the full ledger column.
+
+    In a paragraph, width past the measure is only fatigue; in a table it is
+    data -- columns line up by comparison (Tufte pp.178-183), and a table
+    wrapped mid-row splits its rule and its numbers across two lines, which
+    destroys the very alignment it exists for. So a table leaves the prose
+    body and gets a widget of its own, exactly as a fenced code block does.
+    """
+
+    DEFAULT_CSS = """
+    _TableBody {
+        width: 1fr;
+        height: auto;
+    }
+    """
+
+    def __init__(self, lines: list[str], **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._lines = list(lines)
+
+    def render(self) -> Text:
+        return render_content("\n".join(self._lines))

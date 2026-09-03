@@ -79,7 +79,7 @@ from cascade.widgets.odometer import OdometerCounter
 from cascade.widgets.status_bar import StatusBar
 from cascade.widgets.cascade_panel import CascadeRunPanel
 from cascade.widgets.run_panel import RunPanel
-from cascade.widgets.stream_message import StreamMessage, _ProseBody
+from cascade.widgets.stream_message import StreamMessage, _ProseBody, _TableBody
 from cascade.widgets.tool_call import (
     ToolActivityLog,
     ToolCallWidget,
@@ -167,6 +167,9 @@ WIDGET_FACTORY: dict[str, Callable[[], Widget]] = {
     "WelcomeHeader": lambda: WelcomeHeader(active_provider="gemini", providers={}, version="0.3.0"),
     "WriteBlock": lambda: WriteBlock("package.json", '{"name": "x"}\n' * 20, language="json"),
     "_ProseBody": lambda: _ProseBody("prose line one\nprose line two"),
+    "_TableBody": lambda: _TableBody(
+        ["| model | tokens |", "| --- | --- |", "| kimi-k3 | 1200 |"],
+    ),
     "_ToolBody": lambda: _ToolBody("read_file", {"path": "a.py"}, "file contents here"),
     "_ToolGutter": lambda: _ToolGutter(),
     "_ToolOverflow": lambda: _ToolOverflow(3),

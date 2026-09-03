@@ -19,8 +19,82 @@ from textual.widget import Widget
 from textual.app import ComposeResult
 from textual.widgets import Static
 
-from ..theme import PALETTE, get_provider_tint
+from ..models import display_name
+from ..theme import PALETTE, family_tint, get_provider_tint
 from ..ui.grid import GUTTER, fit
+
+
+# ---------------------------------------------------------------------------
+# The measure
+# ---------------------------------------------------------------------------
+
+# Bringhurst, Elements of Typographic Style pp.26-27: 45-75 characters is a
+# satisfactory measure, 66 is ideal, and past 80 continuous reading breaks
+# down. A cell is a character in a monospace grid, so the rule applies to the
+# ledger directly: prose stops here however many surplus cells the terminal
+# offers. Code panels, diffs and tables keep the whole column, because there
+# width is data rather than fatigue.
+MEASURE = 84
+
+
+def holds_table(lines: list[str]) -> bool:
+    """Whether *lines* contain a `|` row immediately followed by a separator."""
+    return any(
+        i and _TABLE_SEP.match(line) and "|" in lines[i - 1]
+        for i, line in enumerate(lines)
+    )
+
+
+def table_end(lines: list[str], start: int) -> int:
+    """Index just past the table beginning at *start*, or *start* if none.
+
+    One reading of where a table begins and ends, shared by the renderer and
+    by the splitter that gives a table its own full-width widget -- two scans
+    that disagreed would render a block at one width and measure it at
+    another.
+    """
+    if (
+        "|" not in lines[start]
+        or start + 1 >= len(lines)
+        or not _TABLE_SEP.match(lines[start + 1])
+    ):
+        return start
+    end = start + 2
+    while end < len(lines) and "|" in lines[end] and lines[end].strip():
+        end += 1
+    return end
+
+
+def split_tables(lines: list[str]) -> list[tuple[bool, list[str]]]:
+    """Split *lines* into runs, flagging each as table or prose.
+
+    A table is a block whose width is data, so it belongs in a widget of its
+    own -- exactly as a fenced code block already does. Splitting is what lets
+    one answer hold prose at the measure AND a table at the full column; a
+    single widget can only be one width.
+    """
+    runs: list[tuple[bool, list[str]]] = []
+    prose: list[str] = []
+    i = 0
+    while i < len(lines):
+        end = table_end(lines, i)
+        if end == i:
+            prose.append(lines[i])
+            i += 1
+            continue
+        if prose:
+            runs.append((False, prose))
+            prose = []
+        runs.append((True, lines[i:end]))
+        i = end
+    if prose:
+        runs.append((False, prose))
+    return runs
+
+
+def apply_measure(widget, wide: bool) -> None:
+    """Cap a prose widget at the measure; leave a wide block the full column."""
+    widget.styles.max_width = None if wide else MEASURE
 
 
 # ---------------------------------------------------------------------------
@@ -112,7 +186,13 @@ def _inline_format(text: str) -> Text:
         if start > pos:
             result.append(text[pos:start], style=PALETTE.text)
         if kind == "code":
-            result.append(f" {content} ", style=f"on {PALETTE.surface} {PALETTE.bright}")
+            # The old ` code ` padding read as erratic double word spacing and
+            # stranded following commas a cell from their word (Bringhurst
+            # pp.26-27 on even spacing; Hochuli pp.15-17). The surface tint it
+            # sat on measures 1.08:1 against the background -- invisible -- so
+            # the brightest ink is left to carry the distinction alone
+            # (Tufte pp.174-176, the smallest effective difference).
+            result.append(content, style=PALETTE.bright)
         elif kind == "bold":
             result.append(content, style=f"bold {PALETTE.bright}")
         elif kind == "italic":
@@ -158,15 +238,11 @@ def render_content(content: str) -> Text:
     while i < len(lines):
         line = lines[i]
         # Table: a `|` row immediately followed by a separator row.
-        if "|" in line and i + 1 < len(lines) and _TABLE_SEP.match(lines[i + 1]):
-            block = [line, lines[i + 1]]
-            j = i + 2
-            while j < len(lines) and "|" in lines[j] and lines[j].strip():
-                block.append(lines[j])
-                j += 1
+        j = table_end(lines, i)
+        if j > i:
             if not first:
                 result.append("\n")
-            result.append_text(_render_table(block))
+            result.append_text(_render_table(lines[i:j]))
             first = False
             i = j
             continue
@@ -178,6 +254,12 @@ def render_content(content: str) -> Text:
             result.append_text(_render_md_line(line))
         first = False
         i += 1
+        # Bringhurst pp.39-40: a head binds to the text it introduces. Models
+        # write a blank line on both sides of a heading; the one below is
+        # dropped so the head sits with its paragraph instead of floating
+        # between two equal gaps.
+        if _HEADER.match(line) and i < len(lines) and not lines[i].strip():
+            i += 1
 
     # Store in cache with LRU eviction
     _md_cache[key] = result.copy()
@@ -222,12 +304,28 @@ def _render_table(rows: list[str]) -> Text:
             w = max(w, cell_len(_inline_format(_cell(r, c)).plain))
         widths.append(min(w, 40))
 
+    # Hochuli, Detail in Typography pp.19-22: quantities are read by comparing
+    # their digits, which only line up when the column is set flush right. A
+    # column counts as numeric when every value in it is a quantity.
+    numeric = [
+        bool(body)
+        and any(_cell(r, c).strip() for r in body)
+        and all(
+            _is_quantity(_cell(r, c))
+            for r in body
+            if _cell(r, c).strip()
+        )
+        for c in range(ncol)
+    ]
+
     out = Text()
     # Header
     for c in range(ncol):
         if c:
             out.append("  ")
-        out.append_text(_pad_inline(_cell(header, c), widths[c], bold=True))
+        out.append_text(
+            _pad_inline(_cell(header, c), widths[c], bold=True, right=numeric[c]),
+        )
     out.append("\n")
     # Rule
     out.append("  ".join("─" * widths[c] for c in range(ncol)), style=PALETTE.text_dim)
@@ -237,19 +335,43 @@ def _render_table(rows: list[str]) -> Text:
         for c in range(ncol):
             if c:
                 out.append("  ")
-            out.append_text(_pad_inline(_cell(r, c), widths[c]))
+            out.append_text(_pad_inline(_cell(r, c), widths[c], right=numeric[c]))
     return out
 
 
-def _pad_inline(cell: str, width: int, bold: bool = False) -> Text:
-    """Inline-format a cell and right-pad to *width* display columns."""
+def _is_quantity(cell: str) -> bool:
+    """Whether a table cell reads as a number rather than a word."""
+    text = cell.strip().strip("*`").replace(",", "").replace("_", "")
+    text = text.lstrip("$€£").rstrip("%kKMGB")
+    if not text:
+        return False
+    try:
+        float(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _pad_inline(
+    cell: str, width: int, bold: bool = False, right: bool = False,
+) -> Text:
+    """Inline-format a cell and pad it to *width* display columns.
+
+    Text is set flush left; a numeric column is set flush right so its digits
+    align (Hochuli pp.19-22).
+    """
     t = _inline_format(cell)
     if bold:
         t.stylize(f"bold {PALETTE.bright}")
     pad = width - cell_len(t.plain)
-    if pad > 0:
+    if pad <= 0:
+        return t
+    if not right:
         t.append(" " * pad)
-    return t
+        return t
+    padded = Text(" " * pad)
+    padded.append_text(t)
+    return padded
 
 
 def _render_blockquote(line: str) -> Text:
@@ -361,9 +483,16 @@ class ChatHistory(VerticalScroll):
             # Only MessageWidget carries recoverable role/content; other rows
             # (tool output, diffs) are transient and dropped.
             if isinstance(widget, MessageWidget):
-                self._overflow.append(
-                    (getattr(widget, "_role", ""), getattr(widget, "_content", "")),
-                )
+                # Role and content alone re-mounted an anonymous, undated row:
+                # the same message came back naming its lane instead of its
+                # model, and with no clock. What is recovered is what was
+                # shown.
+                self._overflow.append((
+                    getattr(widget, "_role", ""),
+                    getattr(widget, "_content", ""),
+                    getattr(widget, "_model", ""),
+                    getattr(widget, "_timestamp", ""),
+                ))
             await widget.remove()
 
         # Show/update the overflow indicator only when messages were trimmed
@@ -399,7 +528,10 @@ class ChatHistory(VerticalScroll):
         page = self._overflow[-self._RESTORE_PAGE:]
         del self._overflow[-len(page):]
 
-        widgets = [MessageWidget(role, content) for role, content in page]
+        widgets = [
+            MessageWidget(role, content, model=model, timestamp=timestamp)
+            for role, content, model, timestamp in page
+        ]
         anchor = self._overflow_indicator
         if anchor is not None:
             await self.mount_all(widgets, after=anchor)
@@ -480,12 +612,19 @@ class MessageWidget(Widget):
         self._model = model
         self._wall_time = wall_time
         self._route = route
-        self._timestamp = timestamp or (time.strftime("%H:%M") if role == "you" else "")
+        # Both halves of an exchange get the same treatment: a clock on the
+        # prompt and none on the answer made one row look annotated and the
+        # other bare. But the clock is a RECORDED fact -- a row restored from
+        # a session last week was being stamped with the resume moment's wall
+        # time, which is a fabricated datum in the margin (Tufte pp.53-54: the
+        # graphic must not lie about what it depicts). A caller that knows the
+        # time passes it; where none is known the margin stays silent.
+        self._timestamp = timestamp
         if role == "you":
             self.add_class("user-message")
 
     def compose(self) -> ComposeResult:
-        yield GutterLabel(self._role)
+        yield GutterLabel(self._role, model=self._model)
         yield GutterSeparator(self._role)
         yield MessageBody(self._content, role=self._role)
         yield MessageMargin(
@@ -515,7 +654,15 @@ class MessageWidget(Widget):
 
 
 class GutterLabel(Static):
-    """Fixed-width right-aligned label: provider name in accent / 'you' in dim."""
+    """Fixed-width right-aligned label naming who is speaking.
+
+    The speaker is the MODEL, not the billing lane it arrived through
+    (Kholmatova, Design Systems pp.38-40: an object with no proper name is not
+    recognized, and "openrout…" is a clipped lane rather than a name). Where a
+    model is known the label is its display name, tinted by family; where one
+    is not -- a message restored from history, a system notice -- it falls back
+    to the provider, which is the only fact that row carries.
+    """
 
     DEFAULT_CSS = """
     GutterLabel {
@@ -528,9 +675,17 @@ class GutterLabel(Static):
     }
     """
 
-    def __init__(self, role: str, **kwargs) -> None:
+    def __init__(self, role: str, model: str = "", **kwargs) -> None:
         super().__init__(**kwargs)
         self._role = role
+        self._model = model
+
+    def set_model(self, model: str) -> None:
+        """Name the row once the model that answered it is known."""
+        if model == self._model:
+            return
+        self._model = model
+        self.refresh()
 
     def render(self) -> Text:
         # Pad to the width the grid actually gave this label, not the nine-cell
@@ -541,6 +696,13 @@ class GutterLabel(Static):
             return Text(f"{'you':>{width}}", style=PALETTE.accent)
         if self._role == "system":
             return Text(f"{'sys':>{width}}", style=PALETTE.text_dim)
+        # Ask the naming grammar for a name that fits the width this label
+        # actually has. A format spec pads but never truncates, so a nine-cell
+        # name in a seven-cell gutter wrapped onto a second line and put the
+        # whole row off the ledger's rhythm.
+        name = display_name(self._model, width)
+        if name:
+            return Text(f"{name:>{width}}", style=family_tint(self._model))
         # Clip from the END, not the start: `[-9:]` on "openrouter" rendered
         # the gutter as "penrouter", which reads as a typo rather than a name.
         label = self._role if len(self._role) <= width else self._role[:width - 1] + "…"
@@ -562,10 +724,15 @@ class MessageBody(Static):
         super().__init__(**kwargs)
         self._content = content
         self._role = role
+        apply_measure(self, holds_table(content.split("\n")))
 
     def render(self) -> Text:
         if self._role == "you":
-            rendered = Text(self._content, style=PALETTE.bright)
+            # The prompt already carries an accent gutter label and a clock;
+            # setting it in the brightest ink as well spends three signals on
+            # one distinction and makes the question outshine the answer
+            # (Universal Principles of Design, Highlighting pp.77-78).
+            rendered = Text(self._content, style=PALETTE.text)
         else:
             rendered = render_content(self._content)
         # The final blank ledger row belongs to the message block, allowing the
@@ -583,7 +750,7 @@ class MessageMargin(Static):
         min-width: 0;
         height: auto;
         text-align: right;
-        color: {PALETTE.faint};
+        color: {PALETTE.muted};
     }}
     """
 
@@ -630,7 +797,7 @@ class MessageMargin(Static):
             self.refresh(layout=True)
 
     def render(self) -> Text:
-        return Text("\n".join(self._values), style=PALETTE.faint, justify="right")
+        return Text("\n".join(self._values), style=PALETTE.muted, justify="right")
 
 
 class ThinkingIndicator(Static):

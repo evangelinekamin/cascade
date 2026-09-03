@@ -12,10 +12,16 @@ import re
 import pytest
 from textual.app import App, ComposeResult
 
-from cascade.widgets.message import ChatHistory, MessageMargin
+from cascade.models import display_name
+from cascade.widgets.message import ChatHistory, GutterLabel, MessageMargin
 from cascade.widgets.stream_message import StreamMessage
 
 WALL_TIME = re.compile(r"^\d+\.\ds$")
+CLOCK = re.compile(r"^\d{2}:\d{2}$")
+
+# The model named itself in the receipt until the gutter took over naming the
+# speaker; the margin now opens with the turn's clock, matching a prompt row.
+MODEL = "claude-opus-4-8"
 
 
 class _Harness(App):
@@ -32,9 +38,12 @@ def _margin_lines(message: StreamMessage) -> list[str]:
     return message.query_one(MessageMargin).render().plain.split("\n")
 
 
-def _assert_receipt(lines: list[str]) -> None:
-    assert lines[:2] == ["claude-opus-4-8", "1.2k out"], lines
+def _assert_receipt(message: StreamMessage) -> None:
+    lines = _margin_lines(message)
+    assert CLOCK.match(lines[0]) and lines[1] == "1.2k out", lines
     assert len(lines) == 4 and WALL_TIME.match(lines[2]) and lines[3] == "direct", lines
+    gutter = message.query_one(GutterLabel).render().plain.strip()
+    assert gutter == display_name(MODEL), gutter
 
 
 @pytest.mark.asyncio
@@ -47,13 +56,13 @@ async def test_metadata_set_before_compose_reaches_the_margin():
         message = StreamMessage("claude")
         chat.mount(message)
         message.feed("The answer.\n")
-        message.set_metadata(model="claude-opus-4-8", tokens=1234, route="direct")
+        message.set_metadata(model=MODEL, tokens=1234, route="direct")
         message.finish()
         await pilot.pause()
 
-        _assert_receipt(_margin_lines(message))
+        _assert_receipt(message)
         text = _rendered_text(app)
-        assert "claude-opus-4-8" in text and "1.2k out" in text
+        assert display_name(MODEL) in text and "1.2k out" in text
 
 
 @pytest.mark.asyncio
@@ -68,8 +77,8 @@ async def test_metadata_set_after_compose_still_reaches_the_margin():
         await pilot.pause()  # let compose create the margin first
 
         message.feed("The answer.\n")
-        message.set_metadata(model="claude-opus-4-8", tokens=1234, route="direct")
+        message.set_metadata(model=MODEL, tokens=1234, route="direct")
         message.finish()
         await pilot.pause()
 
-        _assert_receipt(_margin_lines(message))
+        _assert_receipt(message)
