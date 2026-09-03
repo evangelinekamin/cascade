@@ -19,7 +19,11 @@ class CodeBlock(Static):
     CodeBlock {
         height: auto;
         width: 100%;
-        margin: 1 0;
+        /* No vertical margin: the model already emits a blank line either
+           side of a fence, so a margin here bought a second empty row above
+           and below every block. The block's first and last rows are ledger
+           rows and space themselves. */
+        margin: 0;
     }
     """
 

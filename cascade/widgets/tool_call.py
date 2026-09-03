@@ -224,7 +224,21 @@ class _ToolBody(Static):
 # change is never hidden and an error is never buried.
 # ---------------------------------------------------------------------------
 
-# Arg keys ordered by how well they identify a call, most salient first.
+# Which argument identifies a call depends on the verb, so the order is per
+# verb rather than global. One global order put "path" ahead of "pattern", so
+# every grep row named the haystack and dropped the needle -- the row said
+# "grep cascade 3 hits" when what the reader needs to recognize the call is
+# what was searched for (Universal Principles, Recognition over Recall p.17).
+_ARG_KEYS_BY_VERB: dict[str, tuple[str, ...]] = {
+    "grep": ("pattern", "query", "regex", "path", "file_path"),
+    # A glob has the same shape as a grep: the pattern is the needle and the
+    # path is only where it was looked for.
+    "glob": ("pattern", "query", "path", "file_path"),
+    "fetch": ("url", "query", "path"),
+    "bash": ("command", "cmd", "script"),
+}
+
+# The fallback for verbs whose subject is a file, and for unknown tools.
 _ARG_KEYS = ("path", "file_path", "command", "cmd", "pattern", "query", "url")
 
 # Trailing widgets that are not settled content, skipped when deciding whether
@@ -243,11 +257,11 @@ def _clip(text: str, limit: int) -> str:
     return text[: limit - 1] + "…" if limit > 1 else "…"
 
 
-def _key_arg(tool_input: dict) -> str:
-    """The single most identifying argument of a call (path, command, ...)."""
+def _key_arg(tool_input: dict, verb: str = "") -> str:
+    """The single most identifying argument of a call, given its verb."""
     if not isinstance(tool_input, dict):
         return ""
-    for key in _ARG_KEYS:
+    for key in _ARG_KEYS_BY_VERB.get(verb, _ARG_KEYS):
         value = tool_input.get(key)
         if isinstance(value, str) and value:
             return _clip(value, 56)
@@ -289,7 +303,7 @@ class _ToolActivityRow(Static):
         grid = fit(width)
         failed = _is_failure(self._tool_output)
         verb = _display_verb(self._tool_name)
-        target = _key_arg(self._tool_input)
+        target = _key_arg(self._tool_input, verb)
         result = _result_summary(verb, self._tool_input, self._tool_output, failed)
         duration = _duration(self._tool_input)
 
@@ -307,7 +321,9 @@ class _ToolActivityRow(Static):
              PALETTE.bright if verb in {"edit", "write"} else PALETTE.text, "left"),
             (_clip(result, result_w - 1), result_w,
              PALETTE.err if failed else _result_style(result), "left"),
-            (duration, duration_w, PALETTE.text_dim, "left"),
+            # Right-aligned: a column of numerals is only comparable when
+            # the digits line up on their last place (Hochuli pp.19-22).
+            (duration, duration_w, PALETTE.text_dim, "right"),
         ], fill=grid.prose)
         count = self._owner.count if self._owner is not None else 1
         row = ledger_row(
@@ -317,7 +333,7 @@ class _ToolActivityRow(Static):
                 if self._index == 0 else ""
             ),
             prose=prose,
-            who_style=PALETTE.faint,
+            who_style=PALETTE.muted,
         )
         if failed:
             row.append("\n")
@@ -501,11 +517,12 @@ class _ToolOverflow(Static):
         self.refresh()
 
     def render(self) -> Text:
-        return ledger_row(
-            max(1, self.size.width or 140),
-            prose=f"┄ {self._count} more",
-            prose_style=PALETTE.ghost,
-        )
+        # The leader is ink and the count is data: they are not the same tier.
+        # Built span-by-span: a base style would tint the whole row ghost.
+        prose = Text()
+        prose.append("┄ ", style=PALETTE.ghost)
+        prose.append(f"{self._count} more", style=PALETTE.muted)
+        return ledger_row(max(1, self.size.width or 140), prose=prose)
 
 
 def _trailing_log(chat: Widget) -> ToolActivityLog | None:

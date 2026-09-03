@@ -343,7 +343,7 @@ def test_a_finished_turn_credits_its_rounds_to_the_session(rounds):
         set_thinking=lambda *a, **k: None,
         add_message=lambda *a, **k: None,
         update_tokens=lambda *a, **k: None,
-        update_rounds=lambda provider, n: credited.append((provider, n)),
+        update_rounds=lambda provider, n, model="": credited.append((provider, n)),
         provider_tokens={},
     )
     screen = SimpleNamespace(
@@ -352,6 +352,8 @@ def test_a_finished_turn_credits_its_rounds_to_the_session(rounds):
         _set_input_locked=lambda locked: None,
         _refresh_context_display=lambda: None,
         query_one=MagicMock(side_effect=Exception("no widget in unit test")),
+        _effective_provider=lambda provider: (provider, f"{provider}-model"),
+        _current_model=lambda provider="": f"{provider}-model",
         app=SimpleNamespace(state=state, record_message=lambda *a, **k: None),
     )
 

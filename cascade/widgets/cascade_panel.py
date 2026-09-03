@@ -157,15 +157,15 @@ class CascadeRunPanel(Static):
             retry = f"retry {task.retries} · " if task.retries else ""
             return f"{retry}running{model}", PALETTE.text_dim
         if task.status is TaskStatus.SUCCEEDED:
-            return f"({task.seconds:.0f}s)", PALETTE.faint
+            return f"({task.seconds:.0f}s)", PALETTE.muted
         if task.status is TaskStatus.FAILED:
             return task.reason[:40] or "failed", PALETTE.warn
         if task.status is TaskStatus.SKIPPED:
-            return "skipped", PALETTE.ghost
+            return "skipped", PALETTE.muted
         if task.depends_on:
             needs = ", ".join(str(numbers.get(d, d)) for d in task.depends_on)
-            return f"needs {needs}", PALETTE.ghost
-        return "queued", PALETTE.ghost
+            return f"needs {needs}", PALETTE.muted
+        return "queued", PALETTE.muted
 
     def _row_budget(self) -> int:
         """How many rendered rows the dock may occupy on this terminal."""
@@ -231,7 +231,7 @@ class CascadeRunPanel(Static):
             rows.append(fields([
                 (task.glyph, 3, _STATUS_STYLE.get(task.status, PALETTE.ghost), "right"),
                 ("", 1, None, "left"),
-                (f"{numbers[task.task_id]}.", 3, PALETTE.faint, "left"),
+                (f"{numbers[task.task_id]}.", 3, PALETTE.muted, "left"),
                 (
                     task.description,
                     label_width,
@@ -253,7 +253,7 @@ class CascadeRunPanel(Static):
             rows.append(section_rule("", width))
             for task in tails:
                 rows.append(fields([
-                    (str(numbers[task.task_id]), 3, PALETTE.faint, "right"),
+                    (str(numbers[task.task_id]), 3, PALETTE.muted, "right"),
                     ("", 1, None, "left"),
                     (task.action, max(0, width - 4), PALETTE.text_dim, "left"),
                 ], fill=width))

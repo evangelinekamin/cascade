@@ -158,7 +158,9 @@ class RunPanel(Static):
         lane = fields([
             ("", 4, None, "left"),
             (self._workflow, 8, PALETTE.bright, "left"),
-            (self._run_id, 6, PALETTE.faint, "left"),
+            # The run id is how a row is named in the ledger later, so it is
+            # data and stays at the readable floor rather than in hint ink.
+            (self._run_id, 6, PALETTE.muted, "left"),
             (_lane_description(self._workflow), 46, PALETTE.text_dim, "left"),
             (self._model or self._provider, 24, PALETTE.text_dim, "left"),
             (self._escalation, max(0, width - 88), PALETTE.warn, "right"),

@@ -300,18 +300,21 @@ class ProviderGhostTable(Static):
                 + ([] if configured else ["not configured"])
                 + mode_labels.get(name, [])
             )
-            base = PALETTE.bright if active else PALETTE.text if configured else PALETTE.faint
+            # An unconfigured lane is quieter than a live one but it is still
+            # a row of data the reader has to read -- so it bottoms out at the
+            # quietest readable tier, not at the 3.0:1 hint tier.
+            base = PALETTE.bright if active else PALETTE.text if configured else PALETTE.muted
             tint = get_provider_tint(name) if configured else PALETTE.ghost
             row = fields([
                 ("", min(2, width), None, "left"),
                 ("▌", min(2, max(0, width - 2)), tint, "left"),
                 (name, min(12, max(0, width - 4)), base, "left"),
                 (model, min(32, max(0, width - 16)), base, "left"),
-                (auth, min(14, max(0, width - 48)), PALETTE.text_dim if configured else PALETTE.faint, "left"),
+                (auth, min(14, max(0, width - 48)), PALETTE.text_dim if configured else PALETTE.muted, "left"),
                 # Trailing spaces: a right-aligned value would otherwise end
                 # flush against the state column and read as one word.
-                (f"{latency}  ", min(10, max(0, width - 62)), PALETTE.text_dim if configured else PALETTE.faint, "right"),
-                (state, max(0, width - 72), PALETTE.accent if active else PALETTE.text_dim if configured else PALETTE.faint, "left"),
+                (f"{latency}  ", min(10, max(0, width - 62)), PALETTE.text_dim if configured else PALETTE.muted, "right"),
+                (state, max(0, width - 72), PALETTE.accent if active else PALETTE.text_dim if configured else PALETTE.muted, "left"),
             ], fill=width)
             if active:
                 row.stylize(f"on {PALETTE.surface}")

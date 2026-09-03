@@ -45,7 +45,9 @@ class DiffBlock(Static):
     DiffBlock {
         height: auto;
         width: 100%;
-        margin: 1 0;
+        /* See CodeBlock: the surrounding blank rows already exist in the
+           prose, so the block spaces itself with its own header row. */
+        margin: 0;
     }
     """
 
@@ -83,15 +85,21 @@ class DiffBlock(Static):
         for line_no, op, source in _fold_context(self._diff_lines):
             out.append("\n")
             if op == "fold":
+                # The leader is non-text ink and stays in ghost; the count is
+                # data, so it sits at the quietest readable tier rather than
+                # at 1.8:1 where it cannot be read at all (WCAG 2.2 SC 1.4.3).
+                fold = Text()
+                fold.append("┄ ", style=PALETTE.ghost)
+                fold.append(source, style=PALETTE.muted)
                 prose = fields([
                     ("", 7, None, "left"),
-                    (f"┄ {source}", code_width, PALETTE.ghost, "left"),
+                    (fold, code_width, None, "left"),
                 ], fill=grid.prose)
                 out.append_text(ledger_row(width, prose=prose))
                 continue
             sign = op if op in {"+", "-"} else " "
             number_style = PALETTE.ok if op == "+" else (
-                PALETTE.err if op == "-" else PALETTE.ghost
+                PALETTE.err if op == "-" else PALETTE.muted
             )
             code_style = PALETTE.ok if op == "+" else (
                 PALETTE.err if op == "-" else PALETTE.text_dim
@@ -126,7 +134,7 @@ class WriteBlock(Static):
     WriteBlock {
         height: auto;
         width: 100%;
-        margin: 1 0;
+        margin: 0;
     }
     """
 
@@ -145,7 +153,7 @@ class WriteBlock(Static):
             width,
             prose=header,
             margin=f"{len(self._code.splitlines())} lines",
-            margin_style=PALETTE.faint,
+            margin_style=PALETTE.muted,
         )
         syntax = Syntax(
             self._code,

@@ -6,11 +6,21 @@ import os
 import subprocess
 from pathlib import Path
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual.widgets import Static
 
+from ..context.cost_source import ESTIMATED, UNKNOWN, format_money
+from ..models import display_name
 from ..theme import MODES, PALETTE
 from ..ui.ledger import fields, fitted
+
+# The one spelling of "nothing yet". A value that has never been measured is a
+# dash; a value that is momentarily unknowable is a question mark. Two idioms,
+# used the same way in every field, so a reader learns them once (WCAG 2.2
+# SC 3.2.4; Universal Principles, Consistency pp.1995-1997).
+NEVER_MEASURED = "—"
+UNKNOWN_NOW = "?"
 
 
 def _git_info() -> tuple[str, bool]:
@@ -89,7 +99,13 @@ class StatusBar(Static):
         self._mode = mode
         self._provider = provider
         self._model = model or MODES.get(mode, {}).get("model", "")
-        self._cost = 0.0
+        # None, not 0.0: a session that has spent nothing yet has not measured
+        # a spend of zero, and the two must not render alike.
+        self._cost: float | None = None
+        self._cost_source = UNKNOWN
+        # Subscription usage rides beside the metered figure rather than in
+        # it, so the flag is its own field: see format_money's trailing "+".
+        self._subscription = False
         self._ctx: tuple[int | None, int, int, int] | None = None
         self._override_text = ""
         self._flash = ""
@@ -132,16 +148,6 @@ class StatusBar(Static):
                 align="right",
             )
 
-        location = Text()
-        location.append(self._cwd, style=PALETTE.text_dim)
-        if self._branch:
-            location.append("  ")
-            location.append(
-                f"{self._branch}{'*' if self._dirty else ''}",
-                style=PALETTE.warn if self._dirty else PALETTE.text_dim,
-            )
-
-        fixed = 2 + 6 + 26 + 18 + 12 + 10
         remaining = width
 
         def take(preferred: int) -> int:
@@ -152,35 +158,101 @@ class StatusBar(Static):
 
         lead_w = take(2)
         mode_w = take(6)
-        identity_w = take(26)
+        # Identity is funded in two passes. The first buys the MODEL only: the
+        # allocator is greedy in slot order, and funding the whole identity up
+        # front bought the lane -- a constant across modes bound to one gateway
+        # -- with the cells that the spend figure needed, so a 60-cell terminal
+        # kept the word "openrouter" and lost the dollars entirely. The row's
+        # squeeze order has to match the slot's own (Tufte pp.50-51: the ink
+        # goes to what varies).
+        identity_w = take(self._identity_width(with_lane=False))
         context_w = take(18)
         tokens_w = take(12)
         cost_w = take(10)
-        location_w = max(0, width - min(width, fixed))
+        # Second pass: buy the lane back out of what is left over, then hand
+        # the remainder to the location field.
+        identity_w += take(self._identity_width() - identity_w)
+        location_w = max(0, remaining)
         return fields([
             ("", lead_w, None, "left"),
             (self._mode, mode_w, f"bold {PALETTE.bright}", "left"),
-            (self._render_identity(), identity_w, None, "left"),
+            (self._render_identity(identity_w), identity_w, None, "left"),
             (self._render_context(), context_w, None, "left"),
             (self._render_tokens(), tokens_w, None, "left"),
-            (f"${self._cost:.2f}", cost_w, PALETTE.text_dim, "left"),
-            (location, location_w, None, "right"),
+            (self._render_cost(cost_w), cost_w, PALETTE.text_dim, "left"),
+            (self._render_location(location_w), location_w, None, "right"),
         ], fill=width)
 
-    def _render_identity(self) -> Text:
-        """The active provider lane and its model.
+    def _identity_width(self, with_lane: bool = True) -> int:
+        """Cells the identity slot wants, capped at the old fixed 26.
 
-        The provider name was stored but never drawn, so the bar showed a model
-        id with no lane label. Both are real, so both are shown, joined compactly.
+        ``with_lane=False`` asks for the slot's floor -- the model alone --
+        which is what the row funds before the fields that carry measurements.
         """
-        out = Text()
-        if self._provider:
-            out.append(self._provider, style=PALETTE.text_dim)
-        if self._model:
-            if self._provider:
-                out.append(" · ", style=PALETTE.faint)
-            out.append(self._model, style=PALETTE.text_dim)
-        return out
+        name = display_name(self._model)
+        lane = (self._provider or "") if with_lane else ""
+        natural = cell_len(name)
+        if lane:
+            natural += cell_len(lane) + (3 if name else 0)
+        # Two cells of air so the slot never abuts the occupancy bar.
+        return max(1, min(26, natural + 2))
+
+    def _render_identity(self, width: int) -> Text:
+        """The model first, the lane after it and quieter.
+
+        Every mode can be bound to a single gateway, and when they are, the
+        lane is the constant and the model is the variable -- so leading with
+        the lane rendered three different bindings as the same row with the
+        only distinguishing token clipped away (Refactoring UI pp.31-41). The
+        model therefore leads, in body ink, and the lane is the first thing
+        dropped when the slot is squeezed.
+        """
+        name = display_name(self._model)
+        lane = self._provider or ""
+        if not name:
+            return fitted(lane, width, style=PALETTE.text_dim)
+        out = Text(name, style=PALETTE.text)
+        if lane and cell_len(name) + 3 + cell_len(lane) <= width:
+            out.append(" · ", style=PALETTE.faint)
+            out.append(lane, style=PALETTE.muted)
+        return fitted(out, width)
+
+    def _render_location(self, width: int) -> Text:
+        """Working directory and branch, degraded cheapest-first.
+
+        The cwd does not change during a session and the branch does, so the
+        path collapses to its basename before the branch is ellipsised: the
+        scarce cells belong to the value that carries information.
+        """
+        if not self._branch:
+            return fitted(self._cwd, width, style=PALETTE.text_dim, align="right")
+        branch = f"{self._branch}{'*' if self._dirty else ''}"
+        branch_style = PALETTE.warn if self._dirty else PALETTE.text_dim
+        for path in (self._cwd, Path(self._cwd).name):
+            if cell_len(path) + 2 + cell_len(branch) <= width:
+                out = Text(path, style=PALETTE.text_dim)
+                out.append("  ")
+                out.append(branch, style=branch_style)
+                return fitted(out, width, align="right")
+        return fitted(Text(branch, style=branch_style), width, align="right")
+
+    def _render_cost(self, width: int) -> Text:
+        """Session spend, written by the one money formatter.
+
+        ``f"${cost:.2f}"`` rendered a real $0.004 turn and a flat-rate
+        subscription lane identically as "$0.00" -- an error in the one
+        direction that hides real usage.
+
+        The cell width goes to the formatter rather than to the field fitter:
+        the fitter truncates, and a number cut off from the right ("~$0…") is
+        a different number. The formatter sheds precision instead.
+        """
+        return Text(format_money(
+            self._cost,
+            self._cost_source,
+            subscription=self._subscription,
+            width=width,
+        ).strip())
 
     def _render_tokens(self) -> Text:
         """The session's running token total, summed across providers.
@@ -191,20 +263,22 @@ class StatusBar(Static):
         """
         total = sum(int(v) for v in self._provider_tokens.values())
         if total <= 0:
-            return Text("—", style=PALETTE.ghost)
+            return Text(NEVER_MEASURED, style=PALETTE.muted)
         return Text(f"{_compact_tokens(total)} tok", style=PALETTE.text_dim)
 
     def _render_context(self) -> Text:
         """Render a stable ten-cell occupancy bar plus percentage."""
         out = Text()
         if self._ctx is None:
+            # An empty bar beside "0%" claimed a measured occupancy of zero.
+            # Nothing has been measured yet, so it reads as the dash instead.
             out.append("░" * 10, style=PALETTE.ghost)
-            out.append(" 0%", style=PALETTE.text_dim)
+            out.append(f" {NEVER_MEASURED}", style=PALETTE.muted)
             return out
         tokens, threshold, warn, compactions = self._ctx
         if tokens is None or threshold <= 0:
             out.append("░" * 10, style=PALETTE.ghost)
-            out.append(" ?", style=PALETTE.text_dim)
+            out.append(f" {UNKNOWN_NOW}", style=PALETTE.text_dim)
         else:
             pct = min(tokens * 100 // threshold, 999)
             done = min(10, max(0, round(pct / 10)))
@@ -215,7 +289,10 @@ class StatusBar(Static):
             out.append("░" * (10 - done), style=PALETTE.ghost)
             out.append(f" {pct}%", style=color if pct >= 80 else PALETTE.text_dim)
         if compactions:
-            out.append(f" ⟳{compactions}", style=PALETTE.faint)
+            # The glyph is a hint and may stay faint; the count is data, and
+            # data never falls below `muted` (theme.Palette's contract).
+            out.append(" ⟳", style=PALETTE.faint)
+            out.append(str(compactions), style=PALETTE.muted)
         return out
 
     def set_mode(self, mode: str, provider: str, model: str = "") -> None:
@@ -224,8 +301,26 @@ class StatusBar(Static):
         self._model = model or MODES.get(mode, {}).get("model", "")
         self.refresh()
 
-    def update_cost(self, cost: float) -> None:
-        self._cost = max(0.0, float(cost))
+    def update_cost(
+        self,
+        cost: float | None,
+        source: str = ESTIMATED,
+        subscription: bool = False,
+    ) -> None:
+        """Record spend together with where the figure came from.
+
+        A caller that names no source gets ESTIMATED rather than REPORTED:
+        only one gateway returns a receipt, so defaulting to "the provider
+        billed us exactly this" would assert a measurement nobody made.
+
+        A ``None`` cost stays None. Coercing it to 0.0 here was how a
+        subscription session -- real usage, no per-token bill -- ended up
+        rendered as a measured "$0.00"; *subscription* is what turns that same
+        session into the "incl." the vocabulary has for it.
+        """
+        self._cost = None if cost is None else max(0.0, float(cost))
+        self._cost_source = source or ESTIMATED
+        self._subscription = bool(subscription)
         self.refresh()
 
     def update_tokens(self, provider_tokens: dict[str, int]) -> None:
