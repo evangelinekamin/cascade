@@ -1,5 +1,6 @@
 """Compact widget showing a completed tool call in the chat history."""
 
+import textwrap
 from pathlib import PurePosixPath
 
 from rich.text import Text
@@ -9,6 +10,7 @@ from textual.app import ComposeResult
 from textual.widgets import Static
 
 from ..theme import PALETTE
+from ..tools.permissions import Denial, denial_from_error
 from ..ui.grid import fit
 from ..ui.ledger import fields, ledger_row
 
@@ -66,6 +68,28 @@ def unwrap_result(tool_output: str) -> tuple[str, bool]:
 def _is_failure(tool_output: str) -> bool:
     """A tool result signals failure so it is never buried in a collapsed box."""
     return unwrap_result(tool_output)[1]
+
+
+def _denial(tool_output: str) -> Denial | None:
+    """The permission engine's own decision for a blocked call, or None.
+
+    Read from the executor's ``{"error": ...}`` envelope and parsed by the
+    engine, never by looking for the word "denied" in a payload: a tool that
+    legitimately prints that word produced a result, not a refusal, and drawing
+    it as one is how a real denial stops being believable.
+    """
+    text = (tool_output or "").strip()
+    if not text.startswith("{"):
+        return None
+    import json
+
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict) or "error" not in payload:
+        return None
+    return denial_from_error(str(payload["error"]))
 
 
 def render_tool_widget(tool_name: str, tool_input: dict, tool_output: str):
@@ -301,6 +325,9 @@ class _ToolActivityRow(Static):
     def render(self) -> Text:
         width = max(1, self.size.width or 140)
         grid = fit(width)
+        denial = _denial(self._tool_output)
+        if denial is not None:
+            return self._render_denial(width, grid, denial)
         failed = _is_failure(self._tool_output)
         verb = _display_verb(self._tool_name)
         target = _key_arg(self._tool_input, verb)
@@ -341,6 +368,54 @@ class _ToolActivityRow(Static):
                 width,
                 prose=_diagnostic(self._tool_output),
                 prose_style=PALETTE.err,
+            ))
+        return row
+
+    def _render_denial(self, width: int, grid, denial: Denial) -> Text:
+        """A blocked call as a row of the same table, not a decoration.
+
+        The state word carries the meaning on its own -- colour alone would
+        leave the row indistinguishable to a reader who cannot see the err
+        tier (WCAG SC 1.4.1). Below it, the gate's own reason and the action
+        that lifts it: a safeguard owes both (Universal Principles,
+        Forgiveness pp.64-66).
+        """
+        duration_w = 22 if width >= 100 else 0
+        rule_w = 22 if grid.prose >= 66 else 0
+        state_w = min(8, grid.prose)
+        target_w = max(0, grid.prose - state_w - rule_w - duration_w)
+        target = " ".join(
+            part for part in (denial.tool, _key_arg(self._tool_input)) if part
+        )
+        prose = fields([
+            ("blocked", state_w, PALETTE.err, "left"),
+            (_clip(target, target_w - 1), target_w, PALETTE.text, "left"),
+            (_clip(f"rule {denial.rule}", rule_w - 1), rule_w,
+             PALETTE.muted, "left"),
+            ("", duration_w, PALETTE.text_dim, "right"),
+        ], fill=grid.prose)
+        count = self._owner.count if self._owner is not None else 1
+        row = ledger_row(
+            width,
+            who=(
+                f"{count} tool{'s' if count != 1 else ''}"
+                if self._index == 0 else ""
+            ),
+            prose=prose,
+            who_style=PALETTE.muted,
+        )
+        detail = [denial.reason] if rule_w else [f"rule {denial.rule}", denial.reason]
+        if denial.remedy:
+            detail.append(denial.remedy)
+        # Wrapped, not clipped: a remedy cut off mid-word is not a remedy, and
+        # clipping lost it entirely on an ordinary terminal. A denial is the
+        # one row that has earned a second line.
+        for line in textwrap.wrap(" · ".join(detail), max(1, grid.prose)) or [""]:
+            row.append("\n")
+            row.append_text(ledger_row(
+                width,
+                prose=line,
+                prose_style=PALETTE.text_dim,
             ))
         return row
 
@@ -467,7 +542,11 @@ class ToolActivityLog(Vertical):
 
     def add_row(self, tool_name: str, tool_input: dict, tool_output: str) -> None:
         self._count += 1
-        if self._count > 12:
+        # A denial is the one row a reader cannot afford to lose to the fold:
+        # folded away, a blocked action is indistinguishable from one that
+        # simply did nothing. It is shown past the cap and left out of the
+        # hidden tally, which keeps counting the plain calls it stands for.
+        if self._count > 12 and _denial(tool_output) is None:
             self._hidden += 1
             try:
                 self.query_one(_ToolOverflow).set_count(self._hidden)
@@ -488,7 +567,13 @@ class ToolActivityLog(Vertical):
             owner=self,
         )
         if self.is_mounted:
-            self.mount(row)
+            # A denial exempted from the cap still belongs above the fold
+            # marker: "N more" means everything folded, below the rows shown.
+            footers = self.query(_ToolOverflow)
+            if footers:
+                self.mount(row, before=footers.first())
+            else:
+                self.mount(row)
         else:
             self._pending.append(row)
         for child in self.query(_ToolActivityRow):

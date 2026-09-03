@@ -251,6 +251,106 @@ def remedy_for_rule(rule: str) -> str:
     return _REMEDIES.get(rule, "")
 
 
+# What the USER can do, per blocking rule. The model-facing remedies above tell
+# an agent what to try instead; these tell the person watching the ledger how to
+# lift the block, because a popup-free gate still owes them the second half of
+# the Forgiveness principle -- state the problem AND the action to take.
+# Accuracy matters more than helpfulness here: yolo is evaluated after the deny
+# rules and the root/home circuit breaker, so neither of those may be described
+# as a posture away from running.
+_USER_REMEDIES: dict[str, str] = {
+    "sacred": "/permissions posture yolo allows this session",
+    "never-auto": "/permissions posture yolo allows this session",
+    "opaque-shell": "/permissions posture yolo allows this session",
+    "workspace": "/permissions posture yolo allows this session",
+    "network": "/permissions posture yolo allows this session",
+    "mcp": "allow this tool in permissions.yaml, or /permissions posture yolo",
+    "ask-rule": "drop the matching ask rule from permissions.yaml",
+    "deny-rule": "only removing the deny rule in permissions.yaml lifts this",
+    "circuit-breaker": "nothing lifts this; run the command yourself if you meant it",
+    "posture": "/permissions posture auto restores the default gate",
+}
+
+
+def user_remedy_for_rule(rule: str) -> str:
+    """How the user lifts a block, or '' when the rule is unknown."""
+    return _USER_REMEDIES.get(rule, "")
+
+
+# Every reason string the engine authors, paired with the rule that authored
+# it. The ledger needs the rule to name a remedy, but the executor puts only
+# the prose on the wire, so the mapping lives here beside the verdicts rather
+# than being guessed downstream from words like "denied".
+_RULE_BY_REASON: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^deny rule\b"), "deny-rule"),
+    (re.compile(r"^recursive deletion of filesystem root/home"), "circuit-breaker"),
+    (re.compile(r"^touches protected path\b"), "sacred"),
+    (re.compile(r"^external MCP tool requires review"), "mcp"),
+    (re.compile(r"^review rule\b"), "ask-rule"),
+    (re.compile(r"^fetch from\b"), "network"),
+    (re.compile(r"^dangerous shell construct\b"), "never-auto"),
+    (re.compile(r"^recursive rm on\b"), "never-auto"),
+    (re.compile(r"^opaque shell\b"), "opaque-shell"),
+    (re.compile(r"outside workspace\b"), "workspace"),
+    (re.compile(r"^(?:readonly|safe) posture\b"), "posture"),
+    # No entry for "escalation": the executor aborts the turn on that verdict
+    # before an error envelope exists, so there is no row it could describe.
+)
+
+# The executor's denial envelope, for both the original and the
+# hook-transformed call. Recognising the envelope -- rather than the word
+# "denied" anywhere in a payload -- is what keeps a tool that merely PRINTS
+# "denied" from being drawn as a refusal.
+_DENIAL_ENVELOPE = re.compile(
+    r"^(?:Transformed t|T)ool '(?P<tool>[^']+)' not permitted: (?P<detail>.+)$",
+    re.S,
+)
+
+
+@dataclass(frozen=True)
+class Denial:
+    """A blocked action, as the gate itself described it."""
+
+    tool: str
+    rule: str
+    reason: str
+    remedy: str
+
+
+def rule_for_reason(reason: str) -> str:
+    """The rule that authored *reason*, or '' when nothing here wrote it."""
+    text = (reason or "").strip()
+    for pattern, rule in _RULE_BY_REASON:
+        if pattern.search(text):
+            return rule
+    return ""
+
+
+def denial_from_error(error_text: str) -> Optional[Denial]:
+    """Recover the gate's own decision from a denied tool result.
+
+    Returns None for anything that is not a permission denial, including a
+    tool result or OS error that happens to contain the word "denied".
+    """
+    match = _DENIAL_ENVELOPE.match((error_text or "").strip())
+    if not match:
+        return None
+    # Strip what was appended after the verdict: the background reviewer's
+    # note (" — ...") and the model-facing remedy or escalation warning
+    # (". ..."). What is left is the reason the engine wrote.
+    detail = match.group("detail").split(" — ", 1)[0]
+    reason = detail.split(". ", 1)[0].strip().rstrip(".")
+    rule = rule_for_reason(reason)
+    if not rule:
+        return None
+    return Denial(
+        tool=match.group("tool"),
+        rule=rule,
+        reason=reason,
+        remedy=user_remedy_for_rule(rule),
+    )
+
+
 @dataclass(frozen=True)
 class _Rule:
     tool: str
