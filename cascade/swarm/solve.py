@@ -812,6 +812,117 @@ def _minimize_blast_radius(
     return False
 
 
+class _TransportAborted(RuntimeError):
+    """Raised inside the verify loop when a task's transport keeps failing.
+
+    Carries the last provider error so the abandoned task can still say what
+    killed it. Private to this module: it never escapes ``run_verified_task``,
+    which converts it into a failed WorkerResult like any other dead end.
+    """
+
+    def __init__(self, detail: str, failures: int) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.failures = failures
+
+
+def _snapshot_worktree(path: str) -> Optional[str]:
+    """Capture *path*'s whole diff against HEAD, so the state can be restored.
+
+    New files are marked intent-to-add first, so a file the worker is about to
+    create is part of the snapshot rather than invisible to it. An empty string
+    is a legitimate snapshot (a clean tree); ``None`` means git could not answer,
+    which disables the rewind rather than risking a partial one.
+    """
+    try:
+        if _git_in(path, ["add", "-N", "."]).returncode != 0:
+            return None
+        diff = _git_in(path, ["diff", "HEAD"])
+    except Exception:
+        return None
+    return diff.stdout if diff.returncode == 0 else None
+
+
+def _rewind_worktree(path: str, snapshot: str) -> bool:
+    """Put *path* back to the state *snapshot* was taken from. True on success.
+
+    Discards tracked edits and untracked files (ignored files are left alone, so
+    a virtualenv or build cache in the worktree survives), then re-applies the
+    snapshot patch. Best-effort: any git failure returns False and leaves the
+    tree as it was, so the caller can tell the truth about what is on disk.
+    """
+    try:
+        _git_in(path, ["reset", "-q"])  # drop the intent-to-add marks
+        if _git_in(path, ["checkout", "--", "."]).returncode != 0:
+            return False
+        if _git_in(path, ["clean", "-fdq"]).returncode != 0:
+            return False
+        if not snapshot.strip():
+            return True
+        applied = _git_in(
+            path, ["apply", "--whitespace=nowarn", "-"], input_text=snapshot,
+        )
+        return applied.returncode == 0
+    except Exception:
+        return False
+
+
+def _iteration_edits(before: Optional[str], after: Optional[str]) -> "tuple[str, ...]":
+    """Paths whose diff-against-HEAD changed between the two snapshots.
+
+    Scoped to what THIS iteration wrote: a file already edited by an earlier,
+    kept iteration only counts if this one changed it further.
+    """
+    if before is None or after is None:
+        return ()
+
+    def _by_path(patch: str) -> dict[str, tuple[str, ...]]:
+        return {
+            fd.post_path: tuple(h.body for h in fd.hunks)
+            for fd in _parse_file_diffs(patch)
+            if fd.post_path
+        }
+
+    old = _by_path(before)
+    new = _by_path(after)
+    return tuple(sorted(
+        path for path in set(old) | set(new) if old.get(path) != new.get(path)
+    ))
+
+
+def _transport_failure_text(
+    exc: BaseException,
+    model: str,
+    edits: "tuple[str, ...]" = (),
+    rewound: bool = False,
+) -> str:
+    """Render a provider exception as feedback the next iteration can read.
+
+    The worker gets up to ``max_rounds`` tool-calling rounds, so a stream that
+    dies late has already written files. Saying "no edits were made" in that case
+    contradicts the changed-files note the verify loop prepends from the live
+    worktree, and hands the next iteration a prompt that argues with itself. So
+    the text reports what actually happened to the half-finished work.
+    """
+    reached = (
+        f"The previous attempt did not reach the model: {model} raised "
+        f"{type(exc).__name__}: {exc}."
+    )
+    if not edits:
+        return f"{reached} No edits were made."
+    listed = ", ".join(edits)
+    if rewound:
+        return (
+            f"{reached} It died mid-edit after changing {listed}; those partial "
+            "changes were discarded, so the worktree is back where this attempt "
+            "started. Begin again from the task."
+        )
+    return (
+        f"{reached} It died mid-edit and left these files partially changed: "
+        f"{listed}. Review them and either finish or revert them."
+    )
+
+
 def run_verified_task(
     provider,
     worktree_path: str,
@@ -836,6 +947,7 @@ def run_verified_task(
     on_tool_event=None,
     cancel_token: Optional[CancellationToken] = None,
     context: str = "",
+    max_transport_failures: int = 2,
 ) -> "tuple[WorkerResult, list[str], list[str]]":
     """Run the escalating verified loop for one task against an existing worktree.
 
@@ -848,6 +960,17 @@ def run_verified_task(
     original within-provider behavior). ``provider_label``/``escalation_label``
     name each provider for the returned handoff record.
 
+    A provider or transport error during an iteration is treated as a failed
+    iteration rather than a dead task: the loop retries and escalates exactly as
+    it does for a red suite, because most such errors are transient and the
+    escalation lane is usually a different endpoint. ``max_transport_failures``
+    consecutive ones on the same task abandon it, so a dead key cannot spend the
+    whole retry budget proving it is dead. A worker gets many tool-calling rounds
+    per iteration, so a late failure has already written files: those partial
+    edits are rewound before the retry, which both keeps unverified half-work out
+    of a later green result and makes the retry prompt's account of the worktree
+    true.
+
     Returns (WorkerResult, models used per iteration, providers used per iteration).
     """
     models_used: list[str] = []
@@ -855,6 +978,9 @@ def run_verified_task(
     tokens_by_provider: dict[str, list[int]] = {}
     cost_by_provider: dict[str, float] = {}
     state = {"iteration": 0}
+    # Feedback from a transport failure, handed to run_tests so the iteration is
+    # scored red without running a suite against an unedited worktree.
+    transport = {"error": "", "consecutive": 0}
 
     def _agent_for(iteration: int) -> "tuple[object, str, str]":
         """Resolve the (provider, model, provider label) that runs *iteration*."""
@@ -885,7 +1011,26 @@ def run_verified_task(
             }
             if cancel_token is not None:
                 agent_kwargs["cancel_token"] = cancel_token
-            response = run_agent_in_worktree(agent, prompt, path, **agent_kwargs)
+            # Taken before the call so a transport death can be scoped to what
+            # THIS iteration wrote, and rewound to leave the worktree matching
+            # the prompt the retry is handed.
+            before = _snapshot_worktree(path)
+            try:
+                response = run_agent_in_worktree(agent, prompt, path, **agent_kwargs)
+            except (RunCancelled, KeyboardInterrupt):
+                raise
+            except Exception as exc:  # provider/transport error -> failed iteration
+                edits = _iteration_edits(before, _snapshot_worktree(path))
+                rewound = bool(edits) and _rewind_worktree(path, before or "")
+                detail = _transport_failure_text(exc, model, edits, rewound)
+                transport["consecutive"] += 1
+                transport["error"] = detail
+                if on_progress:
+                    on_progress("provider-error", detail)
+                if transport["consecutive"] >= max_transport_failures:
+                    raise _TransportAborted(detail, transport["consecutive"]) from exc
+                return detail
+            transport["consecutive"] = 0
             usage = getattr(agent, "last_usage", None)
             if isinstance(usage, Usage):
                 bucket = tokens_by_provider.setdefault(label, [0, 0])
@@ -932,9 +1077,20 @@ def run_verified_task(
 
     def run_tests(path: str) -> "tuple[str, int]":
         # Restore the scaffolded gating tests (snapshotted below, once the
-        # preflight gate passes) before every verification, so any worker edits
+        # preflight gate passes) at EVERY iteration boundary, so any worker edits
         # to them are reverted and cannot weaken the spec that grades the worker.
+        # Above the transport short-circuit on purpose: a worker that weakened a
+        # gating test and then lost its stream must not leave that weakening
+        # behind, and the restore is cheap and idempotent.
         _restore_files(test_snapshot)
+        # An iteration whose transport died was already scored: its edits (if
+        # any) are rewound, so running the suite would only re-measure the
+        # previous state. Let the provider error be the failure the next prompt
+        # reacts to.
+        if transport["error"]:
+            failure = transport["error"]
+            transport["error"] = ""
+            return failure, 1
         if on_progress:
             on_progress("verifying", f"running: {test_cmd}")
         if cancel_token is None:
@@ -980,7 +1136,38 @@ def run_verified_task(
         describe_changes=_worktree_change_summary,
         context=context,
     )
-    result = worker.run(task, on_attempt=on_attempt)
+    seen: list[VerifyAttempt] = []
+
+    def record(attempt: VerifyAttempt) -> None:
+        seen.append(attempt)
+        on_attempt(attempt)
+
+    try:
+        result = worker.run(task, on_attempt=record)
+    except _TransportAborted as aborted:
+        # The lane, not the task, is broken. Report what was seen so far with the
+        # provider's own words, rather than a bare "tests failed".
+        error = (
+            f"abandoned after {aborted.failures} consecutive provider failures. "
+            f"{aborted.detail}"
+        )
+        if on_progress:
+            on_progress("aborted", error)
+        failed = WorkerResult(
+            task=task,
+            passed=False,
+            iterations=state["iteration"],
+            attempts=tuple(seen),
+            worktree_path=worktree_path,
+            error=error,
+        )
+        tokens_breakdown = tuple(
+            (prov, ins, outs) for prov, (ins, outs) in tokens_by_provider.items()
+        )
+        return (
+            failed, models_used, providers_used,
+            tokens_breakdown, tuple(cost_by_provider.items()),
+        )
 
     # Blast-radius guardrail: when the worker leaves the suite red, try dropping
     # just its needless (non-additive) edits to shared code and re-verifying once.
@@ -1051,6 +1238,7 @@ def run_solve(
     cancel_token: Optional[CancellationToken] = None,
     run_context: Optional[RunContext] = None,
     context: str = "",
+    max_transport_failures: int = 2,
 ) -> SolveResult:
     """Run *task* to a verified diff in an isolated worktree.
 
@@ -1205,6 +1393,7 @@ def run_solve(
             bulk_model=bulk_model,
             frontier_model=frontier_model,
             max_iterations=max_iterations,
+            max_transport_failures=max_transport_failures,
             max_rounds=max_rounds,
             escalate=escalate,
             escalate_after=escalate_after,

@@ -34,6 +34,12 @@ class Budget:
     # anything and was reported, accurately but uselessly, as having changed
     # nothing.
     max_rounds: int = 40
+    # Consecutive provider/transport failures on ONE task before it is abandoned.
+    # A transport failure is retried like a test failure, because most are
+    # transient; but a dead key or a removed model fails identically every time,
+    # and without this cap it would spend the whole retry budget discovering
+    # that. Two is enough to distinguish a blip from a broken lane.
+    max_transport_failures: int = 2
 
     def exceeded_by(self, spent: float) -> bool:
         return self.max_cost > 0 and spent >= self.max_cost
@@ -44,11 +50,11 @@ class Budget:
 TIERS: dict[str, Budget] = {
     "quick": Budget(
         tier="quick", max_tasks=3, max_retries=1, max_parallel=3, max_cost=1.0,
-        max_rounds=25,
+        max_rounds=25, max_transport_failures=2,
     ),
     "standard": Budget(
         tier="standard", max_tasks=6, max_retries=2, max_parallel=4, max_cost=4.0,
-        max_rounds=40,
+        max_rounds=40, max_transport_failures=2,
     ),
     # 24, not 12: a real decomposition of a multi-package repository runs to
     # fifteen or twenty tasks, and the ceiling that should stop a runaway run is
@@ -57,7 +63,7 @@ TIERS: dict[str, Budget] = {
     # unrelated work into one task, which is worse on every axis.
     "thorough": Budget(
         tier="thorough", max_tasks=24, max_retries=3, max_parallel=6, max_cost=12.0,
-        max_rounds=80,
+        max_rounds=80, max_transport_failures=3,
     ),
 }
 
