@@ -254,15 +254,18 @@ def test_local_router_is_mode_independent():
     assert auto._local_route("review the auth module", "build").workflow == WorkflowKind.RECON
 
 
-def test_complex_edit_prompt_defers_to_model_for_automatic_fanout_or_pipeline():
+def test_complex_edit_prompt_routes_locally_to_cascade_or_pipeline():
+    # These used to abstain to the model router, which reliably answered
+    # "pipeline" and handed a whole objective to a single worker. The local
+    # rules now decide both shapes; see tests/test_route_cascade.py.
     assert auto._local_route(
         "implement the provider fixes across every provider and add independent tests",
         "build",
-    ) is None
+    ).workflow == WorkflowKind.CASCADE
     assert auto._local_route(
         "build the API and then update its dependent client",
         "build",
-    ) is None
+    ).workflow == WorkflowKind.PIPELINE
 
 
 def test_simple_multitool_prompt_routes_to_chat_not_solve():
@@ -279,11 +282,11 @@ def test_simple_multitool_prompt_routes_to_chat_not_solve():
     assert decision.router_provider == "local"
     assert _FakeOpenRouter.last_instance is None
 
-    # A genuinely complex, cross-cutting edit still abstains locally so the model
-    # router can escalate it to solve/pipeline/fanout.
+    # A genuinely complex, cross-cutting edit is a multi-part objective: the
+    # plan-and-fan-out lane owns it, not a single worker.
     assert auto._local_route(
         "refactor the auth handling across every provider", "build"
-    ) is None
+    ).workflow == WorkflowKind.CASCADE
 
 
 def test_recon_lane_exposes_only_read_only_tools():

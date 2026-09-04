@@ -274,14 +274,18 @@ def test_run_fanout_rejects_worker_changes_outside_ownership(monkeypatch):
     assert "outside" in result.subs[0].error
 
 
-def test_run_fanout_rejects_noop_subtask(monkeypatch):
+def test_run_fanout_passes_a_verified_noop_subtask(monkeypatch):
+    """A verified subtask with an empty diff is a no-op, not a failure: nothing
+    to merge means it is complete on arrival, and the note says why."""
     app = _fanout_app()
     monkeypatch.setattr(
         fanout_mod,
         "plan_subtasks",
         lambda *a, **k: [FanoutTask("sub_1", "a", "a", ("a.py",))],
     )
-    _patch_manager(monkeypatch, subtask_changes={"task_01": ()})
+    fm = _patch_manager(
+        monkeypatch, subtask_changes={"task_01": (), "_integration": ()},
+    )
     monkeypatch.setattr(
         fanout_mod,
         "run_verified_task",
@@ -291,9 +295,13 @@ def test_run_fanout_rejects_noop_subtask(monkeypatch):
 
     result = run_fanout(app, "x")
 
-    assert result.passed is False
-    assert result.outcome == "failed"
-    assert "no changes" in result.subs[0].error
+    assert result.subs[0].passed is True
+    assert result.subs[0].integrated is True
+    assert result.subs[0].error == "no changes needed"
+    assert fm.apply_patch.call_count == 0  # nothing to merge
+    assert result.passed is True
+    assert result.outcome == "succeeded"
+    assert result.error == ""
 
 
 def test_run_fanout_rejects_green_proxy_verification(monkeypatch):

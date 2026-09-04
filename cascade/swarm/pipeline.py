@@ -102,6 +102,9 @@ class PipelineResult:
     # the worktree, so the apply hint must name this ref -- a bare `git diff`
     # there shows only the final step's leftovers.
     apply_ref: str = ""
+    # Every step verified green without touching anything. The empty diff alone
+    # cannot say that -- a run whose step 2 reverted step 1 has one too.
+    all_noop: bool = False
     error: str = ""
 
 
@@ -252,6 +255,7 @@ def run_pipeline(
     cancel_token: Optional[CancellationToken] = None,
     run_context: Optional[RunContext] = None,
     context: str = "",
+    max_transport_failures: int = 2,
 ) -> PipelineResult:
     """Decompose *objective* and build it step by step, each step test-verified.
 
@@ -412,6 +416,7 @@ def run_pipeline(
                 bulk_model=bulk_model,
                 frontier_model=frontier_model,
                 max_iterations=max_iterations,
+                max_transport_failures=max_transport_failures,
                 escalate=escalate,
                 escalate_after=escalate_after,
                 escalation_provider=escalation_provider,
@@ -436,9 +441,12 @@ def run_pipeline(
                 allow_weak=allow_weak_verification,
             )
             changed = manager.diff_patch(path) != before_patch
-            step_passed = verified and changed
-            if result.passed and not changed:
-                no_change = "verification passed, but this required step produced no changes"
+            # A verified step that changed nothing is a no-op, not a failure:
+            # "establish a green baseline" on an already-clean tree is exactly
+            # the work, done. Treating it as a failure killed whole runs 0/1.
+            step_passed = verified
+            if verified and not changed:
+                no_change = "no changes needed"
                 step_error = f"{step_error}; {no_change}" if step_error else no_change
             step_results.append(
                 PipelineStep(
@@ -479,11 +487,15 @@ def run_pipeline(
             completed.append(task)
 
         snapshot = manager.capture_snapshot(path)
+        # A run of nothing but no-ops legitimately leaves an empty diff; a run
+        # that DID change things and nets to zero (step 2 reverting step 1) owes
+        # one, and must not claim nothing was needed.
+        all_noop = bool(step_results) and not any(step.changed for step in step_results)
         final_passed = (
             len(step_results) == len(tasks)
             and bool(step_results)
             and all(step.passed for step in step_results)
-            and bool(snapshot.changed_files)
+            and (bool(snapshot.changed_files) or all_noop)
         )
         error = ""
         if not final_passed:
@@ -515,6 +527,7 @@ def run_pipeline(
             tokens_by_provider=_token_breakdown(),
             cost_by_provider=tuple(cost_by_provider.items()),
             apply_ref=getattr(snapshot, "baseline_ref", ""),
+            all_noop=all_noop,
             error=error,
         )
     except RunCancelled as exc:

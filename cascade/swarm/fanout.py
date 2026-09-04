@@ -117,6 +117,10 @@ class FanoutResult:
     # provider. (provider, input_tokens, output_tokens) and (provider, cost).
     tokens_by_provider: tuple[tuple[str, int, int], ...] = ()
     cost_by_provider: tuple[tuple[str, float], ...] = ()
+    # Every required subtask verified green without touching anything. The empty
+    # diff alone cannot say that, and an optional subtask that genuinely failed
+    # must not be papered over by it.
+    all_noop: bool = False
     error: str = ""
 
 
@@ -337,6 +341,7 @@ def run_fanout(
     cancel_token: Optional[CancellationToken] = None,
     run_context: Optional[RunContext] = None,
     context: str = "",
+    max_transport_failures: int = 2,
 ) -> FanoutResult:
     """Decompose *objective* into independent subtasks, build each verified in its
     own worktree, merge the passing diffs, and re-verify the whole.
@@ -572,6 +577,7 @@ def run_fanout(
                     bulk_model=bulk_model,
                     frontier_model=frontier_model,
                     max_iterations=max_iterations,
+                    max_transport_failures=max_transport_failures,
                     escalate=escalate,
                     escalate_after=escalate_after,
                     escalation_provider=_clone_provider(escalation_provider),
@@ -599,11 +605,12 @@ def run_fanout(
                     verification_kind,
                     allow_weak=allow_weak_verification,
                 )
-                passed = verified and bool(changed_files) and not violations
-                if result.passed and not changed_files:
-                    no_change = (
-                        "verification passed, but the required subtask produced no changes"
-                    )
+                # A verified subtask that changed nothing is a no-op, not a
+                # failure -- the work it names was already done. It still counts
+                # as complete, and says so.
+                passed = verified and not violations
+                if verified and not changed_files and not violations:
+                    no_change = "no changes needed"
                     error = f"{error}; {no_change}" if error else no_change
                 elif violations:
                     violation = (
@@ -660,7 +667,10 @@ def run_fanout(
             if token is not None:
                 token.checkpoint()
             integrated = False
-            if sub_passed:
+            if sub_passed and not changed_files:
+                # Nothing to merge: a no-op subtask is complete on arrival.
+                integrated = True
+            elif sub_passed:
                 integrated = manager.apply_patch(integration.path, manager.diff_patch(path))
                 if on_progress:
                     on_progress(
@@ -693,7 +703,9 @@ def run_fanout(
                     required=task.required,
                     changed_files=changed_files,
                     ownership_violations=violations,
-                    error=error if not integrated else "",
+                    # An integrated subtask has no error left to report -- except
+                    # the no-op note, the only thing that explains an empty diff.
+                    error=error if (not integrated or not changed_files) else "",
                 )
             )
 
@@ -713,11 +725,21 @@ def run_fanout(
         required_complete = all(
             not sub.required or (sub.passed and sub.integrated) for sub in subs
         )
+        # A run whose required subtasks were all no-ops legitimately leaves an
+        # empty integration diff; only a run that DID produce work owes one.
+        # Required-only, because an optional subtask that failed with no changes
+        # must not earn the run a "nothing was needed" line.
+        all_noop = (
+            merged_any
+            and not any(sub.changed_files for sub in subs)
+            and all(sub.passed and sub.integrated for sub in subs if sub.required)
+            and all(sub.passed for sub in subs)
+        )
         passed = (
             returncode == 0
             and required_complete
             and merged_any
-            and bool(snapshot.changed_files)
+            and (bool(snapshot.changed_files) or all_noop)
         )
         if passed:
             outcome = RunOutcome.SUCCEEDED
@@ -728,7 +750,7 @@ def run_fanout(
         errors = []
         if returncode != 0:
             errors.append("integrated verification failed")
-        if not snapshot.changed_files:
+        if not snapshot.changed_files and not all_noop:
             errors.append("fanout produced no repository changes")
         incomplete = [
             sub.id for sub in subs if sub.required and not (sub.passed and sub.integrated)
@@ -754,6 +776,7 @@ def run_fanout(
             cost=cost_total[0],
             tokens_by_provider=_token_breakdown(),
             cost_by_provider=tuple(cost_by_provider.items()),
+            all_noop=all_noop,
             error="; ".join(errors),
         )
     except RunCancelled as exc:

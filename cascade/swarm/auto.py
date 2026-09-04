@@ -35,6 +35,7 @@ class WorkflowKind(str, Enum):
     SOLVE = "solve"
     PIPELINE = "pipeline"
     FANOUT = "fanout"
+    CASCADE = "cascade"
 
 
 @dataclass(frozen=True)
@@ -108,7 +109,14 @@ smallest workflow that can complete the whole request safely:
 - solve: one focused code change that can be verified in one worktree.
 - pipeline: multiple dependent code changes that must build on one another.
 - fanout: multiple genuinely independent code changes with disjoint file ownership.
+- cascade: a multi-part objective -- several fixes or features, a list of asks, or
+  work spanning a subsystem or the project end to end -- planned first, then fanned
+  out in waves and verified until the whole objective is met.
 
+Choose cascade when the request carries more than one substantial deliverable: it
+plans, fans out, verifies and lands on its own, so it is the right home for a big
+ask rather than a single worker's. Choose pipeline only for an explicitly
+sequential chain ("do X, then Y").
 Choose pipeline when the deliverables depend on earlier investigation or edits.
 Choose fanout when two or more substantial deliverables have credible disjoint
 file ownership and can be verified independently. Prefer solve when coordination
@@ -120,7 +128,7 @@ Also choose worker_tier:
 - bulk: normal verified implementation work.
 - frontier: unusually difficult or ambiguous implementation work.
 Use bulk unless fast or frontier is clearly justified. The tier is ignored for chat,
-recon, pipeline, and fanout.
+recon, pipeline, fanout, and cascade.
 """
 
 _ROUTE_SCHEMA = {
@@ -150,16 +158,86 @@ _ROUTE_SCHEMA = {
     "additionalProperties": False,
 }
 
-_COMPLEX_EDIT_RE = re.compile(
+# The change verbs shared by the edit rules below.
+_EDIT_VERBS = (
+    r"fix|add|remove|delete|rename|implement|create|update|change|refactor|"
+    r"replace|wire|build|make|extract|move|split|revert|bump|upgrade|migrate|"
+    r"write|patch|correct|repair|introduce|enable|disable|convert|rewrite"
+)
+
+# An edit verb opening the prompt OR any of its lines/list items. A multi-part
+# objective is usually written as a list, so the imperative that proves it is a
+# change request rarely sits at character zero.
+_EDIT_IMPERATIVE_RE = re.compile(
+    rf"(?:^|\n)\s*(?:[-*]|\d+[.)])?\s*(?:please )?(?:{_EDIT_VERBS})\b",
+    re.IGNORECASE,
+)
+# A second imperative joined onto the first -- "fix the parser and add a test".
+# _EDIT_IMPERATIVE_RE only sees line-initial verbs, so without this the plainest
+# way a user writes "several fixes" counted as one.
+_CONJOINED_EDIT_RE = re.compile(
+    rf"\b(?:and|also|plus|as well as|then|after that|followed by)\s+"
+    rf"(?:please )?(?:{_EDIT_VERBS})\b",
+    re.IGNORECASE,
+)
+# An explicitly sequential chain -- "do X, then Y" -- is what pipeline exists
+# for: one worktree, each step building on the last. Checked BEFORE the
+# multi-part rule, because a two-step chain also reads as two deliverables.
+_SEQUENTIAL_RE = re.compile(
+    r"\b(?:and then|then|after that|afterwards|followed by|once that(?:'s| is) done)\b",
+    re.IGNORECASE,
+)
+# Breadth markers: a scope no single worker owns. Deliberately NOT bare
+# "every"/"each"/"across"/"multiple" -- those describe the scope of ONE
+# mechanical edit ("rename every occurrence of foo") at least as often as they
+# describe several, and mis-routing that to a worktree fan-out is exactly what
+# this router's precision-first doctrine exists to prevent.
+_MULTIPART_RE = re.compile(
     r"(?:"
-    r"\b(?:across|throughout|end[- ]to[- ]end|multiple|several|all of|"
-    r"work through|full pass|whole project|each provider|every provider|"
+    r"\b(?:end[- ]to[- ]end|work through|full pass|whole project|"
+    r"each provider|every provider|across the providers|"
     r"independent|in parallel|fan out|subagents?)\b"
     r"|(?:^|\n)\s*(?:[-*]|\d+[.)])\s+"
-    r"|\b(?:and then|followed by|after that)\b"
     r")",
     re.IGNORECASE,
 )
+
+
+def _edit_imperative_count(text: str) -> int:
+    """How many separate change requests *text* names.
+
+    Line-initial imperatives (a list) plus conjoined ones (one sentence), so
+    the same two deliverables count the same however the user laid them out.
+    """
+    return len(_EDIT_IMPERATIVE_RE.findall(text)) + len(
+        _CONJOINED_EDIT_RE.findall(text)
+    )
+
+
+def _is_multipart_edit(text: str) -> bool:
+    """Whether *text* unambiguously asks for several substantial changes.
+
+    An explicit breadth marker (a list, "end to end", "every provider") or two
+    line-initial imperatives decide it locally. Two verbs joined in one
+    sentence -- "fix the parser and add a test" -- do NOT: that is at least as
+    often one small edit as it is several, and a cascade run costs recon, a
+    planning turn and a worktree per task. Precision-first means that shape
+    abstains to the model router rather than paying that price on a guess.
+    """
+    if _MULTIPART_RE.search(text):
+        return True
+    return len(_EDIT_IMPERATIVE_RE.findall(text)) >= 2
+
+
+def _is_conjoined_edit(text: str) -> bool:
+    """A second edit verb joined onto the first in one sentence.
+
+    Neither a plain chat edit nor a clear multi-part objective: the local
+    router abstains on it and lets the model router weigh the two.
+    """
+    return bool(_CONJOINED_EDIT_RE.search(text))
+
+
 # Precision-first LOCAL router -- a handful of ALLOWLIST rules that fire only on
 # unambiguous imperatives and abstain (return None) on everything else, deferring
 # to the model router. This deliberately favors precision over recall (the
@@ -321,7 +399,7 @@ def _routing_history_hint(app) -> str:
     except Exception:
         return ""
     parts = []
-    for workflow in ("solve", "pipeline", "fanout"):
+    for workflow in ("solve", "pipeline", "fanout", "cascade"):
         bucket = summary.get(workflow)
         if not bucket or bucket.get("runs", 0) < 3:
             continue
@@ -335,10 +413,11 @@ def _local_route(prompt: str, mode: str) -> Optional[RouteDecision]:
     """A zero-cost first tier: a confident decision only on an unambiguous
     imperative, else ``None`` to defer to the model router.
 
-    Three allowlist rules -- an edit imperative on a concrete object -> chat (the
-    chat tool-loop edits and verifies directly and cheaply), a repo-scoped read
-    imperative -> recon, a whole-prompt greeting -> chat. Complex or parallel edit
-    asks and everything ambiguous (questions, referential or conversational
+    Allowlist rules -- a whole-prompt greeting -> chat, a repo-scoped read
+    imperative -> recon, an explicitly sequential edit chain -> pipeline, a
+    multi-part edit objective -> cascade, and a simple edit imperative on a
+    concrete object -> chat (the chat tool-loop edits and verifies directly and
+    cheaply). Everything ambiguous (questions, referential or conversational
     phrasing, any multi-part ask) abstain to the model router, which may escalate
     to solve, fanout, or pipeline. Precision over recall by design: it must never
     confidently mis-route, so recall is intentionally low until the embedding tier
@@ -360,7 +439,26 @@ def _local_route(prompt: str, mode: str) -> Optional[RouteDecision]:
         return _decide(WorkflowKind.CHAT, "a bare greeting")
     if _RECON_ALLOW_RE.match(text):
         return _decide(WorkflowKind.RECON, "imperative repository inspection")
-    if _SOLVE_ALLOW_RE.match(text) and not _COMPLEX_EDIT_RE.search(text):
+    if _EDIT_IMPERATIVE_RE.search(text):
+        # A sequential chain is one worktree's work; a multi-part objective is a
+        # plan-and-fan-out run. Both used to abstain to the model router, which
+        # reliably answered "pipeline" and handed a whole objective to a single
+        # worker -- the run that died 0/1 on a baseline step.
+        # "then run the tests" is not a second deliverable -- it is how the one
+        # edit gets checked, which the chat loop already does in-tree. A chain
+        # needs two things to chain.
+        if _SEQUENTIAL_RE.search(text) and _edit_imperative_count(text) >= 2:
+            return _decide(
+                WorkflowKind.PIPELINE, "an explicitly sequential chain of edits",
+            )
+        if _is_multipart_edit(text):
+            return _decide(
+                WorkflowKind.CASCADE,
+                "a multi-part objective -- plan, fan out, verify, land",
+            )
+    if _SOLVE_ALLOW_RE.match(text) and not _is_multipart_edit(text):
+        if _is_conjoined_edit(text):
+            return None
         return _decide(
             WorkflowKind.CHAT,
             "a simple edit imperative -- the chat tools handle it directly",
@@ -458,7 +556,12 @@ def select_workflow(
 # The workflows that build in a throwaway git worktree rather than editing the
 # user's tree. It is the first thing a user wants to know about a route: it
 # says whether anything of theirs is at stake while the run goes.
-_ISOLATED_WORKFLOWS = (WorkflowKind.SOLVE, WorkflowKind.PIPELINE, WorkflowKind.FANOUT)
+_ISOLATED_WORKFLOWS = (
+    WorkflowKind.SOLVE,
+    WorkflowKind.PIPELINE,
+    WorkflowKind.FANOUT,
+    WorkflowKind.CASCADE,
+)
 
 
 def route_decision_line(
@@ -486,7 +589,9 @@ def route_decision_line(
         route = f"{route} -> {actual.value}"
     parts = [f"route: {route}"]
     isolated = decision.workflow in _ISOLATED_WORKFLOWS
-    if isolated and decision.worker_tier:
+    # A cascade's plan picks each worker's model per task, so a single run-wide
+    # tier word would name a strength nothing in the run actually uses.
+    if isolated and decision.worker_tier and decision.workflow is not WorkflowKind.CASCADE:
         parts.append(f"{decision.worker_tier} worker")
     parts.append(lane or ("isolated worktree" if isolated else "this tree"))
     if decision.router_model:
@@ -497,6 +602,20 @@ def route_decision_line(
     if stop_hint:
         parts.append(stop_hint)
     return " · ".join(parts)
+
+
+def announced_actual(decision: RouteDecision) -> "WorkflowKind | None":
+    """The workflow that will really run, when it differs from the routed one.
+
+    No caller maps a routed CASCADE onto ``run_cascade`` -- the cascade lane is
+    entered by the /cascade toggle, before routing -- so ``execute_auto`` runs
+    the nearest built-in fan-out. The row that OPENS the run has to say that,
+    or it promises plan-and-land work for the run's whole life and only the
+    final header admits otherwise. One place, so the two rows cannot drift.
+    """
+    if decision.workflow is WorkflowKind.CASCADE:
+        return WorkflowKind.FANOUT
+    return None
 
 
 def _route_header(decision: RouteDecision, actual: WorkflowKind | None = None) -> str:
@@ -531,6 +650,25 @@ def _format_solve(decision: RouteDecision, result) -> str:
     return "\n".join(lines)
 
 
+def no_change_note(result) -> str:
+    """The line a green run whose every unit was a no-op owes the user.
+
+    Without it the result is "SUCCEEDED" over an empty diff, which reads as a
+    silent failure rather than as the work already being done. The run's own
+    ``all_noop`` flag is what earns the line: an empty diff alone cannot tell
+    "nothing needed doing" apart from "step 2 undid step 1".
+
+    Public because every caller of run_pipeline/run_fanout owes it -- /fanout
+    and /pipeline build their own result text and would otherwise print an
+    unexplained empty success.
+    """
+    if getattr(result, "outcome", None) is not RunOutcome.SUCCEEDED:
+        return ""
+    if not getattr(result, "all_noop", False):
+        return ""
+    return "No changes were needed: every step verified green as it stood."
+
+
 def _format_pipeline(decision: RouteDecision, result, rerouted: bool = False) -> str:
     lines = [
         _route_header(decision, WorkflowKind.PIPELINE if rerouted else None),
@@ -551,6 +689,9 @@ def _format_pipeline(decision: RouteDecision, result, rerouted: bool = False) ->
             lines.append(f"    {step.error}")
     if result.diff_stat:
         lines.append(result.diff_stat.strip())
+    note = no_change_note(result)
+    if note:
+        lines.append(note)
     # A pipeline builds no re-appliable patch, so there is no land row to
     # offer: the worktree is the artifact.
     lines.extend(landing_lines(
@@ -559,9 +700,11 @@ def _format_pipeline(decision: RouteDecision, result, rerouted: bool = False) ->
     return "\n".join(lines)
 
 
-def _format_fanout(decision: RouteDecision, result) -> str:
+def _format_fanout(
+    decision: RouteDecision, result, actual: "WorkflowKind | None" = None
+) -> str:
     lines = [
-        _route_header(decision),
+        _route_header(decision, actual),
         f"Fanout {result.outcome.value.upper()}: "
         f"{sum(1 for sub in result.subs if sub.integrated)}/{len(result.subs)} subtasks merged",
     ]
@@ -577,6 +720,9 @@ def _format_fanout(decision: RouteDecision, result) -> str:
             lines.append(f"    {sub.error}")
     if result.diff_stat:
         lines.append(result.diff_stat.strip())
+    note = no_change_note(result)
+    if note:
+        lines.append(note)
     # As with a pipeline, the merged worktree is the artifact and there is no
     # re-appliable patch to land from here.
     lines.extend(landing_lines(
@@ -672,9 +818,7 @@ def execute_auto(
     # with no commits fails deep inside git AFTER the planning turn has been
     # paid for (night-flare burned 156k tokens, then died on "ambiguous
     # argument 'HEAD'"). Check before any model call and answer with the fix.
-    if decision.workflow in (
-        WorkflowKind.SOLVE, WorkflowKind.PIPELINE, WorkflowKind.FANOUT,
-    ):
+    if decision.workflow in _ISOLATED_WORKFLOWS:
         from .worktree import unborn_head_reason
 
         reason = unborn_head_reason()
@@ -1099,7 +1243,14 @@ def _execute_auto_impl(
             ),
         )
 
-    if decision.workflow == WorkflowKind.FANOUT:
+    if decision.workflow in (WorkflowKind.FANOUT, WorkflowKind.CASCADE):
+        # A cascade route is executed by the TUI's own cascade lane, which plans
+        # before it calls here. Reaching this point means no such lane handled
+        # it, so run the nearest built-in plan-and-fan-out rather than raising --
+        # and say plainly that the route diverged.
+        diverged = (
+            WorkflowKind.FANOUT if decision.workflow is WorkflowKind.CASCADE else None
+        )
         result = run_fanout(
             app,
             prompt,
@@ -1163,7 +1314,7 @@ def _execute_auto_impl(
         return AutoResult(
             decision,
             result.outcome,
-            _format_fanout(decision, result),
+            _format_fanout(decision, result, diverged),
             result.provider,
             route_in + result.input_tokens,
             route_out + result.output_tokens,
