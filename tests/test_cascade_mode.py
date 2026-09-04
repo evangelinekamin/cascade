@@ -426,6 +426,10 @@ def _finished_run(monkeypatch, session):
     result.changed_files = []
     result.spend = None
     result.plan = session.request.plan
+    # A real CascadeResult carries these; left as bare mocks the round note
+    # would compare against a mock and render one into the summary.
+    result.rounds = 1
+    result.stop_reason = ""
     monkeypatch.setattr(runmod, "run_cascade", MagicMock(return_value=result))
 
 
@@ -734,6 +738,9 @@ def _stub_run(monkeypatch, tmp_path, orchestrator):
     result.events, result.changed_files, result.plan = [], [], []
     result.spend, result.run_log_path = None, ""
     result.diff_stat, result.worktree_path = "", ""
+    # A real CascadeResult carries these; left as bare mocks the round note
+    # would compare against a mock and render one into the summary.
+    result.rounds, result.stop_reason = 1, ""
     monkeypatch.setattr(runmod, "run_cascade", MagicMock(return_value=result))
     monkeypatch.setattr(
         plan_session, "save_plan", lambda payload, prompt: str(tmp_path / "plan.json"),

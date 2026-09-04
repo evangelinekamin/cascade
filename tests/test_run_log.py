@@ -298,6 +298,10 @@ def test_the_ledger_links_the_plan_and_base_sha(tmp_path, monkeypatch):
     result.worktree_path = ""
     result.plan = session.request.plan
     result.spend = None
+    # A real CascadeResult carries these; left as bare mocks the round note
+    # would compare against a mock and render one into the summary.
+    result.rounds, result.stop_reason = 1, ""
+
     monkeypatch.setattr(runmod, "run_cascade", MagicMock(return_value=result))
 
     screen = MainScreen.__new__(MainScreen)

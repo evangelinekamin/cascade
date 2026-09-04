@@ -24,10 +24,18 @@ from typing import Callable, Optional
 
 from ..context.cost_source import ESTIMATED
 from .budget import Budget, Spend, budget_for
+from .continuation import (
+    PlanningSpend,
+    max_rounds_for,
+    namespaced,
+    plan_follow_up,
+    round_digest,
+)
 from .dag import CascadeTask, Plan
 from .events import (
     RunEvent,
     RunFinished,
+    RunPhase,
     TaskAction,
     TaskDeclared,
     TaskEscalated,
@@ -83,6 +91,16 @@ class CascadeResult:
     spend: Optional[Spend] = None
     error: str = ""
     run_log_path: str = ""
+    # How many planning-and-waves rounds the run actually took, and -- when it
+    # stopped short of the objective -- the bound that stopped it. A run that
+    # ran out of rounds and one whose orchestrator said the objective was met
+    # are different outcomes, and the summary has to tell them apart.
+    rounds: int = 1
+    stop_reason: str = ""
+    # The orchestrator's own planning turns across the rounds. Its own field
+    # because `spend` is the workers' running total and the caller rolls the two
+    # up under different participants -- a follow-up round is not worker work.
+    planning_spend: PlanningSpend = PlanningSpend()
     _clock: Callable[[], float] = field(default=None, repr=False, compare=False)
 
 
@@ -130,6 +148,12 @@ def run_cascade(
     cancel_token: Optional[CancellationToken] = None,
     run_context=None,
     context: str = "",
+    # The planning model, kept for the turn AFTER the waves: given the original
+    # objective and what the round actually did, it either says the objective is
+    # met or writes the next round. Optional -- without it a run is exactly the
+    # single-round run it always was.
+    orchestrator=None,
+    max_rounds: Optional[int] = None,
     # The run log's forensic extras. plan_path and the recon findings are known
     # to the caller (main.py) before the run starts and are threaded in so the
     # whole log has a single writer and run_started stays the first record.
@@ -143,6 +167,11 @@ def run_cascade(
     # out, the timeout text is fed back to the model as a test failure it cannot
     # fix, and the task escalates to the expensive model to fail again.
     timeout: int = 900,
+    # The repository the run is for. base_sha is captured here and later compared
+    # against this same tree by the automatic landing; reading HEAD from the
+    # process cwd instead only agrees with that by coincidence, and a cwd that
+    # ever moves would silently turn every land into a decline.
+    root: str = ".",
     clock: Optional[Callable[[], float]] = None,
 ) -> CascadeResult:
     """Execute *orchestrator_plan* wave by wave and return the merged result."""
@@ -191,6 +220,8 @@ def run_cascade(
         started: float = 0.0, verify: "tuple[int, int]" = (0, 0),
         outcomes: tuple[TaskOutcome, ...] = (),
         integration_patch: str = "",
+        rounds: int = 1,
+        stop_reason: str = "",
     ) -> CascadeResult:
         emit(RunFinished(
             seconds=max(0.0, now() - started),
@@ -232,13 +263,21 @@ def run_cascade(
                 "cost": spend.cost if spend else 0.0,
                 "cost_estimated": spend.estimated_cost if spend else 0.0,
                 "turns": spend.turns if spend else 0,
+                "rounds": rounds,
+                "stop_reason": stop_reason,
             },
         )
         return CascadeResult(
-            objective=objective, plan=orchestrator_plan, outcomes=outcomes,
+            # Every task the run executed, not just the ones it opened with: a
+            # multi-round run that reported only its first plan disagreed with
+            # its own transcript about how many tasks there were.
+            objective=objective,
+            plan=Plan(tasks=tuple(executed_tasks), notes=orchestrator_plan.notes),
+            outcomes=outcomes,
             passed=passed, outcome=outcome, worktree_path=worktree,
             diff_stat=diff_stat, changed_files=changed, events=tuple(events),
             spend=spend, error=error, run_log_path=run_log.path,
+            rounds=rounds, stop_reason=stop_reason, planning_spend=planning_spend,
         )
 
     def close_out(reason: str) -> None:
@@ -263,11 +302,16 @@ def run_cascade(
 
     started_at = now()
     plan = orchestrator_plan
+    # Declared here, above the first `finish()` call, because finish reports
+    # them on every exit path -- including the ones that fire before a round
+    # has begun.
+    executed_tasks: list[CascadeTask] = list(orchestrator_plan.tasks)
+    planning_spend = PlanningSpend()
 
     # The commit the run starts from, captured once: recorded on run_started and
     # again on run_finished, and later compared to the repo's HEAD by /apply to
     # decide whether the merged patch is stale.
-    base_sha = git_head()
+    base_sha = git_head(root)
 
     # The log's opening record, and the recon findings that produced the plan --
     # both facts the event list never held. Written before the first event so
@@ -294,15 +338,25 @@ def run_cascade(
             },
         )
 
-    for task in plan:
-        emit(TaskDeclared(
-            task_id=task.id, description=task.description, depends_on=task.depends_on,
-        ))
-        if run_context is not None:
-            run_context.declare_task(
-                task.id, task.description,
-                depends_on=task.depends_on, owned_files=task.owns,
-            )
+    def declare(round_plan: Plan) -> None:
+        """Put a round's tasks on the checklist before any of them runs.
+
+        Called once per round rather than once per run: a follow-up round's
+        tasks are as much a part of the plan as the first round's, and a row
+        that appears only when its worker starts reads as a surprise.
+        """
+        for task in round_plan:
+            emit(TaskDeclared(
+                task_id=task.id, description=task.description,
+                depends_on=task.depends_on,
+            ))
+            if run_context is not None:
+                run_context.declare_task(
+                    task.id, task.description,
+                    depends_on=task.depends_on, owned_files=task.owns,
+                )
+
+    declare(plan)
 
     if len(plan) > budget.max_tasks:
         return finish(
@@ -331,6 +385,12 @@ def run_cascade(
             error=str(exc).strip() or "the isolated worktree could not be prepared",
         )
     integration_path = ""
+    # Hoisted out of the round loop: the cancellation and crash paths report
+    # them too, and a three-round run that died in round three used to tell the
+    # user it had been a one-round run.
+    round_index = 0
+    stop_reason = ""
+    superseded: set[str] = set()
     outcomes: list[TaskOutcome] = []
     failed_ids: set[str] = set()
     skipped_ids: set[str] = set()
@@ -374,342 +434,499 @@ def run_cascade(
         if run_context is not None:
             run_context.set_worktree(integration_path)
 
-        waves = plan.waves()
+        def execute_waves(plan: Plan, round_index: int) -> None:
+            """Run one round's plan wave by wave into the integration tree."""
+            waves = plan.waves()
 
-        def strand_from(index: int, reason: str) -> None:
-            """Mark every task from wave *index* onward as skipped, with a reason.
+            def strand_from(index: int, reason: str) -> None:
+                """Mark every task from wave *index* onward as skipped, with a reason.
 
-            A task the run never reached must not sit at pending in the summary:
-            the user would read it as still queued rather than as abandoned.
-            """
-            for later in waves[index:]:
-                for task in later:
-                    if task.id in skipped_ids or task.id in failed_ids:
-                        continue
-                    if any(o.task.id == task.id for o in outcomes):
-                        continue
-                    skipped_ids.add(task.id)
-                    emit(TaskSkipped(task_id=task.id, reason=reason))
-
-        for wave_index, wave in enumerate(waves, start=1):
-            if cancel_token is not None:
-                cancel_token.checkpoint()
-
-            runnable = [t for t in wave if t.id not in skipped_ids]
-            if not runnable:
-                continue
-            if spend.exhausted:
-                strand_from(wave_index - 1, spend.stop_reason())
-                break
-
-            # Each task in this wave starts from everything the run has verified
-            # so far, which is exactly what fanout cannot offer. Worktrees are
-            # prepared serially -- the manager is not thread-safe -- and only the
-            # build loop below runs concurrently.
-            prepared: dict[str, str] = {}
-            unseeded: set[str] = set()
-            seed = manager.diff_patch(integration_path) if wave_index > 1 else ""
-            for order, task in enumerate(runnable, start=1):
-                spot = manager.prepare(f"w{wave_index}_t{order:02d}")
-                if seed:
-                    if manager.apply_patch(spot.path, seed):
-                        # Everything up to here is context, not this task's work;
-                        # without moving the baseline the seed reappears in its
-                        # diff and lands in the integration a second time.
-                        manager.rebaseline(spot.path)
-                    else:
-                        # Running anyway would mean executing a task against a
-                        # tree missing the very work it declared a dependency
-                        # on -- it would either duplicate that work or build on
-                        # something that is not there. Failing loudly is the
-                        # honest outcome, and it strands the right dependents.
-                        unseeded.add(task.id)
-                prepared[task.id] = spot.path
-                if run_context is not None:
-                    run_context.task_status(
-                        task.id, task.description, TaskStatus.PENDING,
-                        owned_files=task.owns, worktree_path=spot.path,
-                    )
-
-            if unseeded:
-                runnable = [t for t in runnable if t.id not in unseeded]
-                for task in plan.tasks:
-                    if task.id not in unseeded:
-                        continue
-                    failed_ids.add(task.id)
-                    reason = "could not start from the earlier waves' work"
-                    # It must land in `outcomes` too, not just in the events. The
-                    # final verdict is computed from outcomes, so a task that
-                    # failed here but was absent from them left a required task
-                    # failing while the run still reported SUCCEEDED.
-                    outcomes.append(TaskOutcome(
-                        task=task, passed=False, integrated=False,
-                        worktree_path=prepared.get(task.id, ""), error=reason,
-                    ))
-                    if run_context is not None:
-                        run_context.task_status(
-                            task.id, task.description, TaskStatus.FAILED,
-                            owned_files=task.owns,
-                            worktree_path=prepared.get(task.id, ""), error=reason,
-                        )
-                    emit(TaskFailed(task_id=task.id, reason=reason))
-                    for stranded in plan.dependents_of(task.id):
-                        if stranded in skipped_ids or stranded in failed_ids:
+                A task the run never reached must not sit at pending in the summary:
+                the user would read it as still queued rather than as abandoned.
+                """
+                for later in waves[index:]:
+                    for task in later:
+                        if task.id in skipped_ids or task.id in failed_ids:
                             continue
-                        skipped_ids.add(stranded)
-                        emit(TaskSkipped(
-                            task_id=stranded,
-                            reason=f"depends on {task.description}, which failed",
-                        ))
+                        if any(o.task.id == task.id for o in outcomes):
+                            continue
+                        skipped_ids.add(task.id)
+                        emit(TaskSkipped(task_id=task.id, reason=reason))
+
+            for wave_index, wave in enumerate(waves, start=1):
+                # Worktree names carry the round so a follow-up round's spots
+                # never collide with the ones round one left behind for forensics.
+                stem = (
+                    f"w{wave_index}" if round_index == 1
+                    else f"r{round_index}w{wave_index}"
+                )
+                if cancel_token is not None:
+                    cancel_token.checkpoint()
+
+                runnable = [t for t in wave if t.id not in skipped_ids]
                 if not runnable:
                     continue
+                if spend.exhausted:
+                    strand_from(wave_index - 1, spend.stop_reason())
+                    break
 
-            def build(task: CascadeTask) -> TaskOutcome:
-                if cancel_token is not None:
-                    cancel_token.checkpoint()
-                path = prepared[task.id]
-                task_started = now()
-                emit(TaskStarted(task_id=task.id, model=worker_model))
-                if run_context is not None:
-                    run_context.task_status(
-                        task.id, task.description, TaskStatus.RUNNING,
-                        model=worker_model, owned_files=task.owns, worktree_path=path,
-                    )
-
-                seen_models: list[str] = []
-
-                def progress(stage: str, detail: str = "") -> None:
-                    # Dock only. Fifteen workers narrating into the transcript is
-                    # the firehose the event split exists to prevent.
-                    emit(TaskAction(
-                        task_id=task.id, action=(detail or stage or "").strip()[:80],
-                    ))
-
-                def credit_tokens(
-                    input_tokens: int, output_tokens: int,
-                    cache_read: int = 0, cache_write: int = 0,
-                ) -> None:
-                    spend.credit(
-                        input_tokens=input_tokens, output_tokens=output_tokens,
-                        cache_read=cache_read, cache_write=cache_write,
-                    )
-
-                try:
-                    result, models_used, _providers, *_rest = run_verified_task(
-                        _clone(worker_provider),
-                        path,
-                        task.prompt,
-                        test_cmd,
-                        bulk_model=worker_model,
-                        frontier_model=escalation_model or worker_model,
-                        max_iterations=budget.max_retries + 1,
-                        max_rounds=budget.max_rounds,
-                        escalate=bool(escalation_provider or escalation_model),
-                        escalate_after=1,
-                        escalation_provider=_clone(escalation_provider),
-                        escalation_model=escalation_model or None,
-                        timeout=timeout,
-                        on_progress=progress,
-                        on_tokens=credit_tokens,
-                        on_cost=lambda amount, source=ESTIMATED: spend.credit(
-                            cost=amount, cost_source=source,
-                        ),
-                        on_turns=lambda rounds: spend.credit(turns=rounds),
-                        cancel_token=cancel_token,
-                        context=context,
-                    )
-                    seen_models = list(models_used or ())
-                    # The per-attempt verification history the run otherwise
-                    # discards: each iteration's pass/fail with its test output
-                    # in a sidecar, so a failed task's "why" survives the run.
-                    for attempt in getattr(result, "attempts", ()) or ():
-                        output_path = run_log.write_attempt(
-                            task.id, attempt.iteration, attempt.test_output,
+                # Each task in this wave starts from everything the run has verified
+                # so far, which is exactly what fanout cannot offer. Worktrees are
+                # prepared serially -- the manager is not thread-safe -- and only the
+                # build loop below runs concurrently.
+                prepared: dict[str, str] = {}
+                unseeded: set[str] = set()
+                # Round two's first wave is seeded too: its workers must start
+                # from the merged result of round one, not from the original base --
+                # that is the whole difference between a follow-up round and a
+                # second, unrelated run.
+                started_from_integration = wave_index > 1 or round_index > 1
+                seed = (
+                    manager.diff_patch(integration_path)
+                    if started_from_integration else ""
+                )
+                for order, task in enumerate(runnable, start=1):
+                    spot = manager.prepare(f"{stem}_t{order:02d}")
+                    if seed:
+                        if manager.apply_patch(spot.path, seed):
+                            # Everything up to here is context, not this task's work;
+                            # without moving the baseline the seed reappears in its
+                            # diff and lands in the integration a second time.
+                            manager.rebaseline(spot.path)
+                        else:
+                            # Running anyway would mean executing a task against a
+                            # tree missing the very work it declared a dependency
+                            # on -- it would either duplicate that work or build on
+                            # something that is not there. Failing loudly is the
+                            # honest outcome, and it strands the right dependents.
+                            unseeded.add(task.id)
+                    prepared[task.id] = spot.path
+                    if run_context is not None:
+                        run_context.task_status(
+                            task.id, task.description, TaskStatus.PENDING,
+                            owned_files=task.owns, worktree_path=spot.path,
                         )
+
+                if unseeded:
+                    runnable = [t for t in runnable if t.id not in unseeded]
+                    for task in plan.tasks:
+                        if task.id not in unseeded:
+                            continue
+                        failed_ids.add(task.id)
+                        reason = "could not start from the earlier waves' work"
+                        # It must land in `outcomes` too, not just in the events. The
+                        # final verdict is computed from outcomes, so a task that
+                        # failed here but was absent from them left a required task
+                        # failing while the run still reported SUCCEEDED.
+                        outcomes.append(TaskOutcome(
+                            task=task, passed=False, integrated=False,
+                            worktree_path=prepared.get(task.id, ""), error=reason,
+                        ))
+                        if run_context is not None:
+                            run_context.task_status(
+                                task.id, task.description, TaskStatus.FAILED,
+                                owned_files=task.owns,
+                                worktree_path=prepared.get(task.id, ""), error=reason,
+                            )
+                        emit(TaskFailed(task_id=task.id, reason=reason))
+                        for stranded in plan.dependents_of(task.id):
+                            if stranded in skipped_ids or stranded in failed_ids:
+                                continue
+                            skipped_ids.add(stranded)
+                            emit(TaskSkipped(
+                                task_id=stranded,
+                                reason=f"depends on {task.description}, which failed",
+                            ))
+                    if not runnable:
+                        continue
+
+                def build(task: CascadeTask) -> TaskOutcome:
+                    if cancel_token is not None:
+                        cancel_token.checkpoint()
+                    path = prepared[task.id]
+                    task_started = now()
+                    emit(TaskStarted(task_id=task.id, model=worker_model))
+                    if run_context is not None:
+                        run_context.task_status(
+                            task.id, task.description, TaskStatus.RUNNING,
+                            model=worker_model, owned_files=task.owns, worktree_path=path,
+                        )
+
+                    seen_models: list[str] = []
+
+                    def progress(stage: str, detail: str = "") -> None:
+                        # Dock only. Fifteen workers narrating into the transcript is
+                        # the firehose the event split exists to prevent.
+                        emit(TaskAction(
+                            task_id=task.id, action=(detail or stage or "").strip()[:80],
+                        ))
+
+                    def credit_tokens(
+                        input_tokens: int, output_tokens: int,
+                        cache_read: int = 0, cache_write: int = 0,
+                    ) -> None:
+                        spend.credit(
+                            input_tokens=input_tokens, output_tokens=output_tokens,
+                            cache_read=cache_read, cache_write=cache_write,
+                        )
+
+                    try:
+                        result, models_used, _providers, *_rest = run_verified_task(
+                            _clone(worker_provider),
+                            path,
+                            task.prompt,
+                            test_cmd,
+                            bulk_model=worker_model,
+                            frontier_model=escalation_model or worker_model,
+                            max_iterations=budget.max_retries + 1,
+                            max_rounds=budget.max_rounds,
+                            # A worker whose provider keeps dropping the stream
+                            # is retried, not lost; the tier decides how much
+                            # patience that is worth before the task is abandoned.
+                            max_transport_failures=budget.max_transport_failures,
+                            escalate=bool(escalation_provider or escalation_model),
+                            escalate_after=1,
+                            escalation_provider=_clone(escalation_provider),
+                            escalation_model=escalation_model or None,
+                            timeout=timeout,
+                            on_progress=progress,
+                            on_tokens=credit_tokens,
+                            on_cost=lambda amount, source=ESTIMATED: spend.credit(
+                                cost=amount, cost_source=source,
+                            ),
+                            on_turns=lambda rounds: spend.credit(turns=rounds),
+                            cancel_token=cancel_token,
+                            context=context,
+                        )
+                        seen_models = list(models_used or ())
+                        # The per-attempt verification history the run otherwise
+                        # discards: each iteration's pass/fail with its test output
+                        # in a sidecar, so a failed task's "why" survives the run.
+                        for attempt in getattr(result, "attempts", ()) or ():
+                            output_path = run_log.write_attempt(
+                                task.id, attempt.iteration, attempt.test_output,
+                            )
+                            run_log.append(
+                                kind="attempt",
+                                task=task.id,
+                                data={
+                                    "iteration": attempt.iteration,
+                                    "passed": attempt.passed,
+                                    "output_path": output_path,
+                                    "response_chars": len(attempt.agent_response or ""),
+                                },
+                            )
+                        # Escalation is a product event: the bill just changed.
+                        if len(seen_models) > 1 and seen_models[-1] != seen_models[0]:
+                            emit(TaskEscalated(
+                                task_id=task.id,
+                                from_model=seen_models[0],
+                                to_model=seen_models[-1],
+                                retry=len(seen_models) - 1,
+                                max_retries=budget.max_retries,
+                            ))
+                        snapshot = manager.capture_snapshot(path)
+                        changed = tuple(snapshot.changed_files)
+                        error = getattr(result, "error", "") or ""
+                        verified, error = _annotate_verification(
+                            error, result.passed, verification_kind,
+                        )
+                        # A verified task that changed nothing is a no-op, not
+                        # a failure: "establish a green baseline" on an already
+                        # clean tree is exactly the work, done. Calling that a
+                        # failure is what killed whole runs 0/1.
+                        passed = verified
+                        if verified and not changed:
+                            no_change = "no changes needed"
+                            error = f"{error}; {no_change}" if error else no_change
+                        return TaskOutcome(
+                            task=task, passed=passed, models_used=tuple(seen_models),
+                            changed_files=changed, worktree_path=path,
+                            seconds=max(0.0, now() - task_started), error=error,
+                        )
+                    except RunCancelled:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - one task, not the run
+                        return TaskOutcome(
+                            task=task, passed=False, models_used=tuple(seen_models),
+                            worktree_path=path, seconds=max(0.0, now() - task_started),
+                            error=str(exc),
+                        )
+
+                width = max(1, min(len(runnable), budget.max_parallel))
+                with ThreadPoolExecutor(max_workers=width) as pool:
+                    wave_results = list(pool.map(build, runnable))
+
+                # Integration is serial and in plan order, so a run is reproducible
+                # and two workers never race to write the same integration tree.
+                for result in wave_results:
+                    if cancel_token is not None:
+                        cancel_token.checkpoint()
+                    integrated = False
+                    error = result.error
+                    landed_dropped: list[str] = []
+                    if result.passed and not result.changed_files:
+                        # Nothing to merge: a no-op task is complete on arrival.
+                        # Handing an empty patch to apply_patch would fail and
+                        # report a phantom "integration conflict".
+                        integrated = True
+                    elif result.passed:
+                        whole = manager.diff_patch(result.worktree_path)
+                        integrated = manager.apply_patch(integration_path, whole)
+                        if not integrated and result.task.owns:
+                            # The conflict is usually not over the task's work. Running
+                            # the tests regenerates lockfiles and build outputs, and
+                            # those land in the diff of every task that ran them --
+                            # so the second task to integrate collides on a file no
+                            # task ever claimed, and its entire contribution is
+                            # thrown away. Ownership already says which files are
+                            # this task's; retry with just those.
+                            owned = manager.diff_patch(
+                                result.worktree_path, only=result.task.owns,
+                            )
+                            if owned.strip() and owned != whole:
+                                integrated = manager.apply_patch(integration_path, owned)
+                                if integrated:
+                                    # Landing a subset silently is the worst outcome
+                                    # available here: the run reports the task green
+                                    # while work it actually did is missing, and the
+                                    # first sign is something downstream failing for
+                                    # no visible reason. Name the dropped paths.
+                                    dropped = _dropped_paths(whole, owned)
+                                    landed_dropped = dropped
+                                    if dropped:
+                                        error = (
+                                            "landed only what it owns; not merged: "
+                                            + ", ".join(dropped[:6])
+                                            + (
+                                                f" (+{len(dropped) - 6} more)"
+                                                if len(dropped) > 6 else ""
+                                            )
+                                        )
+                        if not integrated:
+                            error = error or "integration conflict"
+                        # What landed, as a first-class fact rather than an error
+                        # string: the full diff to a sidecar, plus which files
+                        # actually merged and which were dropped on a partial land.
+                        patch_path = run_log.write_patch(result.task.id, whole)
                         run_log.append(
-                            kind="attempt",
-                            task=task.id,
+                            kind="landed",
+                            task=result.task.id,
+                            body=error if landed_dropped else "",
                             data={
-                                "iteration": attempt.iteration,
-                                "passed": attempt.passed,
-                                "output_path": output_path,
-                                "response_chars": len(attempt.agent_response or ""),
+                                "files": list(result.changed_files),
+                                "patch_path": patch_path,
+                                "integrated": integrated,
+                                "dropped": landed_dropped,
                             },
                         )
-                    # Escalation is a product event: the bill just changed.
-                    if len(seen_models) > 1 and seen_models[-1] != seen_models[0]:
-                        emit(TaskEscalated(
-                            task_id=task.id,
-                            from_model=seen_models[0],
-                            to_model=seen_models[-1],
-                            retry=len(seen_models) - 1,
-                            max_retries=budget.max_retries,
+                    outcomes.append(TaskOutcome(
+                        task=result.task, passed=result.passed, integrated=integrated,
+                        models_used=result.models_used, changed_files=result.changed_files,
+                        worktree_path=result.worktree_path, seconds=result.seconds,
+                        error=error,
+                    ))
+
+                    if integrated:
+                        emit(TaskFinished(
+                            task_id=result.task.id, seconds=result.seconds,
+                            diffstat=f"{len(result.changed_files)} file(s)",
                         ))
-                    snapshot = manager.capture_snapshot(path)
-                    changed = tuple(snapshot.changed_files)
-                    error = getattr(result, "error", "") or ""
-                    verified, error = _annotate_verification(
-                        error, result.passed, verification_kind,
-                    )
-                    passed = verified and bool(changed)
-                    if verified and not changed:
-                        error = error or "verification passed but nothing changed"
-                    return TaskOutcome(
-                        task=task, passed=passed, models_used=tuple(seen_models),
-                        changed_files=changed, worktree_path=path,
-                        seconds=max(0.0, now() - task_started), error=error,
-                    )
-                except RunCancelled:
-                    raise
-                except Exception as exc:  # noqa: BLE001 - one task, not the run
-                    return TaskOutcome(
-                        task=task, passed=False, models_used=tuple(seen_models),
-                        worktree_path=path, seconds=max(0.0, now() - task_started),
-                        error=str(exc),
-                    )
-
-            width = max(1, min(len(runnable), budget.max_parallel))
-            with ThreadPoolExecutor(max_workers=width) as pool:
-                wave_results = list(pool.map(build, runnable))
-
-            # Integration is serial and in plan order, so a run is reproducible
-            # and two workers never race to write the same integration tree.
-            for result in wave_results:
-                if cancel_token is not None:
-                    cancel_token.checkpoint()
-                integrated = False
-                error = result.error
-                landed_dropped: list[str] = []
-                if result.passed:
-                    whole = manager.diff_patch(result.worktree_path)
-                    integrated = manager.apply_patch(integration_path, whole)
-                    if not integrated and result.task.owns:
-                        # The conflict is usually not over the task's work. Running
-                        # the tests regenerates lockfiles and build outputs, and
-                        # those land in the diff of every task that ran them --
-                        # so the second task to integrate collides on a file no
-                        # task ever claimed, and its entire contribution is
-                        # thrown away. Ownership already says which files are
-                        # this task's; retry with just those.
-                        owned = manager.diff_patch(
-                            result.worktree_path, only=result.task.owns,
+                        status = TaskStatus.INTEGRATED
+                    else:
+                        failed_ids.add(result.task.id)
+                        emit(TaskFailed(
+                            task_id=result.task.id,
+                            reason=error or "did not pass verification",
+                        ))
+                        status = TaskStatus.FAILED
+                        for stranded in plan.dependents_of(result.task.id):
+                            if stranded in skipped_ids or stranded in failed_ids:
+                                continue
+                            skipped_ids.add(stranded)
+                            emit(TaskSkipped(
+                                task_id=stranded,
+                                reason=f"depends on {result.task.description}, which failed",
+                            ))
+                    if run_context is not None:
+                        run_context.task_status(
+                            result.task.id, result.task.description, status,
+                            model=result.models_used[-1] if result.models_used else "",
+                            owned_files=result.task.owns,
+                            worktree_path=result.worktree_path, error=error,
+                            metadata={"changed_files": list(result.changed_files)},
                         )
-                        if owned.strip() and owned != whole:
-                            integrated = manager.apply_patch(integration_path, owned)
-                            if integrated:
-                                # Landing a subset silently is the worst outcome
-                                # available here: the run reports the task green
-                                # while work it actually did is missing, and the
-                                # first sign is something downstream failing for
-                                # no visible reason. Name the dropped paths.
-                                dropped = _dropped_paths(whole, owned)
-                                landed_dropped = dropped
-                                if dropped:
-                                    error = (
-                                        "landed only what it owns; not merged: "
-                                        + ", ".join(dropped[:6])
-                                        + (
-                                            f" (+{len(dropped) - 6} more)"
-                                            if len(dropped) > 6 else ""
-                                        )
-                                    )
-                    if not integrated:
-                        error = error or "integration conflict"
-                    # What landed, as a first-class fact rather than an error
-                    # string: the full diff to a sidecar, plus which files
-                    # actually merged and which were dropped on a partial land.
-                    patch_path = run_log.write_patch(result.task.id, whole)
-                    run_log.append(
-                        kind="landed",
-                        task=result.task.id,
-                        body=error if landed_dropped else "",
-                        data={
-                            "files": list(result.changed_files),
-                            "patch_path": patch_path,
-                            "integrated": integrated,
-                            "dropped": landed_dropped,
-                        },
-                    )
-                outcomes.append(TaskOutcome(
-                    task=result.task, passed=result.passed, integrated=integrated,
-                    models_used=result.models_used, changed_files=result.changed_files,
-                    worktree_path=result.worktree_path, seconds=result.seconds,
-                    error=error,
-                ))
-
-                if integrated:
-                    emit(TaskFinished(
-                        task_id=result.task.id, seconds=result.seconds,
-                        diffstat=f"{len(result.changed_files)} file(s)",
-                    ))
-                    status = TaskStatus.INTEGRATED
-                else:
-                    failed_ids.add(result.task.id)
-                    emit(TaskFailed(
-                        task_id=result.task.id,
-                        reason=error or "did not pass verification",
-                    ))
-                    status = TaskStatus.FAILED
-                    for stranded in plan.dependents_of(result.task.id):
-                        if stranded in skipped_ids or stranded in failed_ids:
-                            continue
-                        skipped_ids.add(stranded)
-                        emit(TaskSkipped(
-                            task_id=stranded,
-                            reason=f"depends on {result.task.description}, which failed",
-                        ))
-                if run_context is not None:
-                    run_context.task_status(
-                        result.task.id, result.task.description, status,
-                        model=result.models_used[-1] if result.models_used else "",
-                        owned_files=result.task.owns,
-                        worktree_path=result.worktree_path, error=error,
-                        metadata={"changed_files": list(result.changed_files)},
-                    )
 
         # The merged whole has to pass on its own: each task verified against a
         # different base, so green parts do not imply a green sum.
-        merged_any = any(o.integrated for o in outcomes)
-        if not merged_any:
-            snapshot = manager.capture_snapshot(integration_path)
-            return finish(
-                passed=False, outcome=RunOutcome.FAILED, worktree=integration_path,
-                diff_stat=snapshot.diff_stat, started=started_at,
-                outcomes=tuple(outcomes),
-                error="no task produced a verified change",
-            )
+        def evaluate() -> tuple:
+            """Test the merged tree and read the verdict off it.
 
-        _output, returncode = (
-            _run_tests_in(test_cmd, integration_path, timeout, cancel_token)
-            if cancel_token is not None
-            else _run_tests_in(test_cmd, integration_path, timeout)
+            Run once per round, because the answer is what decides whether there
+            is anything left to do -- and the orchestrator's follow-up turn is
+            worth nothing if it cannot be told whether the merge is green.
+            """
+            _output, returncode = (
+                _run_tests_in(test_cmd, integration_path, timeout, cancel_token)
+                if cancel_token is not None
+                else _run_tests_in(test_cmd, integration_path, timeout)
+            )
+            snapshot = manager.capture_snapshot(integration_path)
+            # A task a later round re-planned is not a hole in this run: the
+            # orchestrator read its failure and decided what to do about it, so
+            # holding its original id against the verdict would make a run that
+            # recovered report itself as partial forever.
+            stranded = skipped_ids - superseded
+            required_done = all(
+                not o.task.required or o.integrated or o.task.id in superseded
+                for o in outcomes
+            ) and not stranded
+            # A run whose every task was a no-op legitimately leaves an empty
+            # integration diff; only a run that DID produce work owes one.
+            all_noop = bool(outcomes) and not any(
+                outcome_.changed_files for outcome_ in outcomes
+            )
+            passed = (
+                returncode == 0
+                and required_done
+                and (bool(snapshot.changed_files) or all_noop)
+            )
+            outcome = (
+                RunOutcome.SUCCEEDED if passed
+                else RunOutcome.PARTIAL if any(o.integrated for o in outcomes)
+                else RunOutcome.FAILED
+            )
+            # `passed` is a conjunction of three separate things, so naming only
+            # the last of them mislabels the other two. A run whose merged tree
+            # tested green but whose first wave stranded everything downstream
+            # reported "did not pass verification", pointing at the one part
+            # that worked.
+            unlanded = [
+                outcome_.task for outcome_ in outcomes
+                if outcome_.task.required
+                and not outcome_.integrated
+                and outcome_.task.id not in superseded
+            ]
+            if passed:
+                run_error = ""
+            elif returncode != 0:
+                run_error = "the merged result did not pass verification"
+            elif not snapshot.changed_files and not all_noop:
+                run_error = "no task produced a change to verify"
+            else:
+                run_error = _unlanded_summary(unlanded, len(stranded))
+            return returncode, snapshot, passed, outcome, run_error
+
+        # A round is a plan plus the waves that execute it. The first one is the
+        # orchestrator's original plan; every later one is its answer to what
+        # the previous round actually did.
+        allowed_rounds = max(
+            1,
+            max_rounds if max_rounds is not None else max_rounds_for(budget.tier),
         )
-        snapshot = manager.capture_snapshot(integration_path)
-        required_done = all(
-            not o.task.required or o.integrated for o in outcomes
-        ) and not skipped_ids
-        passed = returncode == 0 and required_done and bool(snapshot.changed_files)
-        outcome = (
-            RunOutcome.SUCCEEDED if passed
-            else RunOutcome.PARTIAL if merged_any
-            else RunOutcome.FAILED
-        )
-        # `passed` is a conjunction of three separate things, so naming only the
-        # last of them mislabels the other two. A run whose merged tree tested
-        # green but whose first wave stranded everything downstream reported
-        # "did not pass verification", pointing at the one part that worked.
-        unlanded = [
-            outcome_.task for outcome_ in outcomes
-            if outcome_.task.required and not outcome_.integrated
-        ]
-        if passed:
-            run_error = ""
-        elif returncode != 0:
-            run_error = "the merged result did not pass verification"
-        elif not snapshot.changed_files:
-            run_error = "no task produced a change to verify"
-        else:
-            run_error = _unlanded_summary(unlanded, len(skipped_ids))
+        round_plan = plan
+
+        while True:
+            round_index += 1
+            if round_index > 1:
+                emit(RunPhase(
+                    phase=f"round {round_index} of {allowed_rounds}",
+                    detail=round_plan.notes or objective,
+                ))
+                run_log.append(
+                    kind="round",
+                    body=round_plan.notes,
+                    data={
+                        "round": round_index,
+                        "tasks": [task.id for task in round_plan.tasks],
+                        "superseded": sorted(superseded),
+                    },
+                )
+                declare(round_plan)
+
+            landed_before = sum(1 for o in outcomes if o.integrated)
+            execute_waves(round_plan, round_index)
+            landed_now = sum(1 for o in outcomes if o.integrated)
+
+            if not landed_now:
+                snapshot = manager.capture_snapshot(integration_path)
+                return finish(
+                    passed=False, outcome=RunOutcome.FAILED,
+                    worktree=integration_path, diff_stat=snapshot.diff_stat,
+                    started=started_at, outcomes=tuple(outcomes),
+                    error="no task produced a verified change",
+                    rounds=round_index, stop_reason=stop_reason,
+                )
+
+            returncode, snapshot, passed, outcome, run_error = evaluate()
+            if passed or orchestrator is None:
+                break
+            if round_index >= allowed_rounds:
+                stop_reason = (
+                    f"stopped after {allowed_rounds} round(s) with the objective "
+                    "not yet met; re-run to continue"
+                )
+                break
+            # Motion is not progress. A round that merged nothing new will not
+            # merge anything next time either, and an unattended loop that
+            # cannot tell the difference is how a budget disappears.
+            if landed_now == landed_before:
+                stop_reason = (
+                    f"round {round_index} landed nothing new; "
+                    "stopping rather than repeating it"
+                )
+                break
+            if spend.exhausted:
+                stop_reason = spend.stop_reason()
+                break
+
+            answer = plan_follow_up(
+                orchestrator,
+                objective,
+                round_digest(
+                    objective, events,
+                    round_index=round_index,
+                    merged_green=returncode == 0,
+                    merged_error=run_error,
+                    superseded=superseded,
+                ),
+                context=context,
+            )
+            # The planning turn is the run's own spend: it was the run's idea,
+            # it is billed to the user, and a ceiling that cannot see it is not
+            # a ceiling on what the run costs.
+            planning_spend = planning_spend.add(answer.spend)
+            spend.credit(
+                cost=answer.spend.cost,
+                input_tokens=answer.spend.input_tokens,
+                output_tokens=answer.spend.output_tokens,
+                cost_source=answer.spend.cost_source,
+                cache_read=answer.spend.cache_read,
+                cache_write=answer.spend.cache_write,
+                turns=answer.spend.turns,
+            )
+            follow_up, notes, planning_error = answer.plan, answer.notes, answer.error
+            if follow_up is None:
+                # No plan is the ordinary end of a run: the orchestrator has
+                # looked at the result and says there is nothing left it can do.
+                stop_reason = planning_error or notes
+                break
+            follow_up = namespaced(follow_up, round_index + 1)
+            if len(follow_up) > budget.max_tasks:
+                stop_reason = (
+                    f"the follow-up plan has {len(follow_up)} tasks but the "
+                    f"{budget.tier} budget allows {budget.max_tasks}"
+                )
+                break
+            # Only what the orchestrator NAMED. It is told it may abandon a
+            # failure, so forgiving every id it did not re-plan turned the
+            # verdict into a formality: a run could report SUCCEEDED with
+            # required tasks silently dropped. An id it does not claim keeps
+            # counting, and `_unlanded_summary` names it.
+            superseded |= (failed_ids | skipped_ids) & set(answer.supersedes)
+            executed_tasks.extend(follow_up.tasks)
+            round_plan = follow_up
+
         return finish(
             passed=passed, outcome=outcome, worktree=integration_path,
             diff_stat=snapshot.diff_stat, changed=tuple(snapshot.changed_files),
@@ -719,6 +936,7 @@ def run_cascade(
             # outcome), could report a negative count of passing tasks.
             verify=(sum(1 for o in outcomes if o.integrated), len(outcomes)),
             error=run_error, integration_patch=merged_patch(),
+            rounds=round_index, stop_reason="" if passed else stop_reason,
         )
     except RunCancelled as exc:
         close_out("cancelled")
@@ -726,6 +944,7 @@ def run_cascade(
             passed=False, outcome=RunOutcome.CANCELLED, worktree=integration_path,
             started=started_at, outcomes=tuple(outcomes), error=str(exc) or "cancelled",
             integration_patch=merged_patch(),
+            rounds=max(1, round_index), stop_reason=stop_reason or "cancelled",
         )
     except Exception as exc:  # noqa: BLE001 - the run ends, but it ends properly
         # Anything raised between waves -- a worktree that could not be created,
@@ -738,6 +957,7 @@ def run_cascade(
             passed=False, outcome=RunOutcome.FAILED, worktree=integration_path,
             started=started_at, outcomes=tuple(outcomes), error=str(exc),
             integration_patch=merged_patch(),
+            rounds=max(1, round_index), stop_reason=str(exc),
         )
     finally:
         try:

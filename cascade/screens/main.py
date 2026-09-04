@@ -172,6 +172,40 @@ def _joined(*blocks: str) -> str:
     return "\n\n".join(block.strip() for block in blocks if block and block.strip())
 
 
+def _without_land_hint(summary: str) -> str:
+    """The run summary minus its "land: /apply <id>" row.
+
+    A run that lands itself has already run that command; printing it beside
+    "Applied cascade run ..." gives the user two contradictory instructions
+    about the same diff. The row is dropped rather than rewritten because the
+    "Applied ..." line that follows already says what happened.
+    """
+    kept = [
+        line for line in summary.split("\n")
+        if not line.strip().startswith("land: ")
+    ]
+    return "\n".join(kept)
+
+
+def _rounds_note(result) -> str:
+    """What a multi-round run did beyond its first plan, and why it stopped.
+
+    The event transcript renders waves, not rounds, so a run that re-planned
+    twice looks the same as one that got it right first time. And a run that
+    stopped on a budget or a round cap has a reason the user needs in order to
+    decide whether to ask for more; a single-round success has nothing to add
+    and says nothing.
+    """
+    rounds = getattr(result, "rounds", 1) or 1
+    reason = (getattr(result, "stop_reason", "") or "").strip()
+    lines = []
+    if rounds > 1:
+        lines.append(f"{rounds} rounds: the orchestrator re-planned after each one.")
+    if reason:
+        lines.append(f"Stopped: {reason}")
+    return "\n".join(lines)
+
+
 def describe_run_failure(
     error: str, *, launched: bool, plan_path: str = "",
 ) -> str:
@@ -1041,7 +1075,12 @@ class MainScreen(Screen):
             )
             return
 
-        from ..swarm.auto import WorkflowKind, select_workflow, should_auto_orchestrate
+        from ..swarm.auto import (
+            WorkflowKind,
+            announced_actual,
+            select_workflow,
+            should_auto_orchestrate,
+        )
 
         if should_auto_orchestrate(cli_app, self._mode):
             _call(self._on_stream_activity, "selecting workflow...")
@@ -1083,7 +1122,7 @@ class MainScreen(Screen):
                 # turn has none of the three. Posting it for every route left
                 # an ordinary answer preceded by a permanent promise of work
                 # that never happened.
-                _call(self._announce_route, decision)
+                _call(self._announce_route, decision, announced_actual(decision))
                 # The focused lane runs the bare prompt in a fresh worktree, so a
                 # referential request ("fix the errors codex found") needs the
                 # referent carried in explicitly -- the current turn is already
@@ -1550,6 +1589,15 @@ class MainScreen(Screen):
                 recon_findings=report.findings,
                 recon_rounds=report.rounds,
                 recon_error=report.error,
+                # The tree the patch will be judged stale against.
+                root=self.app.state.cwd or ".",
+                # Keep going until the objective is met, not until the first
+                # wave is over: after each round the orchestrator reads what
+                # landed and either says it is done or writes the next plan.
+                # A fresh lane, deliberately -- the planning turn's own
+                # last_usage is read below to price the plan, and reusing that
+                # instance would overwrite it with the follow-up's.
+                orchestrator=lane(ORCHESTRATOR),
             )
             live_run.checkpoint()
             # This session watched the run happen, so bare /apply may reach for
@@ -1558,12 +1606,51 @@ class MainScreen(Screen):
             # to disk simply is not registered.
             log_path = str(getattr(result, "run_log_path", "") or "")
             handler = self._command_handler()
-            if handler is not None and log_path:
-                handler.note_cascade_run(Path(log_path).parent.name)
+            run_log_id = Path(log_path).parent.name if log_path else ""
+            if handler is not None and run_log_id:
+                handler.note_cascade_run(run_log_id)
+
+            # Ask before printing: a run that is about to land itself must not
+            # also print the command that lands it. The predicate reads the same
+            # gate the landing does, so the two cannot disagree.
+            landable = (RunOutcome.SUCCEEDED, RunOutcome.PARTIAL)
+            land_cwd = self.app.state.cwd or "."
+            will_land = (
+                handler is not None
+                and bool(run_log_id)
+                and result.outcome in landable
+                and handler.can_auto_land(run_log_id, land_cwd)
+            )
 
             summary = "\n".join(transcript_lines(result.events))
+            if will_land:
+                summary = _without_land_hint(summary)
+            # A multi-round run has to say so: the transcript alone reads as one
+            # long wave, and a run that stopped early owes the user the reason
+            # rather than a silently short result.
+            summary = _joined(summary, _rounds_note(result))
             shown.append(summary)
             self._emit_for_run(run, self._on_stream_chunk, summary)
+            # Land it. A run that stops at "land: /apply <id>" has finished the
+            # work and then handed the last, mechanical step back to the user;
+            # when the run was built on the commit the tree is still sitting on,
+            # there is nothing left to decide. auto_land_cascade_run declines
+            # (leaving the hint above standing) whenever that is not true.
+            if will_land:
+                # A partial run names what it left behind. `integrated` is the
+                # honest test: a task can pass in its worktree and still lose
+                # its merge, and the user needs the tasks, not the outcomes.
+                unlanded = tuple(
+                    outcome.task.description or outcome.task.id
+                    for outcome in result.outcomes
+                    if not outcome.integrated
+                )
+                self.app.call_from_thread(
+                    handler.auto_land_cascade_run,
+                    run_log_id,
+                    land_cwd,
+                    unlanded,
+                )
             # What is persisted must match what was shown -- the whole turn,
             # not its conclusion. Recording only the summary dropped the plan
             # block; recording plan and summary dropped the orchestrator's
@@ -2443,7 +2530,7 @@ class MainScreen(Screen):
             if "escalat" in activity.lower():
                 self._thinking.set_run(escalation=f"↑ {activity}")
 
-    def _announce_route(self, decision) -> None:
+    def _announce_route(self, decision, actual=None) -> None:
         """Post the route as one transcript row, the moment it is decided.
 
         The reason used to ride the RESULT, so it reached the user after the
@@ -2459,6 +2546,7 @@ class MainScreen(Screen):
             return
         row = route_decision_line(
             decision, lane=lane_description(workflow), stop_hint="esc stops it",
+            actual=actual,
         )
         try:
             chat = self.query_one(ChatHistory)

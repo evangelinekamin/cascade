@@ -751,3 +751,26 @@ def test_a_setup_failure_inside_a_repo_is_not_diagnosed_as_a_missing_repo(
     assert "nothing in your working tree changed" in result.error
     assert "not a git repository" not in result.error
     assert any(type(e).__name__ == "RunFinished" for e in result.events)
+
+
+def test_a_worker_inherits_the_tier_s_transport_patience(repo, harness, monkeypatch):
+    """The tier decides how many provider drops a task is worth, not the default.
+
+    solve.py defaults to 2; the thorough tier buys 3, and that only takes effect
+    if this module threads the budget's own number through to the worker.
+    """
+    import cascade.swarm.cascade_run as mod
+    from cascade.swarm.budget import budget_for
+
+    seen = {}
+    real = mod.run_verified_task
+
+    def recording(*args, **kwargs):
+        seen["limit"] = kwargs.get("max_transport_failures")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "run_verified_task", recording)
+
+    _run(_plan(_task("1")), budget_tier="thorough")
+
+    assert seen["limit"] == budget_for("thorough").max_transport_failures == 3

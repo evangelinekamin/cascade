@@ -94,7 +94,16 @@ def _digest(run_id: str) -> str:
     lines.extend(dropped_rows or ["  Nothing dropped."])
 
     lines.append("")
-    if details["integration_patch"]:
+    # Landing state first: a run that already reached the tree must not be told
+    # to apply its patch again -- git would reject the replay with "patch does
+    # not apply", which reads like the run itself broke.
+    if details["landed_at"]:
+        files = ", ".join(details["landed_files"]) or "files not recorded"
+        lines.append(
+            f"This run's changes were already applied to the working tree at "
+            f"{details['landed_at']} ({files}). Do not apply them again."
+        )
+    elif details["integration_patch"]:
         lines.append(
             f"An integration patch is available; apply it with /apply {_short(resolved, 8)}."
         )

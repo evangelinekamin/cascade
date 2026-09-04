@@ -193,6 +193,10 @@ def _drive_cascade(app, screen, monkeypatch, planner=None):
         result.plan = kwargs["orchestrator_plan"]
         result.spend = None
         result.outcome = RunOutcome.SUCCEEDED
+        # A real CascadeResult carries these; a bare MagicMock would answer
+        # comparisons with a mock and the summary would render one.
+        result.rounds = 1
+        result.stop_reason = ""
         return result
 
     monkeypatch.setattr(run_mod, "run_cascade", run_cascade)
