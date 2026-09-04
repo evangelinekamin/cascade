@@ -295,6 +295,54 @@ def _resolve_run_dir(run_id: str) -> Optional[Path]:
     return matches[0] if len(matches) == 1 else None
 
 
+# A landed run records the fact in a sidecar rather than in log.jsonl: the log
+# is immutable history written by the run itself, and landing happens after the
+# run is over, from a different process lifetime. Keeping it out of the log also
+# means reading "has this landed?" costs one small file, not a full log parse.
+_LANDED = "landed.json"
+
+
+def landed_state(run_id: str) -> Optional[dict[str, Any]]:
+    """When and what a run landed, or None if it never has.
+
+    Never raises: an unreadable or corrupt sidecar reads as "not landed", which
+    is the answer that lets the user retry rather than the one that blocks them.
+    """
+    run_dir = _resolve_run_dir(run_id)
+    return _landed_state_of(run_dir) if run_dir is not None else None
+
+
+def _landed_state_of(run_dir: Path) -> Optional[dict[str, Any]]:
+    try:
+        data = json.loads((run_dir / _LANDED).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def mark_landed(run_id: str, files: "tuple[str, ...] | list[str]" = ()) -> str:
+    """Record that a run's integration diff reached a working tree.
+
+    Returns the ISO timestamp written, or '' when it could not be recorded.
+    This is what makes landing idempotent: a diff already applied to the tree it
+    was built for will not apply a second time -- git rejects it with "patch
+    does not apply" -- so a second attempt has to be refused with an
+    explanation rather than attempted and reported as a failure.
+    """
+    run_dir = _resolve_run_dir(run_id)
+    if run_dir is None:
+        return ""
+    stamp = _utc_now()
+    try:
+        (run_dir / _LANDED).write_text(
+            json.dumps({"landed_at": stamp, "files": list(files)}),
+            encoding="utf-8",
+        )
+    except Exception:
+        return ""
+    return stamp
+
+
 def load_run(run_id: str) -> Optional[dict[str, Any]]:
     """Read back one run's durable facts, or None if the run dir is absent.
 
@@ -324,8 +372,11 @@ def load_run(run_id: str) -> Optional[dict[str, Any]]:
             )
         except OSError:
             patch_text = None
+        landing = _landed_state_of(run_dir) or {}
         return {
             "run_id": run_dir.name,
+            "landed_at": landing.get("landed_at", ""),
+            "landed_files": tuple(landing.get("files") or ()),
             "base_sha": started_data.get("base_sha", ""),
             "plan_path": started_data.get("plan_path", ""),
             "objective": started_data.get("objective", "") or started.get("body", ""),
@@ -337,20 +388,43 @@ def load_run(run_id: str) -> Optional[dict[str, Any]]:
         return None
 
 
+def _run_dirs() -> list[Path]:
+    """Every run directory, or an empty list when the store is unreadable."""
+    try:
+        return [p for p in runs_root().iterdir() if p.is_dir()]
+    except OSError:
+        return []
+
+
 def latest_run_id() -> str:
     """The newest run's id (by dir mtime), or '' when no run has been logged.
 
-    Lets ``/apply`` with no argument target the run the user just finished --
-    the same 'most recent' order _prune keeps runs by.
+    "The most recent run" means exactly that, landed or not: this is what
+    ``read_run_log`` resolves an omitted id to, and "continue where I left off"
+    asks about the run that just finished -- which, now that a run lands itself,
+    is usually a landed one. Bare ``/apply`` asks a different question and has
+    its own lookup below.
     """
-    root = runs_root()
-    try:
-        run_dirs = [p for p in root.iterdir() if p.is_dir()]
-    except OSError:
+    fresh = _run_dirs()
+    if not fresh:
         return ""
-    if not run_dirs:
+    return max(fresh, key=lambda p: p.stat().st_mtime).name
+
+
+def latest_unlanded_run_id() -> str:
+    """The newest run that has not reached a working tree, or ''.
+
+    Bare ``/apply`` means "land the thing I just finished"; a run already in the
+    tree is not that, and re-offering it is how the same diff got applied onto
+    itself and failed with git's "patch does not apply". Kept separate from
+    :func:`latest_run_id` because the resume tool's "most recent run" must still
+    mean the most recent run. Naming a landed run by id still finds it -- that
+    path answers "already applied" deliberately.
+    """
+    fresh = [p for p in _run_dirs() if _landed_state_of(p) is None]
+    if not fresh:
         return ""
-    return max(run_dirs, key=lambda p: p.stat().st_mtime).name
+    return max(fresh, key=lambda p: p.stat().st_mtime).name
 
 
 def _prune(root: Path) -> None:
@@ -377,4 +451,7 @@ __all__ = [
     "event_from_record",
     "load_run",
     "latest_run_id",
+    "latest_unlanded_run_id",
+    "landed_state",
+    "mark_landed",
 ]

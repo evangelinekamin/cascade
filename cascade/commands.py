@@ -3011,6 +3011,72 @@ class CommandHandler:
             self._session_run_ids = self._session_run_ids + (run_id,)
 
     @staticmethod
+    def _already_applied_line(run: dict) -> str:
+        """Why a named run will not be landed twice.
+
+        The patch is a diff against the run's base commit, so re-applying it to
+        a tree that already holds it fails with git's "patch does not apply" --
+        an error that reads like the run is broken when in fact it succeeded.
+        Naming the files it landed answers the question the user actually has.
+        """
+        files = ", ".join(run.get("landed_files") or ()) or "no files recorded"
+        run_ref = str(run.get("run_id") or "")[:8]
+        return f"Run {run_ref} was already applied ({files}). Nothing to do."
+
+    def auto_land_cascade_run(
+        self, run_id: str, cwd: str, unlanded: tuple[str, ...] = (),
+    ) -> bool:
+        """Land a just-finished cascade run without waiting to be asked.
+
+        A run whose base commit is still HEAD is landing on exactly the tree it
+        was built against, which is the only case where the patch is guaranteed
+        to be meaningful; anything else (HEAD moved on, no patch, already
+        landed) declines and leaves the ``/apply`` hint standing, because there
+        the user has a judgement to make that this cannot make for them.
+
+        Partial runs land too: the tasks that passed are finished work, and
+        withholding them until the failures are fixed is what made a partial run
+        feel like a failed one. The tasks that did not land are named instead.
+        """
+        run = self._landable_run(run_id, cwd)
+        if run is None:
+            return False
+        if not self._apply_cascade_run(run, cwd):
+            return False
+        # A landed run is no longer what a bare /apply would mean, and whatever
+        # that command had armed is now stale.
+        self._apply_armed = ()
+        if unlanded:
+            named = "; ".join(unlanded[:6])
+            more = f" (+{len(unlanded) - 6} more)" if len(unlanded) > 6 else ""
+            self._post_system(f"Did not land: {named}{more}")
+        return True
+
+    @staticmethod
+    def _landable_run(run_id: str, cwd: str) -> "dict | None":
+        """The run's record when it can land itself right now, else None.
+
+        One gate, read by two callers: the landing itself and the predicate the
+        screen asks BEFORE printing the run summary, so the "land: /apply <id>"
+        hint is never printed next to the message saying it already happened.
+        """
+        from .swarm.run_log import git_head, load_run
+
+        run = load_run(run_id)
+        if run is None or not run.get("integration_patch"):
+            return None
+        if run.get("landed_at"):
+            return None
+        base_sha = str(run.get("base_sha") or "")
+        if not base_sha or base_sha != git_head(cwd):
+            return None
+        return run
+
+    def can_auto_land(self, run_id: str, cwd: str) -> bool:
+        """Whether :meth:`auto_land_cascade_run` would attempt this run."""
+        return self._landable_run(run_id, cwd) is not None
+
+    @staticmethod
     def _apply_naming_line(
         workflow: str, description: str, files: int, origin: str
     ) -> str:
@@ -3045,7 +3111,7 @@ class CommandHandler:
         """
         import os
 
-        from .swarm.run_log import latest_run_id, load_run
+        from .swarm.run_log import latest_unlanded_run_id, load_run
 
         cwd = os.getcwd()
         arg = args[0].strip() if args else ""
@@ -3060,6 +3126,9 @@ class CommandHandler:
                     f"No cascade run found matching '{arg}'. Check the id shown "
                     "on the exit screen, or run /apply with no id."
                 )
+                return
+            if run.get("landed_at"):
+                self._post_system(self._already_applied_line(run))
                 return
             if run.get("integration_patch"):
                 self._apply_cascade_run(run, cwd)
@@ -3084,7 +3153,7 @@ class CommandHandler:
             )
             return
 
-        run_id = latest_run_id()
+        run_id = latest_unlanded_run_id()
         run = load_run(run_id) if run_id else None
         if run is None or not run.get("integration_patch"):
             self._apply_armed = ()
@@ -3131,14 +3200,17 @@ class CommandHandler:
         self._apply_armed = key
         self._post_system(line)
 
-    def _apply_cascade_run(self, run: dict, cwd: str) -> None:
+    def _apply_cascade_run(self, run: dict, cwd: str) -> bool:
         """Land a finished cascade run's merged diff on the working tree.
 
         Warns when the run's base commit no longer matches HEAD -- the patch was
         built on a different tree and may not apply -- but still attempts it,
         because ``apply_to_tree`` is atomic and reports its own clean failure.
+
+        Returns whether the tree actually changed, so the automatic landing at
+        the end of a run can fall back to the ``/apply`` hint when it did not.
         """
-        from .swarm.run_log import git_head
+        from .swarm.run_log import git_head, mark_landed
         from .swarm.worktree import WorktreeManager
 
         patch = run.get("integration_patch") or ""
@@ -3154,7 +3226,12 @@ class CommandHandler:
         applied, message = WorktreeManager.apply_to_tree(cwd, patch)
         run_ref = str(run.get("run_id") or "")[:8]
         if applied:
-            files = ", ".join(WorktreeManager._patched_paths(patch)[:8]) or "changes"
+            paths = WorktreeManager._patched_paths(patch)
+            # Record the landing before announcing it: the sidecar is what stops
+            # the next /apply from replaying this diff onto the tree that now
+            # already contains it.
+            mark_landed(str(run.get("run_id") or ""), paths)
+            files = ", ".join(paths[:8]) or "changes"
             self._post_system(
                 f"{warning}Applied cascade run {run_ref} to your working tree: {files}"
             )
@@ -3164,6 +3241,7 @@ class CommandHandler:
                 "integration.diff manually."
             )
             self._post_system(f"{warning}Apply failed: {message}.{guidance}")
+        return applied
 
     def _apply_solve_patch(self, cwd: str) -> None:
         """Land the most recent passing /solve or /compete-code patch."""
@@ -3485,6 +3563,13 @@ class CommandHandler:
                     lines.append(result.diff_stat.strip())
                 elif result.changed_files:
                     lines.append("Files: " + ", ".join(result.changed_files[:8]))
+                # A green run over an empty diff reads as a silent failure
+                # unless it says why -- the same line the auto lane prints.
+                from .swarm.auto import no_change_note
+
+                explanation = no_change_note(result)
+                if explanation:
+                    lines.append(explanation)
                 if result.worktree_path:
                     lines.extend(result_action_lines(
                         result.worktree_path, getattr(result, "apply_ref", "") or "",
@@ -3583,6 +3668,13 @@ class CommandHandler:
                     lines.append(result.diff_stat.strip())
                 elif result.changed_files:
                     lines.append("Files: " + ", ".join(result.changed_files[:8]))
+                # A green run over an empty diff reads as a silent failure
+                # unless it says why -- the same line the auto lane prints.
+                from .swarm.auto import no_change_note
+
+                explanation = no_change_note(result)
+                if explanation:
+                    lines.append(explanation)
                 if result.worktree_path:
                     lines.extend(result_action_lines(
                         result.worktree_path, getattr(result, "apply_ref", "") or "",
