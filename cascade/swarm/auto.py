@@ -18,7 +18,7 @@ from enum import Enum
 from typing import Callable, Optional
 
 from .events import apply_command, landing_lines
-from .fanout import run_fanout
+from .fanout import NOT_A_DECOMPOSITION, run_fanout
 from .lifecycle import CancellationToken, RunCancelled, RunContext, TaskStatus
 from ..context.cost_source import REPORTED
 from ..providers.usage import Usage
@@ -122,6 +122,15 @@ Choose fanout when two or more substantial deliverables have credible disjoint
 file ownership and can be verified independently. Prefer solve when coordination
 would add no value. Never infer a code edit from explanation or review alone.
 
+solve, pipeline, fanout and cascade build in an isolated worktree, and a worker
+there sees only the prompt it was handed. They therefore require concrete,
+nameable deliverables -- you must be able to say what file or behaviour changes.
+When the objective still has to be DISCOVERED ("figure out what to do next",
+"make it good enough to use", conversational filler around a vague ask), that is
+chat -- which can investigate and then act with tools in the user's own tree --
+or recon when only reading is wanted. Never hand a request the user has not yet
+turned into work to an isolated lane.
+
 Also choose worker_tier:
 - fast: a tiny, localized, low-blast-radius solve that tests can verify; this may use
   a very fast but less reliable model and will escalate if it fails.
@@ -137,7 +146,11 @@ _ROUTE_SCHEMA = {
         "workflow": {
             "type": "string",
             "enum": [kind.value for kind in WorkflowKind],
-            "description": "The smallest safe workflow for the request",
+            "description": (
+                "The smallest safe workflow for the request. The isolated-worktree "
+                "lanes (solve, pipeline, fanout, cascade) require concrete, nameable "
+                "deliverables; an objective that must first be discovered is chat or recon."
+            ),
         },
         "reason": {
             "type": "string",
@@ -201,6 +214,35 @@ _MULTIPART_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+
+# An ask whose OBJECTIVE is not yet known: the user is asking what to do, not
+# naming work to do. A worktree worker sees only the prompt it was handed, so it
+# cannot answer this -- it can only restate it, which is exactly what happened
+# when "feel free to figure out what we need to do next and just finish it" was
+# planned into one subtask and run in a worktree until the provider died. Chat
+# can investigate first and then act with tools in the user's own tree.
+_DISCOVERY_RE = re.compile(
+    r"\b(?:"
+    r"figure out (?:what|where|why|how)|work out (?:what|where|why)|"
+    r"decide what|"
+    r"what (?:we|you|i) (?:need|needs|should|ought) to (?:do|work on|build|fix|tackle)|"
+    r"what(?:'s| is) next|what to do next|next steps?|what needs doing|"
+    r"good enough to (?:actually )?use|"
+    r"whatever (?:you think|needs doing)|anything you think"
+    r")\b",
+    re.IGNORECASE,
+)
+# A written-out list is concrete deliverables even when the prose around it is
+# vague, so it keeps the multi-part rules rather than the discovery one.
+_LIST_ITEM_RE = re.compile(r"(?:^|\n)\s*(?:[-*]|\d+[.)])\s+\S")
+
+
+def _is_discovery_ask(text: str) -> bool:
+    """Whether *text* asks what to do rather than naming work to do."""
+    if _LIST_ITEM_RE.search(text):
+        return False
+    return bool(_DISCOVERY_RE.search(text))
 
 
 def _edit_imperative_count(text: str) -> int:
@@ -437,6 +479,15 @@ def _local_route(prompt: str, mode: str) -> Optional[RouteDecision]:
 
     if _GREETING_RE.fullmatch(text):
         return _decide(WorkflowKind.CHAT, "a bare greeting")
+    # Checked before every edit rule: an open-ended ask often carries edit verbs
+    # ("just finish it", "make it good enough"), and matching those first is how
+    # it reached a worktree lane.
+    if _is_discovery_ask(text):
+        return _decide(
+            WorkflowKind.CHAT,
+            "the objective has to be discovered first -- chat investigates and "
+            "acts in this tree",
+        )
     if _RECON_ALLOW_RE.match(text):
         return _decide(WorkflowKind.RECON, "imperative repository inspection")
     if _EDIT_IMPERATIVE_RE.search(text):
@@ -949,6 +1000,68 @@ def execute_auto(
     return result
 
 
+def _chat_instead(
+    app,
+    prompt: str,
+    decision: RouteDecision,
+    blocked,
+    *,
+    mode: str,
+    active_provider: str,
+    on_progress: ProgressCallback,
+    route_tokens: "tuple[int, int, float]",
+) -> AutoResult:
+    """Hand a request back to the ordinary chat turn, saying why in one line.
+
+    The user is owed the reason before the answer: they watched a run start in a
+    worktree, and silence about why it stopped reads as the tool losing their
+    request. The reason is one line and free of jargon on purpose.
+    """
+    from ..prompts.default import get_mode_directive
+
+    route_in, route_out, route_cost = route_tokens
+    reason = blocked.error or f"{NOT_A_DECOMPOSITION}: the plan restated the request"
+    if on_progress:
+        on_progress("rerouting", reason)
+    header = "\n".join(
+        [
+            _route_header(decision, WorkflowKind.CHAT),
+            f"Not run as a fan-out -- {reason}. Answering in this tree instead.",
+        ]
+    )
+    planning_in = getattr(blocked, "input_tokens", 0) or 0
+    planning_out = getattr(blocked, "output_tokens", 0) or 0
+    planning_cost = sum(c for _, c in (getattr(blocked, "cost_by_provider", ()) or ()))
+    try:
+        answer = app.ask(
+            prompt,
+            provider=active_provider,
+            system=get_mode_directive(mode) if mode else None,
+            render=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - the fallback itself must not crash
+        return AutoResult(
+            decision,
+            RunOutcome.FAILED,
+            f"{header}\nChat FAILED on {active_provider}: {exc}",
+            active_provider,
+            route_in + planning_in,
+            route_out + planning_out,
+            route_cost + planning_cost,
+        )
+    usage = getattr(app.providers.get(active_provider), "last_usage", None) or Usage()
+    body = (answer or "").strip()
+    return AutoResult(
+        decision,
+        RunOutcome.SUCCEEDED if body else RunOutcome.FAILED,
+        f"{header}\n\n{body}" if body else f"{header}\nChat produced no response.",
+        active_provider,
+        route_in + planning_in + usage.prompt_total,
+        route_out + planning_out + usage.output,
+        route_cost + planning_cost + (usage.cost or 0.0),
+    )
+
+
 def _execute_auto_impl(
     app,
     prompt: str,
@@ -1259,7 +1372,25 @@ def _execute_auto_impl(
             cancel_token=token,
             run_context=run_context,
             context=context,
+            require_decomposition=True,
         )
+        # A plan that decomposed nothing is not a smaller fan-out, so a pipeline
+        # would repeat the same mistake in one worktree instead of four. The one
+        # lane that can make progress on a request nobody has turned into work
+        # yet is the ordinary in-tree chat turn.
+        if result.outcome == RunOutcome.BLOCKED and result.error.startswith(
+            NOT_A_DECOMPOSITION
+        ):
+            return _chat_instead(
+                app,
+                prompt,
+                decision,
+                result,
+                mode=mode,
+                active_provider=active_provider,
+                on_progress=on_progress,
+                route_tokens=(route_in, route_out, route_cost),
+            )
         # Unsafe/ambiguous parallel plans fail closed in fanout. Sequential work is
         # the safe automatic fallback and preserves progress toward the objective.
         if result.outcome == RunOutcome.BLOCKED and result.error.startswith("invalid parallel plan"):

@@ -38,6 +38,7 @@ def _fanout_app():
     app.config.get_model_for.return_value = "frontier"
     app.config.get_bulk_model.return_value = "bulk"
     app.config.get_escalation_target.return_value = None
+    app.config.get_escalation_lane.return_value = None
     app.config.data = {"workflows": {"verify": {"test": "pytest"}}}
     return app
 
@@ -141,7 +142,7 @@ def test_run_fanout_decomposes_on_the_escalation_frontier(monkeypatch):
         "openrouter": MagicMock(config=SimpleNamespace(model="deepseek")),
         "claude": claude,
     }
-    app.config.get_escalation_target.return_value = "claude"
+    app.config.get_escalation_lane.return_value = "claude"
     app.config.get_model_for.side_effect = lambda name, mode=None, fast=False: (
         "claude-opus-4-8" if name == "claude" else "deepseek"
     )
@@ -449,3 +450,79 @@ def test_apply_patch_3way_lands_nonoverlapping_shared_edits(tmp_path, monkeypatc
         assert "A2" in merged and "C2" in merged  # both edits landed
     finally:
         mgr.cleanup()
+
+
+# --- escalation lane precedence (config -> fanout director + worker) ---------
+
+
+def _lane_app(orchestration, provider_block=None):
+    """Real Config precedence over a MagicMock app, with two live providers."""
+    from cascade.config import ConfigManager
+
+    config = ConfigManager.__new__(ConfigManager)
+    config.data = {
+        "providers": {
+            "openrouter": {"model": "frontier", **(provider_block or {})},
+            "claude": {"model": "claude-fable-5"},
+        },
+        "orchestration": orchestration,
+        "workflows": {"verify": {"test": "pytest"}},
+    }
+    app = MagicMock()
+    app.config = config
+    app.providers = {
+        "openrouter": SimpleNamespace(config=SimpleNamespace(model="frontier")),
+        "claude": SimpleNamespace(config=SimpleNamespace(model="claude-fable-5")),
+    }
+    return app
+
+
+def _capture_lane(monkeypatch, app):
+    """Run a one-subtask fanout and report the director + worker escalation lane."""
+    seen = {}
+
+    def _plan(app_, objective, director, director_model, director_name="", **k):
+        seen["director"] = (director_name, director_model)
+        return [FanoutTask("sub_1", "add A", "add A to a.py", ("a.py",))]
+
+    monkeypatch.setattr(fanout_mod, "plan_subtasks", _plan)
+    _patch_manager(monkeypatch, subtask_changes={"task_01": ("a.py",)})
+
+    def _run_task(*a, **k):
+        seen["worker"] = (k.get("escalation_label"), k.get("escalation_model"))
+        return SimpleNamespace(passed=True), ["bulk"], ["openrouter"]
+
+    monkeypatch.setattr(fanout_mod, "run_verified_task", _run_task)
+    monkeypatch.setattr(fanout_mod, "_run_tests_in", lambda c, w, t: ("ok", 0))
+    notes = []
+    run_fanout(app, "build A", "openrouter", on_progress=lambda k, m: notes.append((k, m)))
+    seen["notes"] = notes
+    return seen
+
+
+def test_orchestration_escalation_lane_beats_provider_escalate_to(monkeypatch):
+    app = _lane_app(
+        {"escalation_provider": "openrouter", "escalation_model": "openai/gpt-5.6-luna"},
+        provider_block={"escalate_to": "claude"},
+    )
+    seen = _capture_lane(monkeypatch, app)
+    assert seen["director"] == ("openrouter", "openai/gpt-5.6-luna")
+    assert seen["worker"] == ("openrouter", "openai/gpt-5.6-luna")
+
+
+def test_provider_escalate_to_is_the_fallback(monkeypatch):
+    app = _lane_app({}, provider_block={"escalate_to": "claude"})
+    seen = _capture_lane(monkeypatch, app)
+    assert seen["director"] == ("claude", "claude-fable-5")
+    assert seen["worker"] == ("claude", "claude-fable-5")
+
+
+def test_escalation_into_the_lane_that_just_failed_is_refused(monkeypatch):
+    app = _lane_app(
+        {"escalation_provider": "openrouter", "escalation_model": "frontier"},
+        provider_block={"bulk_model": "frontier"},
+    )
+    seen = _capture_lane(monkeypatch, app)
+    assert seen["director"] == ("openrouter", "frontier")
+    assert seen["worker"] == ("", None)
+    assert any("frontier" in message for _kind, message in seen["notes"])

@@ -398,12 +398,12 @@ def test_get_escalation_target_reads_provider_escalate_to():
         # unset -> None (escalate within the same provider)
         assert (
             manager.get_escalation_target("openrouter")
-            == ESCALATION_TARGETS["openrouter"]
+            == (ESCALATION_TARGETS["openrouter"], "")
         )
         assert manager.get_escalation_target("claude") is None
         # a provider name -> the cross-provider handoff target
         manager.data["providers"]["openrouter"]["escalate_to"] = "gemini"
-        assert manager.get_escalation_target("openrouter") == "gemini"
+        assert manager.get_escalation_target("openrouter") == ("gemini", "")
 
 
 def test_memory_config_defaults():
@@ -653,3 +653,36 @@ def test_every_routing_lane_resolves_to_a_dict():
 
     for lane in ROUTING_LANES:
         assert isinstance(orchestration[f"{lane}_provider_preferences"], dict), lane
+
+
+def _lane_config(orchestration, provider_block=None):
+    from cascade.config import ConfigManager
+
+    config = ConfigManager.__new__(ConfigManager)
+    config.data = {
+        "providers": {"openrouter": {"model": "frontier", **(provider_block or {})}},
+        "orchestration": orchestration,
+    }
+    return config
+
+
+def test_get_escalation_lane_prefers_orchestration():
+    config = _lane_config(
+        {"escalation_provider": "openrouter", "escalation_model": "openai/gpt-5.6-luna"},
+        provider_block={"escalate_to": "claude"},
+    )
+    assert config.get_escalation_lane("openrouter") == ("openrouter", "openai/gpt-5.6-luna")
+
+
+def test_get_escalation_lane_falls_back_to_escalate_to():
+    config = _lane_config({}, provider_block={"escalate_to": "claude"})
+    assert config.get_escalation_lane("openrouter") == ("claude", "")
+
+
+def test_get_escalation_lane_is_none_when_unconfigured():
+    assert _lane_config({}).get_escalation_lane("openrouter") is None
+
+
+def test_get_escalation_lane_model_only_defaults_to_openrouter():
+    config = _lane_config({"escalation_model": "openai/gpt-5.6-luna"})
+    assert config.get_escalation_lane("openrouter") == ("openrouter", "openai/gpt-5.6-luna")

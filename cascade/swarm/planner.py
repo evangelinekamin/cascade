@@ -234,3 +234,50 @@ def budget_tier_of(plan: Plan, requested: Optional[str] = None) -> str:
     if len(plan) <= 3:
         return "quick"
     return DEFAULT_TIER if len(plan) <= 6 else "thorough"
+
+
+def _normalized_words(text: str) -> frozenset:
+    """The word set of *text*, lowercased and stripped of punctuation.
+
+    Similarity is measured on words rather than characters so that a planner
+    which merely re-wrapped or re-punctuated the user's message is still caught.
+    """
+    return frozenset(re.findall(r"[a-z0-9]+", (text or "").lower()))
+
+
+# Above this Jaccard overlap a "subtask" is the request wearing a task's clothes.
+# Chosen high on purpose: a real subtask inherits the objective's vocabulary, so
+# only a near-copy should trip the guard.
+_RESTATEMENT_SIMILARITY = 0.8
+
+
+def degenerate_plan_reason(
+    objective: str,
+    prompts,
+    *,
+    require_split: bool = False,
+) -> str:
+    """Why *prompts* are not a decomposition of *objective*, or "" if they are.
+
+    A plan is the thing that justifies spending a worktree per task. Two shapes
+    are not plans: one task standing in for the whole request (nothing was
+    decided that the ordinary lane could not decide in-tree), and a task whose
+    prompt merely restates what the user typed -- which is how a conversational
+    ask ("figure out what we need to do next... lmk") ends up being executed
+    verbatim by a worker that cannot possibly satisfy it.
+    """
+    prompts = [str(p or "").strip() for p in prompts]
+    prompts = [p for p in prompts if p]
+    if not prompts:
+        return "the planner produced no tasks"
+    objective_words = _normalized_words(objective)
+    if objective_words:
+        for prompt in prompts:
+            words = _normalized_words(prompt)
+            union = objective_words | words
+            overlap = len(objective_words & words) / len(union) if union else 0.0
+            if overlap >= _RESTATEMENT_SIMILARITY:
+                return "a task prompt only restates the request"
+    if require_split and len(prompts) == 1:
+        return "the planner produced a single task covering the whole request"
+    return ""
