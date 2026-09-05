@@ -359,7 +359,9 @@ def run_pipeline(
     if not isinstance(target, (str, tuple, list)):
         target = None
     escalation_provider, escalation_name, escalation_model = _resolve_escalation(
-        app, target
+        # Same rule as /solve: a lift into the lane the steps already run is not
+        # a lift, so it resolves to no escalation and the stall is reported.
+        app, target, current=(provider_name, bulk_model),
     )
     test_cmd = _test_command(app)
     verification_kind = classify_verification(test_cmd)

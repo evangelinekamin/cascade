@@ -59,11 +59,14 @@ def test_transport_failure_retries_on_the_escalation_model(monkeypatch):
 
 
 def test_consecutive_transport_failures_abort_with_the_error_preserved(monkeypatch):
+    # Deliberately a retryable 502: a FATAL error (dead key, session limit)
+    # aborts on the first attempt instead -- see test_solve_fatal_provider_errors.
+
     calls: list[str] = []
 
     def agent(provider, prompt, path, **kwargs):
         calls.append(provider.config.model)
-        raise RuntimeError("401 invalid api key")
+        raise RuntimeError("502 bad gateway from upstream")
 
     _patch(monkeypatch, agent, [])
 
@@ -76,7 +79,7 @@ def test_consecutive_transport_failures_abort_with_the_error_preserved(monkeypat
     assert result.passed is False
     assert len(calls) == 2  # the default cap, not all five iterations
     assert models == ["bulk-x", "frontier-x"]
-    assert "401 invalid api key" in result.error
+    assert "502 bad gateway from upstream" in result.error
     assert result.iterations == 2
     assert all(not attempt.passed for attempt in result.attempts)
 

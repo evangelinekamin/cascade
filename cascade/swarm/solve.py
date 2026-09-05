@@ -18,6 +18,7 @@ from typing import Callable, Optional
 
 from ..context.pricing import ESTIMATED, REPORTED, UNKNOWN, priced_cost
 from ..models import is_subscription_lane
+from ..providers.errors import is_fatal_provider_error
 from ..providers.usage import Usage
 from ..runtime import portable_python_command, python_invocation_hint
 from .lifecycle import (
@@ -826,6 +827,20 @@ class _TransportAborted(RuntimeError):
         self.failures = failures
 
 
+class _FatalProviderError(RuntimeError):
+    """Raised when an iteration dies of something no retry could survive.
+
+    Session limits, dead keys, empty balances, unknown models and over-long
+    prompts fail identically every time, so the verify loop must not spend its
+    retry and escalation budget on them. Carries the rendered reason so the
+    abandoned task can say, in the provider's own words, what stopped it.
+    """
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
 def _snapshot_worktree(path: str) -> Optional[str]:
     """Capture *path*'s whole diff against HEAD, so the state can be restored.
 
@@ -888,6 +903,40 @@ def _iteration_edits(before: Optional[str], after: Optional[str]) -> "tuple[str,
     return tuple(sorted(
         path for path in set(old) | set(new) if old.get(path) != new.get(path)
     ))
+
+
+def _fatal_failure_text(
+    exc: BaseException,
+    model: str,
+    label: str,
+    edits: "tuple[str, ...]" = (),
+    rewound: bool = False,
+) -> str:
+    """Render a fatal provider error as the task's reason for stopping.
+
+    Read by a human staring at a failed row, not by the next iteration -- there
+    is no next iteration. So it names the lane and model that raised it and then
+    quotes the provider verbatim, because the upstream sentence ("You've hit your
+    session limit - resets 12:50am") is the whole answer and any paraphrase of it
+    is worse.
+    """
+    lane = f"{label} ({model})" if label else model
+    text = f"{lane} raised {type(exc).__name__}: {exc}"
+    text = (
+        f"{text.rstrip('.')}. This cannot succeed on retry, so the task was "
+        "abandoned without another attempt."
+    )
+    if not edits:
+        return f"{text} No edits were made."
+    listed = ", ".join(edits)
+    if rewound:
+        return (
+            f"{text} It died mid-edit after changing {listed}; those partial "
+            "changes were discarded."
+        )
+    return (
+        f"{text} It died mid-edit and left these files partially changed: {listed}."
+    )
 
 
 def _transport_failure_text(
@@ -1022,6 +1071,12 @@ def run_verified_task(
             except Exception as exc:  # provider/transport error -> failed iteration
                 edits = _iteration_edits(before, _snapshot_worktree(path))
                 rewound = bool(edits) and _rewind_worktree(path, before or "")
+                if is_fatal_provider_error(exc):
+                    # No retry and no escalation: every further attempt would
+                    # buy the same sentence back at full price.
+                    raise _FatalProviderError(
+                        _fatal_failure_text(exc, model, label, edits, rewound)
+                    ) from exc
                 detail = _transport_failure_text(exc, model, edits, rewound)
                 transport["consecutive"] += 1
                 transport["error"] = detail
@@ -1144,6 +1199,25 @@ def run_verified_task(
 
     try:
         result = worker.run(task, on_attempt=record)
+    except _FatalProviderError as fatal:
+        # The lane said something a retry cannot change. Report it verbatim.
+        if on_progress:
+            on_progress("aborted", fatal.detail)
+        failed = WorkerResult(
+            task=task,
+            passed=False,
+            iterations=state["iteration"],
+            attempts=tuple(seen),
+            worktree_path=worktree_path,
+            error=fatal.detail,
+        )
+        tokens_breakdown = tuple(
+            (prov, ins, outs) for prov, (ins, outs) in tokens_by_provider.items()
+        )
+        return (
+            failed, models_used, providers_used,
+            tokens_breakdown, tuple(cost_by_provider.items()),
+        )
     except _TransportAborted as aborted:
         # The lane, not the task, is broken. Report what was seen so far with the
         # provider's own words, rather than a bare "tests failed".
@@ -1191,7 +1265,11 @@ def run_verified_task(
     return result, models_used, providers_used, tokens_breakdown, cost_breakdown
 
 
-def _resolve_escalation(app, escalate_to) -> "tuple[Optional[object], str, Optional[str]]":
+def _resolve_escalation(
+    app,
+    escalate_to,
+    current: "Optional[tuple[str, str]]" = None,
+) -> "tuple[Optional[object], str, Optional[str]]":
     """Resolve *escalate_to* into (provider instance, provider name, model).
 
     *escalate_to* is either a provider name (``"glm"``) or a
@@ -1201,6 +1279,10 @@ def _resolve_escalation(app, escalate_to) -> "tuple[Optional[object], str, Optio
     *escalate_to* is falsy or names a provider that is not available -- in which
     case escalation stays within the primary provider (within-provider frontier
     lift), a graceful degradation rather than an abort.
+
+    *current* is the ``(provider, model)`` lane that just ran. Escalating into it
+    would re-run the exact model that already failed, so that resolves to no
+    escalation too -- the caller reports the stall honestly instead.
     """
     if not escalate_to:
         return None, "", None
@@ -1214,6 +1296,8 @@ def _resolve_escalation(app, escalate_to) -> "tuple[Optional[object], str, Optio
         return None, "", None
     if not model:
         model = app.config.get_model_for(name, fast=False)
+    if current is not None and (name, model) == tuple(current):
+        return None, "", None
     return provider, name, model
 
 
@@ -1325,7 +1409,9 @@ def run_solve(
         or (app.config.get_bulk_model(provider_name) if escalate else frontier_model)
     )
     escalation_provider, escalation_name, escalation_model = _resolve_escalation(
-        app, escalate_to
+        # The workers already run this lane, so escalating into it would re-run
+        # the model that just stalled and charge for the same answer twice.
+        app, escalate_to, current=(provider_name, bulk_model),
     )
     # Built here rather than left to raise: a setup failure means the run never
     # started, and an exception escaping the lane reaches the screen as a raw
