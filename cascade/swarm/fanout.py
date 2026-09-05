@@ -29,6 +29,7 @@ from threading import Lock
 from typing import Callable, List, Optional
 
 from .lifecycle import CancellationToken, RunCancelled, RunContext, TaskStatus
+from .planner import degenerate_plan_reason
 from ..context.pricing import ESTIMATED, REPORTED, UNKNOWN, priced_cost
 from ..models import is_subscription_lane
 from ..providers.usage import Usage
@@ -177,10 +178,37 @@ def _paths_overlap(left: str, right: str) -> bool:
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
 
-def _validate_subtasks(tasks: List[FanoutTask]) -> "tuple[List[FanoutTask], str]":
-    """Validate director output before creating worktrees or starting workers."""
+# A blocked-plan reason carrying this prefix means the plan was never a plan.
+# It is distinct from "invalid parallel plan" (which reroutes to a sequential
+# pipeline) because the answer here is the opposite: stop spawning worktrees and
+# hand the request back to the ordinary in-tree lane.
+NOT_A_DECOMPOSITION = "not a decomposition"
+
+
+def _validate_subtasks(
+    tasks: List[FanoutTask],
+    objective: str = "",
+    *,
+    require_decomposition: bool = False,
+) -> "tuple[List[FanoutTask], str]":
+    """Validate director output before creating worktrees or starting workers.
+
+    With an *objective* the guard also asks whether the director decomposed
+    anything at all: a "subtask" that merely restates the user's message is the
+    request itself, and running it in a worktree is how a conversational ask
+    ("figure out what we need to do next... lmk") became a failing 0/1 fan-out.
+    """
     if not tasks:
         return [], "director produced no subtasks"
+
+    if objective:
+        degenerate = degenerate_plan_reason(
+            objective,
+            [task.prompt for task in tasks],
+            require_split=require_decomposition,
+        )
+        if degenerate:
+            return [], f"{NOT_A_DECOMPOSITION}: {degenerate}"
 
     normalized: List[FanoutTask] = []
     seen_ids: set[str] = set()
@@ -342,6 +370,7 @@ def run_fanout(
     run_context: Optional[RunContext] = None,
     context: str = "",
     max_transport_failures: int = 2,
+    require_decomposition: bool = False,
 ) -> FanoutResult:
     """Decompose *objective* into independent subtasks, build each verified in its
     own worktree, merge the passing diffs, and re-verify the whole.
@@ -367,8 +396,20 @@ def run_fanout(
     frontier_model = app.config.get_model_for(provider_name, fast=False)
     bulk_model = app.config.get_bulk_model(provider_name) if escalate else frontier_model
     escalation_provider, escalation_name, escalation_model = _resolve_escalation(
-        app, app.config.get_escalation_target(provider_name)
+        app, app.config.get_escalation_lane(provider_name)
     )
+    if escalation_provider is not None and (escalation_name, escalation_model) == (
+        provider_name, bulk_model,
+    ):
+        # The configured lane is the model the workers already run: escalating
+        # would re-run what just failed. Say so rather than pretending to lift.
+        if on_progress:
+            on_progress(
+                "escalation",
+                f"not escalating: the escalation lane is {escalation_name}/"
+                f"{escalation_model}, the same lane the workers run",
+            )
+        escalation_provider, escalation_name, escalation_model = None, "", None
     # Frontier directs bulk: decompose on the stronger escalation model (e.g. Opus)
     # when one is configured, else the primary provider's own frontier model.
     if escalation_provider is not None:
@@ -456,7 +497,9 @@ def run_fanout(
     tasks = plan_subtasks(
         app, objective, director, director_model, **plan_kwargs,
     )
-    tasks, plan_error = _validate_subtasks(tasks)
+    tasks, plan_error = _validate_subtasks(
+        tasks, objective, require_decomposition=require_decomposition,
+    )
     if plan_error:
         return FanoutResult(
             objective=objective,
@@ -469,7 +512,11 @@ def run_fanout(
             output_tokens=token_totals[1],
             tokens_by_provider=_token_breakdown(),
             cost_by_provider=tuple(cost_by_provider.items()),
-            error=f"invalid parallel plan: {plan_error}",
+            error=(
+                plan_error
+                if plan_error.startswith(NOT_A_DECOMPOSITION)
+                else f"invalid parallel plan: {plan_error}"
+            ),
         )
     if run_context is not None:
         for task in tasks:

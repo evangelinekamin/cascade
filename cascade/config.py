@@ -521,17 +521,34 @@ class ConfigManager:
             return bulk_model
         return self.get_model_for(provider_name, mode_name, fast=False)
 
-    def get_escalation_target(self, provider_name: str) -> Optional[str]:
-        """Return the provider to hand off to when *provider_name* stalls in /solve.
+    def get_escalation_lane(self, provider_name: str) -> Optional[tuple[str, str]]:
+        """Return the ``(provider, model)`` lane that takes over when *provider_name* stalls.
 
-        Reads ``providers.<name>.escalate_to`` -- a provider name (e.g. "claude")
-        that a stalled cheap-bulk /solve escalates to, so a stronger provider
-        finishes the hard part. None means stay within the same provider (bulk
-        model -> frontier model), the prior behavior.
+        This is the single source of truth for escalation. ``orchestration.
+        escalation_provider`` / ``escalation_model`` win over the per-provider
+        ``providers.<name>.escalate_to`` because the orchestration block is a lane
+        the user picked *for orchestration* -- an explicit choice about which model
+        should finish hard work -- while ``escalate_to`` is only a per-provider
+        default shipped with Cascade. Honouring the default over the choice is how
+        a run ends up on a model the user never selected.
+
+        An empty model means "use that provider's own frontier model". Returns None
+        when nothing is configured, i.e. stay within the same provider (bulk model
+        -> frontier model).
         """
+        orchestration = self.get_orchestration_config()
+        model = str(orchestration.get("escalation_model", "") or "").strip()
+        provider = str(orchestration.get("escalation_provider", "") or "").strip()
+        if model or provider:
+            # A bare model is an OpenRouter slug by convention (see swarm.roles).
+            return (provider or "openrouter", model)
         provider_data = self.data.get("providers", {}).get(provider_name, {})
         target = str(provider_data.get("escalate_to", "") or "").strip()
-        return target or None
+        return (target, "") if target else None
+
+    def get_escalation_target(self, provider_name: str) -> Optional[tuple[str, str]]:
+        """Alias kept for existing call sites; see :meth:`get_escalation_lane`."""
+        return self.get_escalation_lane(provider_name)
 
     def get_default_mode_for_provider(self, provider_name: str) -> str:
         """Return the first configured mode that maps to the given provider."""
