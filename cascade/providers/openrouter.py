@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import time
 from dataclasses import replace
 from typing import Optional, Iterator, TYPE_CHECKING
@@ -20,6 +21,16 @@ if TYPE_CHECKING:
 # The live endpoint-metadata fetch is disabled wholesale by the test suite (which
 # has no network and asserts on unmutated config); production leaves it on.
 _META_ENABLED = True
+
+# Matches google/gemini-3, gemini-3.7-flash, gemini-3-pro-preview and friends,
+# but never gemini-2.5-*: only the 3.x family carries Google's "leave it at the
+# default" guidance and the encrypted thought signature that goes with it.
+_GEMINI_3_RE = re.compile(r"gemini-3(\.\d+)?\b")
+
+
+def _is_gemini_3(model: str) -> bool:
+    """Whether *model* names a Gemini 3.x model, however the host prefixes it."""
+    return bool(model) and _GEMINI_3_RE.search(model) is not None
 
 
 @register_provider("openrouter")
@@ -198,9 +209,19 @@ class OpenRouterProvider(BaseProvider):
         return fallback
 
     def _temperature_to_send(self) -> Optional[float]:
-        """The request temperature, or None to omit it when the model's endpoints
-        reject it (a reasoning model -- sending it would filter out every one)."""
-        return self.config.temperature if self._send_temperature else None
+        """The request temperature, or None to omit it.
+
+        Omitted when the model's endpoints reject it (a reasoning model --
+        sending it would filter out every one), and for the Gemini 3.x family,
+        which Google asks be left at its own default of 1.0. Our configured 0.7
+        is not a considered choice for that family, and a low temperature has
+        empirically made a reasoning model loop on identical tool calls.
+        Omitting is always safe under ``require_parameters``: it constrains
+        routing only when a parameter IS sent.
+        """
+        if not self._send_temperature or _is_gemini_3(self.config.model):
+            return None
+        return self.config.temperature
 
     @staticmethod
     def _session_key(system: Optional[str], messages: list[Message]) -> Optional[str]:
@@ -246,8 +267,9 @@ class OpenRouterProvider(BaseProvider):
             "stream": True,
             "stream_options": {"include_usage": True},
         }
-        if self._send_temperature:
-            payload["temperature"] = self.config.temperature
+        _temperature = self._temperature_to_send()
+        if _temperature is not None:
+            payload["temperature"] = _temperature
         if self.config.max_tokens:
             payload["max_tokens"] = self.config.max_tokens
         prefs = self._prefs_for(payload.get("model", ""))
@@ -375,8 +397,9 @@ class OpenRouterProvider(BaseProvider):
                 },
             },
         }
-        if self._send_temperature:
-            payload["temperature"] = self.config.temperature
+        _temperature = self._temperature_to_send()
+        if _temperature is not None:
+            payload["temperature"] = _temperature
         if self.config.max_tokens:
             payload["max_tokens"] = self.config.max_tokens
         prefs = self._prefs_for(payload.get("model", ""))

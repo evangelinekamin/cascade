@@ -198,6 +198,54 @@ def _compact_messages_to_budget(
 
 
 _REASONING_KEYS = ("reasoning", "reasoning_content")
+_DETAILS_KEY = "reasoning_details"
+# Fields of a reasoning_details entry that stream in pieces and must be joined;
+# everything else (type, format, id, index) identifies the slot and is last-wins.
+_REASONING_CONCAT_FIELDS = ("text", "summary", "data")
+
+
+def _requires_echo(entry: object) -> bool:
+    """Whether one ``reasoning_details`` entry must be echoed back to the model.
+
+    Gemini 3.x streams its thought signature as an opaque
+    ``{"type": "reasoning.encrypted", "format": "google-gemini-v1",
+    "data": ...}`` block beside its tool calls, and Google REFUSES to continue
+    multi-turn function calling coherently unless that block comes back on the
+    assistant message. It is a continuation token, not prose: it costs a few
+    hundred bytes and cannot be reconstructed, so it is never a strip candidate.
+
+    Matched structurally rather than by provider name so any future host using
+    the same shape (an encrypted type, or an explicit ``signature``, or opaque
+    ``data`` stamped with a ``format``) is covered. A plain
+    ``reasoning.text``/``reasoning.summary`` entry carries ``text`` instead and
+    is prose the model re-derives, so it stays strippable.
+    """
+    if not isinstance(entry, dict):
+        return False
+    kind = entry.get("type")
+    if isinstance(kind, str) and "encrypted" in kind:
+        return True
+    if entry.get("signature"):
+        return True
+    return bool(entry.get("data") and entry.get("format"))
+
+
+def _without_stale_reasoning(message: dict) -> dict:
+    """One stale assistant message with its droppable reasoning removed."""
+    kept = None
+    details = message.get(_DETAILS_KEY)
+    # Only a message that CALLS tools has anything for a signature to continue;
+    # a plain prose turn's block is dead weight.
+    if isinstance(details, list) and message.get("tool_calls"):
+        kept = [entry for entry in details if _requires_echo(entry)] or None
+    stripped = {
+        k: v
+        for k, v in message.items()
+        if k not in _REASONING_KEYS and k != _DETAILS_KEY
+    }
+    if kept is not None:
+        stripped[_DETAILS_KEY] = kept
+    return stripped
 
 
 def _strip_stale_reasoning(
@@ -210,27 +258,35 @@ def _strip_stale_reasoning(
     The blocking loop re-appends that raw dict and re-POSTs the growing history
     every round, so stale reasoning is replayed quadratically -- inflating each
     request, feeding the model its own prior thinking (induced reasoning), and
-    decaying the prefix cache. Unlike Anthropic thinking blocks, OpenAI and
-    OpenRouter never require reasoning be echoed back, so dropping it is safe.
+    decaying the prefix cache. That remains true of reasoning PROSE.
 
-    Keeps the most recent round's reasoning for working continuity and strips
-    every older assistant message's. Pure: returns the same list when there is
-    nothing to strip, else a new list copying only the rewritten dicts.
+    It is NOT true of every provider, as this docstring once claimed: Gemini
+    3.x (through OpenRouter and through Google directly) returns an encrypted
+    thought signature in ``reasoning_details`` and requires it echoed on the
+    assistant message that made the tool calls. Dropping it measurably collapses
+    the model -- 21,153 reasoning tokens to 82, and a turn that wrote files into
+    one that only re-read the codebase. So ``_requires_echo`` entries are kept
+    on EVERY assistant message with tool calls, however old, while prose is
+    stripped exactly as before.
+
+    Pure: returns the same list when there is nothing to strip, else a new list
+    copying only the rewritten dicts.
     """
     assistant_indices = [
         i for i, m in enumerate(api_messages) if m.get("role") == "assistant"
     ]
     if keep_recent > 0:
-        stale = set(assistant_indices[:-keep_recent])
+        candidates = assistant_indices[:-keep_recent]
     else:
-        stale = set(assistant_indices)
-    stale = {i for i in stale if any(k in api_messages[i] for k in _REASONING_KEYS)}
-    if not stale:
+        candidates = assistant_indices
+    rewritten = {}
+    for i in candidates:
+        stripped = _without_stale_reasoning(api_messages[i])
+        if stripped != api_messages[i]:
+            rewritten[i] = stripped
+    if not rewritten:
         return api_messages
-    return [
-        {k: v for k, v in m.items() if k not in _REASONING_KEYS} if i in stale else m
-        for i, m in enumerate(api_messages)
-    ]
+    return [rewritten.get(i, m) for i, m in enumerate(api_messages)]
 
 
 _SUPERSEDED_STUB = "[superseded by a newer read of {path} below]"
@@ -618,6 +674,10 @@ class _ToolCallAccumulator:
         # index -> {"id", "type", "name", "args_parts"}. A dict (not a list)
         # because indices need not be contiguous or arrive in order.
         self._calls: dict[int, dict] = {}
+        # index -> the merged `reasoning_details` entry for that slot. Kept
+        # apart from the tool-call buckets because a reasoning block and a tool
+        # call can share an index while meaning different things.
+        self._reasoning: dict[int, dict] = {}
         self._finish_reason: Optional[str] = None
         self._usage: Optional[dict] = None
 
@@ -645,6 +705,8 @@ class _ToolCallAccumulator:
         content = delta.get("content")
         if content:
             self._content_parts.append(content)
+        for entry in delta.get(_DETAILS_KEY) or []:
+            self._absorb_reasoning(entry)
         learned: list[str] = []
         for fragment in delta.get("tool_calls") or []:
             name = self._absorb_fragment(fragment)
@@ -654,6 +716,38 @@ class _ToolCallAccumulator:
         if finish_reason is not None:
             self._finish_reason = finish_reason
         return learned
+
+    def _absorb_reasoning(self, entry: dict) -> None:
+        """Fold one ``reasoning_details`` fragment into its index bucket.
+
+        Captured because Gemini 3.x carries its thought signature here and
+        Google requires it echoed back on the assistant message; a stream that
+        dropped it made the synthesized message differ from the blocking one in
+        the single field the next round depends on. Text-bearing fields
+        concatenate like tool arguments (a summary streams in pieces); identity
+        fields (type, format, id) are last-wins and are identical anyway.
+        """
+        if not isinstance(entry, dict):
+            return
+        index = entry.get("index")
+        if index is None:
+            index = len(self._reasoning)
+        bucket = self._reasoning.get(index)
+        if bucket is None:
+            self._reasoning[index] = dict(entry)
+            return
+        merged = dict(bucket)
+        for key, value in entry.items():
+            previous = merged.get(key)
+            if (
+                key in _REASONING_CONCAT_FIELDS
+                and isinstance(value, str)
+                and isinstance(previous, str)
+            ):
+                merged[key] = previous + value
+            else:
+                merged[key] = value
+        self._reasoning[index] = merged
 
     def _absorb_fragment(self, fragment: dict) -> Optional[str]:
         index = fragment.get("index")
@@ -731,6 +825,10 @@ class _ToolCallAccumulator:
         # reads coerce with `... or ""`, so the two are interchangeable there,
         # but None is the honest wire form for a call-only turn.
         message: dict = {"role": "assistant", "content": self.content or None}
+        if self._reasoning:
+            message[_DETAILS_KEY] = [
+                self._reasoning[index] for index in sorted(self._reasoning)
+            ]
         if self._calls:
             # Emit in index order so a parallel batch matches the non-streaming
             # body regardless of the order fragments arrived in.
