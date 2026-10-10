@@ -16,6 +16,9 @@ The current development installation has Google's ACP server 1.1.1 in
 `~/.local/share/cascade/antigravity-acp/1.1.1/`. For another installation, obtain
 the official **Google Antigravity** agent from the ACP registry and set
 `acp_command` to the extracted executable (keep its companion runtime beside it).
+Cascade runs `acp_command` when set, otherwise that pinned install, and never
+searches PATH: on WSL, PATH spans Windows directories, and whatever answered to
+the name would run with the account's credentials.
 Do not substitute similarly named third-party npm adapters.
 
 Run:

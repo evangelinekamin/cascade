@@ -242,6 +242,25 @@ def test_exec_named_cascade_call_left_open_is_not_a_bypass(tmp_path):
     assert 'Real result' in reply and len(log) == 1
 
 
+def test_agent_binary_is_the_pinned_install_never_a_path_lookalike(tmp_path, monkeypatch):
+    # On WSL, PATH spans Windows directories; whatever answers to the name would
+    # run with the account's credentials.
+    from cascade.providers._antigravity_acp import agent_command
+    lookalike = tmp_path / 'bin/agy_acp_server.par'
+    lookalike.parent.mkdir()
+    lookalike.write_text('')
+    lookalike.chmod(0o755)
+    monkeypatch.setenv('PATH', str(lookalike.parent))
+    monkeypatch.setenv('HOME', str(tmp_path))
+    config = ProviderConfig(api_key='', model='')
+    with pytest.raises(AcpError, match='acp_command'):
+        agent_command(config)
+    pinned = tmp_path / '.local/share/cascade/antigravity-acp/1.1.1/agy_acp_server.par'
+    pinned.parent.mkdir(parents=True)
+    pinned.write_text('')
+    assert agent_command(config) == [str(pinned), '--uid=']
+
+
 def test_interrupted_context_carries_tool_evidence_without_session_pointer():
     from cascade.providers._antigravity_acp import context_text
     text = context_text({'role': 'assistant', 'content': '[cancelled]', 'wire_turn': {

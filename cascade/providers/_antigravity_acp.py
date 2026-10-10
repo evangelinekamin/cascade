@@ -10,7 +10,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 
 from ._acp_transport import AcpProcess, AcpError, AcpRpcError
 from ._acp_tools import ToolBridge
@@ -37,14 +36,12 @@ def agent_command(config):
         if not isinstance(config.acp_command, list) or not all(isinstance(v, str) and v for v in config.acp_command):
             raise AcpError('acp_command must be a nonempty list of command arguments')
         return list(config.acp_command)
-    binary = shutil.which('agy_acp_server.par')
-    if not binary:
-        candidate = Path.home() / '.local/share/cascade/antigravity-acp/1.1.1/agy_acp_server.par'
-        if candidate.is_file():
-            binary = str(candidate)
-    if not binary:
+    # Only the pinned install, never PATH: on WSL it spans Windows directories,
+    # and whatever answers to this name runs with the account's credentials.
+    binary = Path.home() / '.local/share/cascade/antigravity-acp/1.1.1/agy_acp_server.par'
+    if not binary.is_file():
         raise AcpError('Install Google Antigravity from the ACP registry, then set providers.gemini.acp_command')
-    return [binary, '--uid=']
+    return [str(binary), '--uid=']
 
 
 def agent_home(config):
