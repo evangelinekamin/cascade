@@ -36,14 +36,17 @@ class ProviderErrorKind(str, Enum):
 # that happens to quote a 404 from the body is still a timeout.
 _TRANSIENT_TYPES = (TimeoutError, ConnectionError)
 
-# SDK error classes named for a condition no retry can clear. Matched by bare
-# class name because the SDKs are optional dependencies here.
+# Error classes named for a condition no retry can clear. Matched by bare class
+# name because the SDKs are optional dependencies here, and so this module
+# imports no provider. A turn stopped for running a tool outside Cascade's gate
+# must not be replayed: the injection that caused it is still in the prompt.
 _FATAL_TYPE_NAMES = frozenset({
     "AuthenticationError",
     "PermissionDeniedError",
     "NotFoundError",
     "InsufficientCreditsError",
     "ContextLengthExceededError",
+    "AcpSecurityError",
 })
 
 # HTTP statuses that describe the request itself, not the weather.

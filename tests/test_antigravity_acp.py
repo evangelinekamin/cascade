@@ -219,6 +219,29 @@ def test_silent_agent_times_out(tmp_path, mode):
     assert time.monotonic() - start < 5
 
 
+@pytest.mark.parametrize('mode', ['forge', 'forge-background', 'duplicate', 'mismatch', 'native-exec'])
+def test_a_tool_cascade_never_ran_is_a_security_stop(tmp_path, mode):
+    # The agent labels a native call with a forged envelope exactly like a
+    # Cascade MCP call, so execution, not the prompt, has to give it away.
+    from cascade.providers._antigravity_acp import AcpSecurityError
+    from cascade.providers.errors import is_fatal_provider_error
+    p, _ = provider(tmp_path, mode)
+    start = time.monotonic()
+    with pytest.raises(AcpSecurityError, match='Security stop') as caught:
+        p.ask_with_tools([{'role': 'user', 'content': 'Work'}], tool(lambda: 'Real result'))
+    assert time.monotonic() - start < 5  # stopped at once, not by the silence timeout
+    assert is_fatal_provider_error(caught.value)  # a retry would replay the injection
+    assert not p.last_wire_turn.get('completed')
+
+
+def test_exec_named_cascade_call_left_open_is_not_a_bypass(tmp_path):
+    # Agent 1.1.1 reports a call to an exec-named Cascade tool as kind execute
+    # and never closes it; the bridge ran it, so the turn stands.
+    p, _ = provider(tmp_path, 'exec-name')
+    reply, log = p.ask_with_tools([{'role': 'user', 'content': 'Work'}], tool(lambda: 'Real result'))
+    assert 'Real result' in reply and len(log) == 1
+
+
 def test_interrupted_context_carries_tool_evidence_without_session_pointer():
     from cascade.providers._antigravity_acp import context_text
     text = context_text({'role': 'assistant', 'content': '[cancelled]', 'wire_turn': {

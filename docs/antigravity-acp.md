@@ -72,6 +72,22 @@ to use Cascade MCP tools for those operations. Agent-owned read-only tools may
 still run under Google's own policies; their supplied results are retained as
 portable evidence. This is not an OS sandbox for the Google process.
 
+Agent 1.1.1 does not label its own tools reliably. It derives a permission
+prompt's MCP metadata from any call's arguments, so a native command whose
+arguments carry `{"ServerName": "cascade", "ToolName": ..., "Arguments": ...}`
+asks exactly like a bridged Cascade call, and Cascade cannot tell the two apart
+when it answers. Cascade checks execution instead. Every call the agent reports
+as a Cascade tool call, in progress or completed, must match a call the bridge
+executed: same tool, same arguments, one execution per reported call. A native
+call of a mutating kind (execute, edit, delete, move) must never start, because
+Cascade approves none. Either violation closes the agent's process group and
+fails the turn with a security error that the retry loop treats as fatal.
+Read-only native tools (listings, searches, file views) are unaffected. The
+check fires when the agent reports the call, so a forged command has usually
+already run: it stops further actions and makes the breach visible, but it does
+not prevent the first one. A bridged call the bridge refuses before running it
+(a request body over 1 MB) is also reported as a security stop.
+
 Completed conversations retain a native session reference scoped to the account,
 workspace, model, system instructions and prior history. Matching subsequent
 turns reload that session without displaying the replayed text again. Changed or

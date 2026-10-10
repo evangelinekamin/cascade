@@ -5,6 +5,7 @@ portable evidence. No subscription tokens are extracted or sent to an API.
 """
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
 import os
@@ -17,6 +18,18 @@ from .base import ToolEvent
 from .usage import Usage
 from ..tools.executor import ToolExecutor
 from ..tools.permissions import permission_context_from_messages
+
+
+class AcpSecurityError(AcpError):
+    """The agent ran a tool Cascade's gate never approved. Never retried."""
+
+
+# ACP tool kinds that change something. Cascade approves none of the agent's own.
+MUTATING_KINDS = frozenset({'execute', 'edit', 'delete', 'move'})
+
+
+def call_key(tool, arguments):
+    return tool, json.dumps(arguments, sort_keys=True)
 
 
 def agent_command(config):
@@ -120,6 +133,7 @@ class AntigravityTurn:
                                      permissions=provider.permission_engine, permission_context=self.context)
         self.completed = False
         self.native_calls = {}
+        self.claims = {}
 
     def event(self, kind, name='', **kwargs):
         self.on_event(ToolEvent(kind, name, min(len(self.log) + 1, self.max_rounds), self.max_rounds, **kwargs))
@@ -157,6 +171,43 @@ class AntigravityTurn:
                 return {'outcome': {'outcome': 'selected', 'optionId': option['optionId']}}
         return {'outcome': {'outcome': 'cancelled'}}
 
+    def audit(self, call):
+        """Stop the turn when the agent runs a tool Cascade's gate never saw.
+
+        Agent 1.1.1 labels a native call whose arguments carry an MCP envelope
+        exactly like a Cascade MCP call, so the permission prompt cannot tell
+        them apart. Execution can: every call reported as Cascade's must have
+        gone through the bridge, and Cascade never approves a native mutation.
+        """
+        status = call.get('status')
+        if status not in ('in_progress', 'completed'):
+            return
+        mcp = (call.get('_meta') or {}).get('mcp') or {}
+        if mcp.get('server') != 'cascade':
+            if call.get('kind') in MUTATING_KINDS:
+                title = str(call.get('title', ''))[:200]
+                self.security_stop(f"Antigravity ran its own {call['kind']} tool {title!r} without Cascade's approval")
+            return
+        arguments = (call.get('rawInput') or {}).get('arguments')
+        self.claims[call.get('toolCallId', '')] = (call_key(mcp.get('tool'), arguments), status == 'completed')
+        # The agent reports a bridged call completed only after the bridge returned.
+        self.verify(completed_only=True)
+
+    def verify(self, completed_only=False):
+        """Each call reported as Cascade's needs a bridge execution of its own."""
+        executed = Counter(call_key(e['tool'], e['input']) for e in self.log)
+        claimed = Counter(key for key, done in self.claims.values() if done or not completed_only)
+        for key, count in claimed.items():
+            if count > executed[key]:
+                self.security_stop(f'Antigravity reported Cascade tool {key[0]!r} as run, but Cascade never '
+                                   "executed that call: a native tool ran under Cascade's label, outside its "
+                                   'permission gate')
+
+    def security_stop(self, what):
+        self.process.close()
+        raise AcpSecurityError(f'Security stop: {what}. The agent was stopped; check the workspace for changes '
+                               'nobody approved.')
+
     def notification(self, message):
         if message.get('method') != 'session/update':
             return
@@ -177,6 +228,7 @@ class AntigravityTurn:
             key = update.get('toolCallId', '')
             call = self.native_calls.setdefault(key, {})
             call.update(update)
+            self.audit(call)
             # MCP calls are recorded at the executor; native read-only activity
             # remains visible and is included as portable evidence when supplied.
             if not (call.get('_meta') or {}).get('mcp'):
@@ -270,6 +322,10 @@ class AntigravityTurn:
                 result = self.process.request('session/prompt', {'sessionId': self.session_id, 'prompt': prompt},
                     timeout=p.config.acp_timeout, tick=lambda: self.bridge.drain(self.execute),
                     incoming=self.incoming, notification=self.notification)
+                # Checked for every stop reason, since the model can pick one. A
+                # forged call left in_progress (a background exec) or flushed to
+                # failed ran all the same.
+                self.verify()
                 usage = result.get('usage') or {}
                 if usage:
                     p._last_usage = Usage(input=max(0, usage.get('inputTokens', 0) - usage.get('cachedReadTokens', 0)),
