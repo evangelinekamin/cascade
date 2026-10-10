@@ -84,11 +84,12 @@ SACRED_PATTERNS = (
     "credentials",
     "authorized_keys",
     # OAuth stores of the subscription lanes: Codex CLI and Cascade's own
-    # tokens, Antigravity's Google token, Gemini CLI's oauth_creds.json.
-    "/.codex/",
-    "/.config/cascade/",
+    # tokens, Antigravity's Google token, Gemini CLI's oauth_creds.json. No
+    # trailing slash on the directories: `cp -r ~/.codex /tmp/x` names one bare.
+    "/.codex",
+    "/.config/cascade",
     "acp_token.json",
-    "/.gemini/",
+    "/.gemini",
 )
 
 # Shell interpreters that execute their stdin/argument as code. Piping

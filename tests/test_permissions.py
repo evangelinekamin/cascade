@@ -465,6 +465,14 @@ class TestReviewRegressions:
             v = eng.evaluate(_tool("run_command"), "run_command", {"command": upload})
             assert (v.decision, v.rule) == ("review", "sacred"), path
 
+    def test_a_credential_directory_is_sacred_by_its_bare_name(self):
+        # Copying the directory carries the token out as surely as naming it.
+        eng = self._eng()
+        for cmd in ("cp -r ~/.codex /tmp/cx", "tar czf /tmp/c.tgz ~/.codex ~/.gemini",
+                    "cp -r /home/eve/.config/cascade /tmp/x"):
+            v = eng.evaluate(_tool("run_command"), "run_command", {"command": cmd})
+            assert (v.decision, v.rule) == ("review", "sacred"), cmd
+
     def test_sacred_read_denies_headless(self):
         eng = self._eng()
         v = eng.resolve(_tool("read_file", read_only=True), "read_file", {"path": ".env"})
