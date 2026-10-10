@@ -63,8 +63,17 @@ for line in sys.stdin:
             print('not-json', flush=True)
             time.sleep(3)
             sys.exit(0)
-        if mode == 'hang':
+        if mode in ('slow', 'stall'):
+            # Steady progress for 1 s: longer than the test timeout, no gap reaching it.
+            for _ in range(10):
+                time.sleep(.1)
+                update('agent_thought_chunk', content={'type': 'text', 'text': 'Working.'})
+        if mode in ('hang', 'stall'):
             time.sleep(30)
+        if mode == 'noisy':
+            for _ in range(600):
+                print('still retrying', file=sys.stderr, flush=True)
+                time.sleep(.05)
         update('agent_message_chunk', content={'type': 'text', 'text': 'Checking. '})
         if bridge:
             permission_id = 900

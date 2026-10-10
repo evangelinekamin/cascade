@@ -113,10 +113,11 @@ class ToolBridge:
                 'headers': [{'name': 'Authorization', 'value': 'Bearer ' + self.token}]}
 
     def drain(self, execute):
+        """Execute one queued call; return whether there was one."""
         try:
             call = self.calls.get_nowait()
         except queue.Empty:
-            return
+            return False
         try:
             output = execute(call.params)
             call.result = {'content': [{'type': 'text', 'text': output}]}
@@ -130,6 +131,7 @@ class ToolBridge:
             raise
         finally:
             call.done.set()
+        return True
 
     def close(self):
         self.closed.set()

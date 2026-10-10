@@ -41,7 +41,7 @@ providers:
     api_key: ''
     auth_mode: antigravity-acp
     model: gemini-3.8-flash-low
-    acp_timeout: 300
+    acp_timeout: 300  # seconds of agent silence, not total turn time
     # Optional override; an argument list, never shell text:
     # acp_command: [/absolute/path/agy_acp_server.par, '--uid=']
     # Optional separate account/state directory:
@@ -85,11 +85,20 @@ Cascade tool effects are checkpointed even when cancellation follows immediately
 Malformed streams, early exits and non-success stop reasons are failures. The
 transport bounds messages, queues, writes and request timeouts.
 
-`acp_timeout` bounds the prompt request. Handshake/session setup have separate
-90-second limits. Cascade's `max_rounds` parameter bounds MCP tool calls on this
-path; ACP does not expose control over every internal model round. Usage is
-recorded if returned by the agent; version 1.1.1 does not return token usage on
-normal prompt completion. Subscription allowance is separate from API spend.
+`acp_timeout` bounds silence, not work. The prompt request fails only after the
+agent goes that many seconds without sending a protocol message (a session
+update or a request to Cascade) while Cascade executes no bridged tool call for
+it; the time a bridged tool spends running does not count. Stderr output does
+not count either, because a wedged agent can keep logging. The error names the
+silent interval. A fixed deadline would be wrong here: in a 24-run eval, 14
+build turns ran past 300 seconds (the longest 577) while steadily making
+progress through bridged tool calls. Handshake and session setup use a separate
+90-second inactivity limit.
+
+Cascade's `max_rounds` parameter bounds MCP tool calls on this path; ACP does
+not expose control over every internal model round. Usage is recorded if
+returned by the agent; version 1.1.1 does not return token usage on normal
+prompt completion. Subscription allowance is separate from API spend.
 
 The current transport is tested on Linux with subprocess pipes and process
 groups; native Windows support has not been validated.

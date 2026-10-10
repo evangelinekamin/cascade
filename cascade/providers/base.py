@@ -118,6 +118,9 @@ class ProviderConfig:
     reasoning_effort: str = "low"
     acp_command: Optional[list[str]] = None
     acp_home: Optional[str] = None
+    # Seconds an ACP agent may go silent -- no protocol message from it and no
+    # bridged tool call executed for it -- before its turn fails. It bounds
+    # silence, not work: a turn that keeps making progress may run longer.
     acp_timeout: float = 300.0
     acp_models: Optional[list[dict]] = None
 

@@ -197,10 +197,26 @@ def test_account_models_are_selectable_without_hardcoded_public_api_names(tmp_pa
     assert not CommandHandler._looks_like_model_id('made-up-model', app)
 
 
-def test_prompt_timeout_stops_agent(tmp_path):
-    p, _ = provider(tmp_path, 'hang', timeout=.1)
-    with pytest.raises(AcpError, match='timed out'):
+def test_prompt_timeout_bounds_silence_not_work(tmp_path):
+    # Ten progress updates 0.1 s apart outlast the 0.4 s timeout; none is late.
+    p, _ = provider(tmp_path, 'slow', timeout=.4)
+    assert p.ask_with_tools([{'role': 'user', 'content': 'Work'}], {})[0] == 'Checking. Done.'
+
+
+def test_bridged_tool_time_is_not_agent_silence(tmp_path):
+    p, _ = provider(tmp_path, timeout=.3)
+    reply, _ = p.ask_with_tools([{'role': 'user', 'content': 'Work'}], tool(lambda: time.sleep(.6) or 'Slow result'))
+    assert 'Slow result' in reply
+
+
+@pytest.mark.parametrize('mode', ['hang', 'stall', 'noisy'])
+def test_silent_agent_times_out(tmp_path, mode):
+    # Stderr is not activity: a wedged agent can keep logging.
+    p, _ = provider(tmp_path, mode, timeout=.4)
+    start = time.monotonic()
+    with pytest.raises(AcpError, match=r'no activity from the agent for 0\.4 seconds'):
         p.ask_with_tools([{'role': 'user', 'content': 'Work'}], {})
+    assert time.monotonic() - start < 5
 
 
 def test_interrupted_context_carries_tool_evidence_without_session_pointer():
