@@ -29,7 +29,11 @@ DEFAULT_WINDOW = 128_000
 PROVIDER_WINDOWS: dict[str, int] = {
     "claude": 200_000,
     "gemini": 1_000_000,
-    "openai": 400_000,
+    # The input a request may carry, not the advertised 400K: the GPT-5-family
+    # models on these lanes hold much of that for output, and the Codex lane
+    # refuses a payload past 0.7x of it. Compaction and the history budget
+    # read this same number, so they stop short of the refusal.
+    "openai": 280_000,
     "openrouter": 128_000,
 }
 

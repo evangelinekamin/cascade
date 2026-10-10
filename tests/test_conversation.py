@@ -543,3 +543,18 @@ def test_history_budget_honours_the_price_cliff_compaction_uses():
     lane = _Lane("OpenRouterProvider", model="vendor/tiered", context_window=1_000_000,
                  price_cliff_tokens=200_000)
     assert history_char_budget(lane, "openrouter") <= 200_000 * 4
+
+
+def test_the_codex_lane_compacts_before_its_own_context_guard_refuses():
+    # The Responses lane refuses a payload past its input window, which used
+    # to sit at 0.7x a 400K window while compaction waited for ~371K tokens: a
+    # conversation between the two failed every planning turn until /compact.
+    from cascade.conversation import history_char_budget, should_compact
+    from cascade.providers._responses import payload_ceiling
+    lane = _Lane("OpenAIProvider", model="gpt-6-astra")
+    guard_chars = payload_ceiling(lane.config)
+    assert history_char_budget(lane, "openai") < guard_chars
+    nearly_full = _msgs(*[("you" if i % 2 == 0 else "openai", "x" * 27_000) for i in range(40)])
+    assert sum(len(m.content) for m in nearly_full) < guard_chars
+    assert should_compact(nearly_full, "openai", model="gpt-6-astra")
+

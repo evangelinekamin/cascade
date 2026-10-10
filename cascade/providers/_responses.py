@@ -18,6 +18,13 @@ from ..tools.permissions import permission_context_from_messages
 CODEX_URL = "https://chatgpt.com/backend-api/codex/responses"
 
 
+def payload_ceiling(config):
+    """JSON characters a request may carry: the lane's window, the one
+    compaction and the history budget read, so the conversation compacts
+    before this refuses it."""
+    return window_for("openai", config.model, config.context_window) * 4
+
+
 def input_items(messages, model):
     result = []
     for message in messages:
@@ -136,7 +143,7 @@ class ResponsesTurn:
                 if pending:
                     items.append({"role": "user", "content": str(pending)})
             # Elide old tool output without splitting native call/result pairs.
-            budget = int(window_for("openai", p.config.model, p.config.context_window) * 0.7 * 4)
+            budget = payload_ceiling(p.config)
             if len(json.dumps(items)) > budget:
                 for item in items[:-4]:
                     if item.get("type") == "function_call_output" and len(str(item.get("output", ""))) > 1000:
