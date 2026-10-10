@@ -81,9 +81,11 @@ arguments carry `{"ServerName": "cascade", "ToolName": ..., "Arguments": ...}`
 asks exactly like a bridged Cascade call, and Cascade cannot tell the two apart
 when it answers. Cascade checks execution instead. Every call the agent reports
 as a Cascade tool call, in progress or completed, must match a call the bridge
-executed: same tool, same arguments, one execution per reported call. A native
-call of a mutating kind (execute, edit, delete, move) must never start, because
-Cascade approves none. Either violation closes the agent's process group and
+executed: same tool, same arguments, one execution per reported call. Completed
+calls are counted per tool as they are reported; the agent pairs parallel calls
+with permission prompts by arrival order, so arguments are matched when the
+turn ends. A native call of a mutating kind (execute, edit, delete, move) must
+never start, because Cascade approves none. Either violation closes the agent's process group and
 fails the turn with a security error that the retry loop treats as fatal.
 Read-only native tools (listings, searches, file views) are unaffected. The
 check fires when the agent reports the call, so a forged command has usually

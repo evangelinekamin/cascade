@@ -27,8 +27,8 @@ class AcpSecurityError(AcpError):
 MUTATING_KINDS = frozenset({'execute', 'edit', 'delete', 'move'})
 
 
-def call_key(tool, arguments):
-    return tool, json.dumps(arguments, sort_keys=True)
+def call_key(tool, arguments, exact):
+    return (tool, json.dumps(arguments, sort_keys=True)) if exact else (tool,)
 
 
 def agent_command(config):
@@ -186,14 +186,20 @@ class AntigravityTurn:
                 self.security_stop(f"Antigravity ran its own {call['kind']} tool {title!r} without Cascade's approval")
             return
         arguments = (call.get('rawInput') or {}).get('arguments')
-        self.claims[call.get('toolCallId', '')] = (call_key(mcp.get('tool'), arguments), status == 'completed')
+        self.claims[call.get('toolCallId', '')] = (mcp.get('tool'), arguments, status == 'completed')
         # The agent reports a bridged call completed only after the bridge returned.
-        self.verify(completed_only=True)
+        self.verify()
 
-    def verify(self, completed_only=False):
-        """Each call reported as Cascade's needs a bridge execution of its own."""
-        executed = Counter(call_key(e['tool'], e['input']) for e in self.log)
-        claimed = Counter(key for key, done in self.claims.values() if done or not completed_only)
+    def verify(self, final=False):
+        """Each call reported as Cascade's needs a bridge execution of its own.
+
+        Agent 1.1.1 pairs executions with permission frames by tool name and
+        arrival order, so parallel calls to one tool can report each other's
+        arguments until the turn ends. Mid-turn, completed calls are counted per
+        tool; at the end, every reported call must match by tool and arguments.
+        """
+        executed = Counter(call_key(e['tool'], e['input'], final) for e in self.log)
+        claimed = Counter(call_key(tool, args, final) for tool, args, done in self.claims.values() if done or final)
         for key, count in claimed.items():
             if count > executed[key]:
                 self.security_stop(f'Antigravity reported Cascade tool {key[0]!r} as run, but Cascade never '
@@ -322,7 +328,7 @@ class AntigravityTurn:
                 # Checked for every stop reason, since the model can pick one. A
                 # forged call left in_progress (a background exec) or flushed to
                 # failed ran all the same.
-                self.verify()
+                self.verify(final=True)
                 usage = result.get('usage') or {}
                 if usage:
                     p._last_usage = Usage(input=max(0, usage.get('inputTokens', 0) - usage.get('cachedReadTokens', 0)),

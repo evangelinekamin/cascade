@@ -234,12 +234,16 @@ def test_a_tool_cascade_never_ran_is_a_security_stop(tmp_path, mode):
     assert not p.last_wire_turn.get('completed')
 
 
-def test_exec_named_cascade_call_left_open_is_not_a_bypass(tmp_path):
-    # Agent 1.1.1 reports a call to an exec-named Cascade tool as kind execute
-    # and never closes it; the bridge ran it, so the turn stands.
-    p, _ = provider(tmp_path, 'exec-name')
-    reply, log = p.ask_with_tools([{'role': 'user', 'content': 'Work'}], tool(lambda: 'Real result'))
-    assert 'Real result' in reply and len(log) == 1
+@pytest.mark.parametrize('mode,calls', [('exec-name', 1), ('swapped', 2)])
+def test_agent_quirks_on_bridged_calls_are_not_a_bypass(tmp_path, mode, calls):
+    # Agent 1.1.1 reports a call to an exec-named Cascade tool as kind execute and
+    # never closes it, and it can pair parallel calls with each other's permission
+    # frames. The bridge ran every call, so the turn stands.
+    def work(note: str = '') -> str:
+        return f'Real result {note}'
+    p, _ = provider(tmp_path, mode)
+    reply, log = p.ask_with_tools([{'role': 'user', 'content': 'Work'}], tool(work))
+    assert 'Real result' in reply and len(log) == calls
 
 
 def test_agent_binary_is_the_pinned_install_never_a_path_lookalike(tmp_path, monkeypatch):

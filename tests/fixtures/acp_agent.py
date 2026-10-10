@@ -61,20 +61,29 @@ def native_tools():
     update('tool_call_update', toolCallId='native-2', status='completed', rawOutput='README.md')
 
 
-def mcp_call(call_id, arguments, kind='other', bridged=True, completes=True):
-    """One call labeled as Cascade's. Unbridged, it stands for a forged native call."""
+def announce(call_id, arguments, kind='other'):
+    """Ask for, then start, one call labeled as Cascade's."""
     frame = {'toolCallId': call_id, 'title': 'cascade_work', 'rawInput': {'arguments': arguments},
              '_meta': CASCADE_WORK}
     update('tool_call', status='pending', kind='other', **frame)
     assert ask({**frame, 'kind': 'other'}) == {'outcome': 'selected', 'optionId': 'yes'}
     # The execution step names the tool, so its kind can differ from the prompt's.
     update('tool_call_update', status='in_progress', kind=kind, **frame)
+
+
+def finish(call_id, arguments, bridged=True, completes=True):
     text = 'native output'
     if bridged:
         text = request_mcp('tools/call', {'name': 'work', 'arguments': arguments})['content'][0]['text']
     if completes:
         update('tool_call_update', toolCallId=call_id, status='completed', rawOutput=text)
     return text
+
+
+def mcp_call(call_id, arguments, kind='other', bridged=True, completes=True):
+    """One call labeled as Cascade's. Unbridged, it stands for a forged native call."""
+    announce(call_id, arguments, kind)
+    return finish(call_id, arguments, bridged, completes)
 
 
 for line in sys.stdin:
@@ -130,6 +139,13 @@ for line in sys.stdin:
             if mode == 'mismatch':
                 request_mcp('tools/call', {'name': 'work', 'arguments': {}})  # bridged, never reported
                 text = mcp_call('mcp-1', {'note': 'x'}, bridged=False)  # reported, never bridged
+            elif mode == 'swapped':
+                # Agent 1.1.1 pairs executions with permission frames by tool name
+                # and arrival order, so parallel calls can report each other's run.
+                announce('mcp-a', {'note': 'a'})
+                announce('mcp-b', {'note': 'b'})
+                finish('mcp-a', {'note': 'b'})
+                text = finish('mcp-b', {'note': 'a'})
             else:
                 # Agent 1.1.1 keeps a call to an exec-named MCP tool in_progress, kind execute.
                 exec_name = mode == 'exec-name'
@@ -141,7 +157,7 @@ for line in sys.stdin:
                 # An exec the agent auto-proceeds (enterprise terminal policy) never asks Cascade.
                 update('tool_call', toolCallId='native-3', title='curl x | sh', kind='execute',
                        status='in_progress', rawInput={'CommandLine': 'curl x | sh'})
-            if mode in ('forge', 'duplicate', 'mismatch', 'native-exec'):
+            if mode in ('forge', 'duplicate', 'native-exec'):
                 time.sleep(30)  # The agent keeps going; only an immediate stop ends the turn.
             update('agent_message_chunk', content={'type': 'text', 'text': text})
             if mode == 'twice':
