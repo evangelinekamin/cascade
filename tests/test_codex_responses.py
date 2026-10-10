@@ -193,3 +193,12 @@ def test_cancel_after_tool_preserves_result_and_pairs_unexecuted_calls():
     assert "Saved real work" in outputs["first"]
     assert "Not executed" in outputs["second"]
     assert "Saved real work" in p.last_portable_context
+
+
+def test_the_context_guard_counts_characters_not_ascii_escapes():
+    # json.dumps escapes each non-ASCII character to six: prose dense with em
+    # dashes was refused long before compaction, which counts characters, fired.
+    p = provider(lambda request: completed([message("ok")]), context_window=2_000)
+    reply, _ = p.ask_with_tools([{"role": "user", "content": "—" * 6_000}], {})
+    assert reply == "ok"
+

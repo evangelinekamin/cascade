@@ -143,12 +143,14 @@ class ResponsesTurn:
                 if pending:
                     items.append({"role": "user", "content": str(pending)})
             # Elide old tool output without splitting native call/result pairs.
+            # Characters, as compaction counts them: ASCII escapes would make
+            # each non-ASCII character six and refuse prose long before that.
             budget = payload_ceiling(p.config)
-            if len(json.dumps(items)) > budget:
+            if len(json.dumps(items, ensure_ascii=False)) > budget:
                 for item in items[:-4]:
                     if item.get("type") == "function_call_output" and len(str(item.get("output", ""))) > 1000:
                         item["output"] = "[Earlier tool result elided to fit context; read again if needed.]"
-                if len(json.dumps(items)) > budget:
+                if len(json.dumps(items, ensure_ascii=False)) > budget:
                     raise RuntimeError("Codex context is full; compact the conversation before continuing")
             payload = {"model": p.config.model, "instructions": system or "You are Cascade's coding assistant.",
                 "input": items, "stream": True, "store": False,
