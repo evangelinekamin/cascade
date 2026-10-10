@@ -55,7 +55,7 @@ def harness(monkeypatch):
     """
     import cascade.swarm.cascade_run as mod
 
-    monkeypatch.setattr(mod, "_test_command", lambda app: "true")
+    monkeypatch.setattr(mod, "_test_command", lambda app, **kwargs: "true")
     monkeypatch.setattr(mod, "classify_verification", lambda cmd: "tests")
     monkeypatch.setattr(
         mod, "_annotate_verification",
@@ -139,14 +139,14 @@ def test_no_change_note_needs_the_flag_not_an_empty_diff():
     assert no_change_note(net_zero) == ""
 
 
-def test_the_announced_route_admits_the_cascade_lane_runs_a_fanout():
+def test_the_announced_route_keeps_the_real_cascade_lane():
     """The row that opens the run must name what will really happen."""
     decision = RouteDecision(WorkflowKind.CASCADE, "multi-part", 0.9, worker_tier="bulk")
 
-    assert announced_actual(decision) is WorkflowKind.FANOUT
+    assert announced_actual(decision) is None
     assert announced_actual(RouteDecision(WorkflowKind.SOLVE, "r", 0.9)) is None
     row = route_decision_line(decision, actual=announced_actual(decision))
-    assert row.startswith("route: cascade -> fanout")
+    assert row.startswith("route: cascade ·")
 
 
 def test_a_failed_optional_subtask_does_not_earn_the_no_op_line(monkeypatch):

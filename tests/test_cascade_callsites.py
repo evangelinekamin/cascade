@@ -29,6 +29,7 @@ def test_the_tui_hands_run_cascade_an_orchestrator(tmp_path, monkeypatch):
     launched = MagicMock(return_value=result)
     monkeypatch.setattr(run_mod, "run_cascade", launched)
 
+    monkeypatch.setattr("cascade.swarm.service.role_lane", lambda *args: MagicMock())
     screen = MainScreen.__new__(MainScreen)
     screen._memory_policy = "off"
     screen._cascade_planning_turn = MagicMock(return_value=(session, "", ()))

@@ -3076,6 +3076,8 @@ class CommandHandler:
             return None
         if run.get("landed_at"):
             return None
+        if run.get("verification_passed") is False:
+            return None
         base_sha = str(run.get("base_sha") or "")
         if not base_sha or base_sha != git_head(cwd):
             return None
@@ -3219,37 +3221,10 @@ class CommandHandler:
         Returns whether the tree actually changed, so the automatic landing at
         the end of a run can fall back to the ``/apply`` hint when it did not.
         """
-        from .swarm.run_log import git_head, mark_landed
-        from .swarm.worktree import WorktreeManager
+        from .swarm.service import apply_run
 
-        patch = run.get("integration_patch") or ""
-        base_sha = str(run.get("base_sha") or "")
-        head = git_head(cwd)
-        warning = ""
-        if base_sha and head and base_sha != head:
-            warning = (
-                f"Warning: this run was built on {base_sha[:8]}, your tree is at "
-                f"{head[:8]}; the patch may not apply cleanly. Attempting anyway.\n"
-            )
-
-        applied, message = WorktreeManager.apply_to_tree(cwd, patch)
-        run_ref = str(run.get("run_id") or "")[:8]
-        if applied:
-            paths = WorktreeManager._patched_paths(patch)
-            # Record the landing before announcing it: the sidecar is what stops
-            # the next /apply from replaying this diff onto the tree that now
-            # already contains it.
-            mark_landed(str(run.get("run_id") or ""), paths)
-            files = ", ".join(paths[:8]) or "changes"
-            self._post_system(
-                f"{warning}Applied cascade run {run_ref} to your working tree: {files}"
-            )
-        else:
-            guidance = (
-                " Re-run /cascade on the current HEAD, or apply the run's "
-                "integration.diff manually."
-            )
-            self._post_system(f"{warning}Apply failed: {message}.{guidance}")
+        applied, message = apply_run(run, cwd)
+        self._post_system(message)
         return applied
 
     def _apply_solve_patch(self, cwd: str) -> None:

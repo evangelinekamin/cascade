@@ -54,7 +54,7 @@ def harness(monkeypatch):
     """Stub the test command and the worker; keep git entirely real."""
     import cascade.swarm.cascade_run as mod
 
-    monkeypatch.setattr(mod, "_test_command", lambda app: "true")
+    monkeypatch.setattr(mod, "_test_command", lambda app, **kwargs: "true")
     monkeypatch.setattr(mod, "classify_verification", lambda cmd: "tests")
     monkeypatch.setattr(
         mod, "_annotate_verification",
@@ -149,6 +149,25 @@ def test_no_auto_land_when_head_moved_under_the_run(repo, harness):
     assert not (repo / "1.txt").exists()
     assert posted == []
     assert not (load_run(_run_id(result)) or {}).get("landed_at")
+
+
+def test_failed_merged_verification_never_auto_lands(repo, harness, monkeypatch):
+    import cascade.swarm.cascade_run as mod
+    from cascade.swarm.service import land_result
+    # The baseline is green; separately verified workers collide semantically
+    # in the final combined suite. The complete patch remains inspectable.
+    verdicts = iter([("baseline green", 0), ("integration red", 1)])
+    monkeypatch.setattr(mod, "_run_tests_in", lambda *a, **k: next(verdicts))
+    result = _run(Plan(tasks=(_task("1"),)))
+    assert result.outcome is RunOutcome.PARTIAL
+    assert result.verification_passed is False
+    handler, _ = _handler()
+    assert not handler.can_auto_land(_run_id(result), str(repo))
+    assert not handler.auto_land_cascade_run(_run_id(result), str(repo))
+    applied, note = land_result(result, str(repo))
+    assert not applied and "failed verification" in note
+    assert not (repo / "1.txt").exists()
+    assert load_run(_run_id(result))["integration_patch"]
 
 
 def test_landing_is_recorded_on_the_run(repo, harness):

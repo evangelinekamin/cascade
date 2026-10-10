@@ -143,3 +143,12 @@ def test_escalation_falls_back_to_the_test_binding_when_unset(config):
 def test_escalation_is_no_longer_a_mode_role(config):
     assert VERIFIER not in ROLE_MODES
     assert set(ROLE_MODES) == {ORCHESTRATOR, WORKER}
+
+
+def test_provider_only_escalation_is_honored(config):
+    config.data.setdefault("orchestration", {}).update(
+        escalation_provider="gemini", escalation_model="",
+    )
+    role = resolve_roles(config)[VERIFIER]
+    assert role.provider == "gemini"
+    assert role.model == config.get_model_for("gemini", "test")

@@ -54,7 +54,7 @@ def harness(monkeypatch):
     """
     import cascade.swarm.cascade_run as mod
 
-    monkeypatch.setattr(mod, "_test_command", lambda app: "true")
+    monkeypatch.setattr(mod, "_test_command", lambda app, **kwargs: "true")
     monkeypatch.setattr(mod, "classify_verification", lambda cmd: "tests")
     monkeypatch.setattr(
         mod, "_annotate_verification",
@@ -306,6 +306,7 @@ def test_the_ledger_links_the_plan_and_base_sha(tmp_path, monkeypatch):
 
     monkeypatch.setattr(runmod, "run_cascade", MagicMock(return_value=result))
 
+    monkeypatch.setattr("cascade.swarm.service.role_lane", lambda *args: MagicMock())
     screen = MainScreen.__new__(MainScreen)
     screen._memory_policy = "off"
     screen._cascade_planning_turn = MagicMock(return_value=(session, "", ()))

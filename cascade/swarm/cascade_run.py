@@ -18,6 +18,7 @@ thing the user was paying for.
 """
 
 import threading
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Optional
@@ -101,6 +102,8 @@ class CascadeResult:
     # because `spend` is the workers' running total and the caller rolls the two
     # up under different participants -- a follow-up round is not worker work.
     planning_spend: PlanningSpend = PlanningSpend()
+    objective_complete: Optional[bool] = None
+    verification_passed: bool = False
     _clock: Callable[[], float] = field(default=None, repr=False, compare=False)
 
 
@@ -214,6 +217,9 @@ def run_cascade(
         except Exception:
             return ""
 
+    objective_complete = None
+    verification_passed = False
+
     def finish(
         *, passed: bool, outcome: RunOutcome, worktree: str = "",
         diff_stat: str = "", changed: tuple[str, ...] = (), error: str = "",
@@ -265,6 +271,8 @@ def run_cascade(
                 "turns": spend.turns if spend else 0,
                 "rounds": rounds,
                 "stop_reason": stop_reason,
+                "objective_complete": objective_complete,
+                "verification_passed": verification_passed,
             },
         )
         return CascadeResult(
@@ -272,6 +280,8 @@ def run_cascade(
             # multi-round run that reported only its first plan disagreed with
             # its own transcript about how many tasks there were.
             objective=objective,
+            objective_complete=objective_complete,
+            verification_passed=verification_passed,
             plan=Plan(tasks=tuple(executed_tasks), notes=orchestrator_plan.notes),
             outcomes=outcomes,
             passed=passed, outcome=outcome, worktree_path=worktree,
@@ -367,7 +377,7 @@ def run_cascade(
             ),
         )
 
-    test_cmd = _test_command(app)
+    test_cmd = _test_command(app, root=Path(root))
     verification_kind = classify_verification(test_cmd)
 
     # A run is built entirely out of git worktrees: isolation, per-task diffs,
@@ -378,7 +388,7 @@ def run_cascade(
     # what the old wording did, and inside a real repository whose cache was
     # merely unwritable it confidently advised `git init`.
     try:
-        manager = WorktreeManager()
+        manager = WorktreeManager(cwd=root)
     except Exception as exc:
         return finish(
             passed=False, outcome=RunOutcome.BLOCKED, started=started_at,
@@ -390,6 +400,7 @@ def run_cascade(
     # user it had been a one-round run.
     round_index = 0
     stop_reason = ""
+    objective_complete = None
     superseded: set[str] = set()
     outcomes: list[TaskOutcome] = []
     failed_ids: set[str] = set()
@@ -785,7 +796,7 @@ def run_cascade(
             elif returncode != 0:
                 run_error = "the merged result did not pass verification"
             elif not snapshot.changed_files and not all_noop:
-                run_error = "no task produced a change to verify"
+                run_error = "no task produced a verified change"
             else:
                 run_error = _unlanded_summary(unlanded, len(stranded))
             return returncode, snapshot, passed, outcome, run_error
@@ -821,29 +832,15 @@ def run_cascade(
             execute_waves(round_plan, round_index)
             landed_now = sum(1 for o in outcomes if o.integrated)
 
-            if not landed_now:
-                snapshot = manager.capture_snapshot(integration_path)
-                return finish(
-                    passed=False, outcome=RunOutcome.FAILED,
-                    worktree=integration_path, diff_stat=snapshot.diff_stat,
-                    started=started_at, outcomes=tuple(outcomes),
-                    error="no task produced a verified change",
-                    rounds=round_index, stop_reason=stop_reason,
-                )
-
             returncode, snapshot, passed, outcome, run_error = evaluate()
-            if passed or orchestrator is None:
+            verification_passed = returncode == 0
+            if orchestrator is None:
                 break
-            if round_index >= allowed_rounds:
-                stop_reason = (
-                    f"stopped after {allowed_rounds} round(s) with the objective "
-                    "not yet met; re-run to continue"
-                )
-                break
+            objective_complete = False
             # Motion is not progress. A round that merged nothing new will not
             # merge anything next time either, and an unattended loop that
             # cannot tell the difference is how a budget disappears.
-            if landed_now == landed_before:
+            if round_index > 1 and landed_now == landed_before:
                 stop_reason = (
                     f"round {round_index} landed nothing new; "
                     "stopping rather than repeating it"
@@ -863,7 +860,7 @@ def run_cascade(
                     merged_error=run_error,
                     superseded=superseded,
                 ),
-                context=context,
+                context=context, root=integration_path, cancel_token=cancel_token,
             )
             # The planning turn is the run's own spend: it was the run's idea,
             # it is billed to the user, and a ceiling that cannot see it is not
@@ -880,9 +877,27 @@ def run_cascade(
             )
             follow_up, notes, planning_error = answer.plan, answer.notes, answer.error
             if follow_up is None:
+                objective_complete = answer.done and passed
                 # No plan is the ordinary end of a run: the orchestrator has
                 # looked at the result and says there is nothing left it can do.
                 stop_reason = planning_error or notes
+                if not objective_complete:
+                    passed = False
+                    outcome = RunOutcome.PARTIAL if landed_now else RunOutcome.FAILED
+                    run_error = run_error or planning_error or notes or (
+                        "the supervisor has not confirmed the objective is complete"
+                    )
+                break
+            # A final assessment is allowed even at the round limit; another
+            # worker round is not. Tests passing is not objective acceptance.
+            passed = False
+            outcome = RunOutcome.PARTIAL if landed_now else RunOutcome.FAILED
+            if round_index >= allowed_rounds:
+                stop_reason = (
+                    f"stopped after {allowed_rounds} round(s) with the objective "
+                    "not yet met; re-run to continue"
+                )
+                run_error = stop_reason
                 break
             follow_up = namespaced(follow_up, round_index + 1)
             if len(follow_up) > budget.max_tasks:
@@ -900,6 +915,10 @@ def run_cascade(
             executed_tasks.extend(follow_up.tasks)
             round_plan = follow_up
 
+        if orchestrator is not None and not objective_complete:
+            passed = False
+            outcome = RunOutcome.PARTIAL if any(o.integrated for o in outcomes) else RunOutcome.FAILED
+            run_error = run_error or stop_reason or "the objective is not yet complete"
         return finish(
             passed=passed, outcome=outcome, worktree=integration_path,
             diff_stat=snapshot.diff_stat, changed=tuple(snapshot.changed_files),

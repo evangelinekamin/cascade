@@ -382,6 +382,8 @@ def load_run(run_id: str) -> Optional[dict[str, Any]]:
             "objective": started_data.get("objective", "") or started.get("body", ""),
             "integration_patch": patch_text,
             "outcome": finished_data.get("outcome", ""),
+            "verification_passed": finished_data.get("verification_passed"),
+            "objective_complete": finished_data.get("objective_complete"),
             "landed": landed,
         }
     except Exception:

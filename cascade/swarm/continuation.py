@@ -132,6 +132,7 @@ class FollowUp:
     error: str = ""
     supersedes: tuple[str, ...] = ()
     spend: PlanningSpend = PlanningSpend()
+    done: bool = False
 
 
 def round_digest(
@@ -194,6 +195,8 @@ def plan_follow_up(
     digest: str,
     *,
     context: str = "",
+    root: str = "",
+    cancel_token=None,
 ) -> FollowUp:
     """Ask for the next round.
 
@@ -207,9 +210,24 @@ def plan_follow_up(
 
     request = digest if not context else f"{context}\n\n{digest}"
     try:
-        response = orchestrator.ask_single(request, system=_FOLLOW_UP_SYSTEM)
+        from ..providers.base import BaseProvider
+        if root and isinstance(orchestrator, BaseProvider):
+            from .workspace import WorkspaceTools
+            tools = WorkspaceTools(root, cancel_token=cancel_token).build_read_only()
+            with orchestrator.working_directory(root), orchestrator.cancellation_scope(cancel_token):
+                response, _ = orchestrator.ask_with_tools(
+                    [{"role": "user", "content": request}], tools,
+                    system=_FOLLOW_UP_SYSTEM + "\nInspect the merged files when judging completion. Return the decision as JSON.",
+                    max_rounds=10,
+                )
+        else:
+            response = orchestrator.ask_single(request, system=_FOLLOW_UP_SYSTEM)
     except Exception as exc:  # noqa: BLE001 - a planning failure ends rounds, never the run
-        return FollowUp(error=f"could not plan a follow-up round: {exc}")
+        from .lifecycle import RunCancelled
+        if isinstance(exc, RunCancelled):
+            raise
+        return FollowUp(error=f"could not plan a follow-up round: {exc}",
+                        spend=turn_spend(orchestrator))
 
     return replace(
         parse_follow_up(objective, response or ""),
@@ -260,8 +278,10 @@ def parse_follow_up(objective: str, response: str) -> FollowUp:
 
     notes = str(payload.get("notes", "") or "").strip()
     raw_tasks = payload.get("tasks")
-    if not isinstance(raw_tasks, list) or not raw_tasks:
-        return FollowUp(notes=notes)
+    if not isinstance(raw_tasks, list):
+        return FollowUp(error="the follow-up must contain a tasks list")
+    if not raw_tasks:
+        return FollowUp(notes=notes, done=payload.get("done") is True)
     # The task dicts are vetted HERE so ``parse_plan``'s fallback is unreachable
     # from this path at all. A list of bare strings, or of dicts with nothing to
     # run, is non-empty enough to pass a shape check and still parses down to

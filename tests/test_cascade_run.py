@@ -45,7 +45,7 @@ def harness(monkeypatch):
     """Stub the test command and the worker; keep git entirely real."""
     import cascade.swarm.cascade_run as mod
 
-    monkeypatch.setattr(mod, "_test_command", lambda app: "true")
+    monkeypatch.setattr(mod, "_test_command", lambda app, **kwargs: "true")
     monkeypatch.setattr(mod, "classify_verification", lambda cmd: "tests")
     monkeypatch.setattr(
         mod, "_annotate_verification",
@@ -737,7 +737,7 @@ def test_a_setup_failure_inside_a_repo_is_not_diagnosed_as_a_missing_repo(
     import cascade.swarm.cascade_run as mod
     from cascade.swarm.worktree import WorktreeSetupError
 
-    def _boom():
+    def _boom(**kwargs):
         raise WorktreeSetupError(
             "could not prepare the isolated worktree -- the run did not start "
             "and nothing in your working tree changed; check write permission "

@@ -328,6 +328,9 @@ def _worker_screen(monkeypatch, session, reply="here is what I found", parts=())
 
     from cascade.screens.main import MainScreen
 
+    from cascade.swarm.service import role_lane
+    monkeypatch.setattr("cascade.swarm.service.role_lane",
+                        lambda *args: role_lane(*args) or MagicMock())
     screen = MainScreen.__new__(MainScreen)
     screen._memory_policy = "off"
     screen._cascade_planning_turn = MagicMock(return_value=(session, reply, parts))

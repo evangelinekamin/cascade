@@ -101,11 +101,11 @@ def resolve_roles(config) -> dict[str, Role]:
     # set escalation_model to decouple the two.
     escalation_model = str(orchestration.get("escalation_model") or "").strip()
     escalation_provider = str(orchestration.get("escalation_provider") or "").strip()
-    if escalation_model:
+    if escalation_model or escalation_provider:
         roles[VERIFIER] = Role(
             name=VERIFIER,
             provider=escalation_provider or "openrouter",
-            model=escalation_model,
+            model=escalation_model or config.get_model_for(escalation_provider, "test"),
             source="cascade",
         )
     else:

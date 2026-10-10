@@ -656,16 +656,7 @@ def route_decision_line(
 
 
 def announced_actual(decision: RouteDecision) -> "WorkflowKind | None":
-    """The workflow that will really run, when it differs from the routed one.
-
-    No caller maps a routed CASCADE onto ``run_cascade`` -- the cascade lane is
-    entered by the /cascade toggle, before routing -- so ``execute_auto`` runs
-    the nearest built-in fan-out. The row that OPENS the run has to say that,
-    or it promises plan-and-land work for the run's whole life and only the
-    final header admits otherwise. One place, so the two rows cannot drift.
-    """
-    if decision.workflow is WorkflowKind.CASCADE:
-        return WorkflowKind.FANOUT
+    """Routes execute their named workflow through the shared service."""
     return None
 
 
@@ -1356,14 +1347,48 @@ def _execute_auto_impl(
             ),
         )
 
-    if decision.workflow in (WorkflowKind.FANOUT, WorkflowKind.CASCADE):
-        # A cascade route is executed by the TUI's own cascade lane, which plans
-        # before it calls here. Reaching this point means no such lane handled
-        # it, so run the nearest built-in plan-and-fan-out rather than raising --
-        # and say plainly that the route diverged.
-        diverged = (
-            WorkflowKind.FANOUT if decision.workflow is WorkflowKind.CASCADE else None
+    if decision.workflow is WorkflowKind.CASCADE:
+        from .service import run_objective, land_result
+        from .events import transcript_lines
+        from .roles import ORCHESTRATOR
+
+        def event_sink(event):
+            _checkpoint()
+            if on_progress:
+                on_progress("cascade", getattr(event, "action", "") or
+                            getattr(event, "phase", "") or type(event).__name__)
+
+        result, reply, planning, roles = run_objective(
+            app, prompt, context=context, on_event=event_sink,
+            on_tool_event=on_tool_event, cancel_token=token, run_context=run_context,
         )
+        provider_name = roles[ORCHESTRATOR].provider
+        if result is None:
+            return AutoResult(decision, RunOutcome.SUCCEEDED, reply, provider_name,
+                              route_in + planning.input_tokens,
+                              route_out + planning.output_tokens, route_cost + planning.cost)
+        text = "\n".join([_route_header(decision), *transcript_lines(list(result.events))])
+        if result.error and result.error not in text:
+            text += f"\n{result.error}"
+        if result.outcome in (RunOutcome.SUCCEEDED, RunOutcome.PARTIAL):
+            landed, note = land_result(result, os.getcwd())
+            if landed:
+                text = "\n".join(line for line in text.splitlines()
+                                 if not line.strip().startswith("land: "))
+            if note:
+                text += "\n" + note
+        spend = result.spend
+        return AutoResult(
+            decision, result.outcome, text, provider_name,
+            route_in + planning.input_tokens + (spend.input_tokens if spend else 0),
+            route_out + planning.output_tokens + (spend.output_tokens if spend else 0),
+            route_cost + planning.cost + (spend.cost if spend else 0),
+            worktree_path=result.worktree_path, changed_files=result.changed_files,
+            diff_stat=result.diff_stat, iterations=result.rounds,
+            models_used=tuple(m for task in result.outcomes for m in task.models_used),
+        )
+
+    if decision.workflow is WorkflowKind.FANOUT:
         result = run_fanout(
             app,
             prompt,
@@ -1445,7 +1470,7 @@ def _execute_auto_impl(
         return AutoResult(
             decision,
             result.outcome,
-            _format_fanout(decision, result, diverged),
+            _format_fanout(decision, result),
             result.provider,
             route_in + result.input_tokens,
             route_out + result.output_tokens,

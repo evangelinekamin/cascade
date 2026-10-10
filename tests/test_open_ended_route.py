@@ -175,7 +175,7 @@ def test_execute_auto_falls_back_to_chat_on_a_degenerate_plan(monkeypatch):
         lambda *a, **k: pytest.fail("a degenerate plan must not become a pipeline"),
     )
     decision = RouteDecision(
-        workflow=WorkflowKind.CASCADE, reason="model router", confidence=0.8,
+        workflow=WorkflowKind.FANOUT, reason="model router", confidence=0.8,
     )
 
     result = auto.execute_auto(app, OPEN_ENDED, "openrouter", decision, mode="build")

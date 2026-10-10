@@ -69,6 +69,27 @@ def test_a_dead_key_aborts_immediately(monkeypatch):
     assert "401 Unauthorized: invalid api key" in result.error
 
 
+def test_a_dead_key_can_recover_on_a_distinct_configured_provider(monkeypatch):
+    primary, recovery = _prov("cheap"), _prov("healthy")
+    calls = []
+    def agent(provider, prompt, path, **kwargs):
+        calls.append(provider)
+        if provider is primary:
+            raise RuntimeError("401 Unauthorized: invalid api key")
+        return "Implemented on the healthy lane"
+    _patch(monkeypatch, agent)
+    result, models, providers, _, _ = run_verified_task(
+        primary, "/tmp/wt", "task", "pytest", bulk_model="cheap",
+        frontier_model="unused", max_iterations=3, escalate_after=2,
+        escalation_provider=recovery, escalation_model="healthy",
+        provider_label="primary", escalation_label="recovery",
+    )
+    assert result.passed, result.error
+    assert calls == [primary, recovery]
+    assert models == ["cheap", "healthy"]
+    assert providers == ["primary", "recovery"]
+
+
 def test_insufficient_credits_aborts_immediately(monkeypatch):
     result, calls, _m, _p = _run_with(monkeypatch, "402 Payment Required: insufficient credits")
     assert calls == ["claude-fable-5"]

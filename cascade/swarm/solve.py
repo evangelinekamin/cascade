@@ -1072,6 +1072,19 @@ def run_verified_task(
                 edits = _iteration_edits(before, _snapshot_worktree(path))
                 rewound = bool(edits) and _rewind_worktree(path, before or "")
                 if is_fatal_provider_error(exc):
+                    # Retire the failing account, not an independently configured
+                    # healthy fallback. Never retry a fatal error on this lane.
+                    if (escalate and escalation_provider is not None
+                            and agent is not escalation_provider
+                            and state["iteration"] < max_iterations):
+                        transport["error"] = (
+                            f"{label} ({model}) is unavailable: {exc}. "
+                            "Continuing on the configured escalation provider."
+                        )
+                        state["iteration"] = max(state["iteration"], escalate_after)
+                        if on_progress:
+                            on_progress("provider-unavailable", transport["error"])
+                        return ""
                     # No retry and no escalation: every further attempt would
                     # buy the same sentence back at full price.
                     raise _FatalProviderError(

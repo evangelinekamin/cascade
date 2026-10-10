@@ -1193,7 +1193,8 @@ class MainScreen(Screen):
         """
         from ..conversation import state_messages_to_provider, history_char_budget
         from ..swarm.consult import build_consult_tool
-        from ..swarm.plan_session import PlanSession, planning_system, planning_tools
+        from ..swarm.plan_session import PlanSession, planning_tools
+        from ..swarm.service import planning_turn
         from ..swarm.run_log_tool import build_read_run_log_tool
         from ..swarm.workspace import WorkspaceTools
 
@@ -1266,23 +1267,8 @@ class MainScreen(Screen):
             # nothing at all.
             self.app.call_from_thread(self._on_tool_event, event)
 
-        reply, _log = orchestrator.ask_with_tools(
-            messages,
-            tools,
-            system=planning_system(context),
-            # Planning has its own budget, well above recon's. Recon answers one
-            # question and stops; planning reads whatever the user points it at,
-            # checks what earlier work actually landed, and then writes a
-            # self-contained prompt per task. Sharing recon's ceiling meant a
-            # conversation could run out of rounds mid-exploration and simply
-            # end -- no launch, no explanation, nothing to distinguish it from
-            # the model deciding not to.
-            max_rounds=int(
-                cli_app.config.get_orchestration_config().get(
-                    "planning_max_rounds", 60,
-                )
-            ),
-            on_tool_event=tool_event,
+        reply, _log = planning_turn(
+            cli_app, orchestrator, messages, tools, context=context, on_tool_event=tool_event,
         )
         # Whatever is still buffered is the final round's prose, which the
         # reply repeats or the launch discards -- dropped here for the same
@@ -1301,8 +1287,7 @@ class MainScreen(Screen):
     ) -> None:
         """Plan and execute one cascade run, streaming its events to the panel."""
         from ..context.pricing import priced_cost
-        from ..swarm.auto import _lane_provider
-        from ..swarm.cascade_run import run_cascade
+        from ..swarm.service import execute_plan, role_lane
         from ..swarm.events import RunPhase, transcript_lines
         from ..swarm.plan_session import session_from_file
         from ..swarm.planner import budget_tier_of, describe_plan
@@ -1311,17 +1296,10 @@ class MainScreen(Screen):
         from ..swarm.run_log import git_head
 
         roles = resolve_roles(cli_app.config)
-        orchestration = cli_app.config.get_orchestration_config()
+        provider_name = roles[ORCHESTRATOR].provider
 
         def lane(role_name: str):
-            # Each role routes on its own block, which inherits the global one
-            # unless named: a recon round wants throughput, an orchestrator
-            # round wants its host to stay put so the prompt cache survives.
-            role = roles[role_name]
-            prefs = orchestration.get(
-                f"{role_name}_provider_preferences",
-            ) or orchestration.get("provider_preferences", {}) or {}
-            return _lane_provider(cli_app, role.provider, role.model, dict(prefs))
+            return role_lane(cli_app, roles, role_name)
 
         def participant(
             role_name: str, *, input_tokens: int = 0, output_tokens: int = 0,
@@ -1576,34 +1554,12 @@ class MainScreen(Screen):
             plan_path = str(session.saved_path or "")
             self._emit_for_run(run, self._on_stream_chunk, plan_block + "\n\n")
 
-            result = run_cascade(
-                cli_app,
-                prompt,
-                worker_provider=lane(WORKER),
-                worker_model=roles[WORKER].model,
-                orchestrator_plan=plan,
-                budget_tier=budget_tier_of(plan, tier),
-                escalation_provider=lane(VERIFIER),
-                escalation_model=roles[VERIFIER].model,
-                on_event=on_event,
-                cancel_token=live_run.token,
-                run_context=live_run,
-                context=context,
-                # The run log's forensic extras, known here before the run:
-                # the plan that produced it and what recon read out of the repo.
-                plan_path=session.saved_path,
-                recon_findings=report.findings,
-                recon_rounds=report.rounds,
-                recon_error=report.error,
-                # The tree the patch will be judged stale against.
-                root=self.app.state.cwd or ".",
-                # Keep going until the objective is met, not until the first
-                # wave is over: after each round the orchestrator reads what
-                # landed and either says it is done or writes the next plan.
-                # A fresh lane, deliberately -- the planning turn's own
-                # last_usage is read below to price the plan, and reusing that
-                # instance would overwrite it with the follow-up's.
-                orchestrator=lane(ORCHESTRATOR),
+            result = execute_plan(
+                cli_app, prompt, session, roles=roles,
+                on_event=on_event, cancel_token=live_run.token,
+                run_context=live_run, context=context,
+                recon_findings=report.findings, recon_rounds=report.rounds,
+                recon_error=report.error, root=self.app.state.cwd or ".",
             )
             live_run.checkpoint()
             # This session watched the run happen, so bare /apply may reach for

@@ -48,7 +48,7 @@ def harness(monkeypatch):
     """Stub the test command and the worker; keep git entirely real."""
     import cascade.swarm.cascade_run as mod
 
-    monkeypatch.setattr(mod, "_test_command", lambda app: "true")
+    monkeypatch.setattr(mod, "_test_command", lambda app, **kwargs: "true")
     monkeypatch.setattr(mod, "classify_verification", lambda cmd: "tests")
     monkeypatch.setattr(
         mod, "_annotate_verification",

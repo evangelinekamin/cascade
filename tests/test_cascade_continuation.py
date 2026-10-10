@@ -48,7 +48,7 @@ def harness(monkeypatch):
     """Stub the test command and the worker; keep git entirely real."""
     import cascade.swarm.cascade_run as mod
 
-    monkeypatch.setattr(mod, "_test_command", lambda app: "true")
+    monkeypatch.setattr(mod, "_test_command", lambda app, **kwargs: "true")
     monkeypatch.setattr(mod, "classify_verification", lambda cmd: "tests")
     monkeypatch.setattr(
         mod, "_annotate_verification",
@@ -338,4 +338,41 @@ def test_the_orchestrators_own_planning_turns_are_billed_to_the_run(repo, harnes
 
     assert result.spend.input_tokens >= 1000
     assert result.spend.cost >= 0.25
-    assert result.planning_spend.cost == pytest.approx(0.25)
+    assert result.planning_spend.cost == pytest.approx(0.50)
+
+
+def test_green_plan_checks_for_missing_deliverables(repo, harness):
+    orchestrator = FakeOrchestrator(_follow_up("missing"))
+    result = _run(Plan(tasks=(_task("first"),)), orchestrator=orchestrator)
+    assert result.passed
+    assert result.objective_complete is True
+    assert result.rounds == 2
+    assert (Path(result.worktree_path) / "missing.txt").exists()
+    assert len(orchestrator.requests) == 2
+
+
+def test_entirely_failed_round_can_be_replanned(repo, harness):
+    harness["fail"].add("first")
+    orchestrator = FakeOrchestrator(_follow_up_with(["first"], "recovery"))
+    result = _run(Plan(tasks=(_task("first"),)), orchestrator=orchestrator)
+    assert result.passed
+    assert result.rounds == 2
+    assert (Path(result.worktree_path) / "recovery.txt").exists()
+
+
+@pytest.mark.parametrize("response", ['{}', '{"tasks": []}', 'not json'])
+def test_green_tests_do_not_hide_missing_objective_acceptance(repo, harness, response):
+    result = _run(Plan(tasks=(_task("first"),)), orchestrator=FakeOrchestrator(response))
+    assert not result.passed
+    assert result.outcome is RunOutcome.PARTIAL
+    assert result.objective_complete is False
+    assert result.error
+
+
+def test_final_round_can_be_accepted_but_cannot_launch_more_work(repo, harness):
+    result = _run(Plan(tasks=(_task("first"),)), orchestrator=FakeOrchestrator(), max_rounds=1)
+    assert result.passed
+    result = _run(Plan(tasks=(_task("first"),)),
+                  orchestrator=FakeOrchestrator(_follow_up("missing")), max_rounds=1)
+    assert not result.passed
+    assert "1 round(s)" in result.stop_reason
