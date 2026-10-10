@@ -73,6 +73,17 @@ def test_openrouter_deepseek_is_still_priced_as_real_money():
     assert cost is not None and cost > 0
 
 
+def test_mimo_lanes_price_at_their_published_rates():
+    # OpenRouter's list on 2026-10-10: v2.5 and v2.6-flash bill $0.14/$0.28 per
+    # M with cache reads at $0.0028 -- 0.02x input, not the 0.1x default, on a
+    # workload where cache reads are most of the prompt.
+    usage = Usage(input=1_000_000, cache_read=1_000_000, output=1_000_000)
+    for model in ("xiaomi/mimo-v2.5", "xiaomi/mimo-v2.6-flash"):
+        assert estimate_cost("openrouter", model, usage) == pytest.approx(0.14 + 0.0028 + 0.28)
+    for model in ("xiaomi/mimo-v2.5-pro", "xiaomi/mimo-v2.6-pro"):
+        assert estimate_cost("openrouter", model, usage) == pytest.approx(0.435 + 0.0036 + 0.87)
+
+
 def test_unknown_model_on_a_metered_lane_returns_none():
     assert estimate_cost("glm", "some-unlisted-model", Usage(input=10)) is None
 

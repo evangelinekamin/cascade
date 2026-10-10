@@ -389,7 +389,8 @@ class TestChainRatesAreReal:
         # to UNKNOWN -- honest, but useless for the lane that dominates the bill.
         rate = rate_for("xiaomi/mimo-v2.5")
         assert rate is not None
-        assert (rate.input, rate.output) == (0.12, 0.24)
+        # OpenRouter's list price on 2026-10-10 (it was 0.12/0.24 in August).
+        assert (rate.input, rate.output) == (0.14, 0.28)
         # Its endpoints publish no pricing.overrides: there is no cliff to cross.
         assert rate.cliff_tokens is None
 

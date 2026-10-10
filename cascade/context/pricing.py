@@ -118,8 +118,12 @@ MODEL_RATES: dict[str, Rate] = {
     # It had no entry at all, which made every cost on it UNKNOWN -- an honest
     # answer, but a useless one for the lane that dominates the bill. Flat: its
     # endpoints publish no pricing.overrides, so there is no cliff to cross.
-    "mimo-v2.5": Rate(0.12, 0.24),
-    "mimo-v2.5-pro": Rate(0.435, 0.87),
+    # Cache reads bill $0.0028/M on flash and $0.0036/M on pro (OpenRouter,
+    # 2026-10-10): far below the 0.1x default, and most of every prompt.
+    "mimo-v2.5": Rate(0.14, 0.28, cache_read_multiplier=0.02),
+    "mimo-v2.5-pro": Rate(0.435, 0.87, cache_read_multiplier=0.0036 / 0.435),
+    "mimo-v2.6-flash": Rate(0.14, 0.28, cache_read_multiplier=0.02),
+    "mimo-v2.6-pro": Rate(0.435, 0.87, cache_read_multiplier=0.0036 / 0.435),
 }
 
 # Matched against a lowercased model id when no exact entry exists.
