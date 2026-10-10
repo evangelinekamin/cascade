@@ -11,6 +11,7 @@ key decisions, artifacts, and outcomes without burning model tokens.
 
 import copy
 import re
+import json
 import time
 from typing import TYPE_CHECKING
 
@@ -270,23 +271,135 @@ def state_messages_to_provider(
         if emitted and msg.timestamp > 0:
             prev_ts = msg.timestamp
 
-    # Enforce character budget by trimming oldest messages. System-notice and
-    # cross-provider turns are emitted as (user, "Noted.") PAIRS, so popping the
-    # user half alone would strand its ack -- pop the ack with it so the payload
-    # never opens on a dangling assistant "Noted.".
-    total_chars = sum(len(m["content"]) for m in result)
-    while total_chars > max_chars and len(result) > 2:
-        removed = result.pop(0)
-        total_chars -= len(removed["content"])
-        if (
-            result
-            and result[0]["role"] == "assistant"
-            and result[0]["content"] == "Noted."
-        ):
-            stray = result.pop(0)
-            total_chars -= len(stray["content"])
+    return _fit_history(result, max_chars)
 
-    return result
+
+# User-role rows the projection writes itself, not the user's own words. A
+# timeline marker ("[2026-10-10 Sat 09:15]", "[09:15, 3h later]") may lead.
+_SYNTHETIC_ROW_RE = re.compile(
+    r"^(?:\[\d[^\]\n]*\]\n)?\[(?:Prior session context|System notice|Response from )"
+)
+_ACKNOWLEDGEMENTS = (
+    "Noted.", "Understood, I have the episode context from prior interactions.",
+)
+# An ordinary reply is shorter than _OUTPUT_FLOOR: anything longer is a blob,
+# and blobs give before any whole output is dropped. A clipped body keeps at
+# least _BODY_FLOOR; the carried summary keeps more, because it is the only
+# record of everything compaction folded away.
+_OUTPUT_FLOOR = 4000
+_BODY_FLOOR = 256
+_SUMMARY_FLOOR = 2000
+
+
+def _clip_largest(messages: list[dict], excess: int, floor: int) -> None:
+    """Clip the longest bodies to one shared cap until *excess* chars are freed.
+
+    The cap is the highest that frees enough, never below *floor*, so short
+    messages survive intact and the largest give the most.
+    """
+    lengths = [len(m["content"]) for m in messages]
+    if excess <= 0 or not lengths:
+        return
+
+    def freed(cap: int) -> int:
+        return sum(max(0, n - cap) for n in lengths)
+
+    cap, high = floor, max(lengths)
+    if freed(cap) >= excess:
+        while cap < high:
+            middle = (cap + high + 1) // 2
+            if freed(middle) >= excess:
+                cap = middle
+            else:
+                high = middle - 1
+    for message in messages:
+        if len(message["content"]) > cap:
+            message["content"] = _clip(message["content"], cap)
+
+
+def _fit_history(messages: list[dict], budget: int) -> list[dict]:
+    """Keep the objective, carried context and recent exchange when space runs out.
+
+    What gives, in order: oversized model and relayed outputs are clipped to a
+    shared cap, then the oldest outputs are dropped and what remains is
+    clipped further, then the carried summary is clipped to a floor, and only
+    then are the user's own turns clipped and, last, dropped -- never the first
+    instruction or the latest exchange.
+    Elisions are explicit, and synthetic acknowledgements travel with their
+    preceding context message. This is a last-resort projection; stored
+    history is never changed.
+    """
+    messages = [dict(m) for m in messages]
+    native_size = sum(len(json.dumps(m.get("wire_turn", {}))) if m.get("wire_turn")
+                      else len(m["content"]) for m in messages)
+    if native_size > budget:
+        # Drop oldest native exchanges atomically; the durable prose projection
+        # still carries their actions. Never split tool-call/result pairs.
+        for m in messages:
+            if native_size <= budget:
+                break
+            if "wire_turn" in m:
+                native_size -= len(json.dumps(m.pop("wire_turn"))) - len(m["content"])
+    if not messages or sum(len(m["content"]) for m in messages) <= budget:
+        return messages
+    budget = max(1, budget)
+    groups: list[list[dict]] = []
+    for message in messages:
+        if message["role"] == "assistant" and message["content"] in _ACKNOWLEDGEMENTS and groups:
+            groups[-1].append(message)
+        else:
+            groups.append([message])
+    carried = 0 if groups[0][0]["content"].startswith("[Prior session context]") else None
+    users = [i for i, g in enumerate(groups) if g[0]["role"] == "user"
+             and not _SYNTHETIC_ROW_RE.match(g[0]["content"])]
+    outputs = [i for i in range(len(groups)) if i != carried and i not in set(users)]
+    kept = {len(groups) - 1, len(groups) - 2, *users[:1]}
+
+    def excess() -> int:
+        return sum(len(m["content"]) for g in groups for m in g) - budget
+
+    def drop_oldest(indices: list[int]) -> None:
+        for i in indices:
+            if excess() <= 0:
+                return
+            if i not in kept:
+                groups[i] = []
+
+    def output_bodies() -> list[dict]:
+        return [m for i in outputs for m in groups[i] if m["content"] not in _ACKNOWLEDGEMENTS]
+
+    _clip_largest(output_bodies(), excess(), _OUTPUT_FLOOR)
+    drop_oldest(outputs)
+    _clip_largest(output_bodies(), excess(), _BODY_FLOOR)
+    if carried is not None and excess() > 0:
+        summary = groups[carried][0]
+        cap = max(_SUMMARY_FLOOR, len(summary["content"]) - excess())
+        summary["content"] = _clip(summary["content"], cap)
+    _clip_largest([groups[i][0] for i in users], excess(), _BODY_FLOOR)
+    drop_oldest(users)
+    return [m for g in groups for m in g]
+
+
+def history_char_budget(provider, provider_name: str) -> int:
+    """Use the selected model's working window, reserving room for tools/system.
+
+    The window and price cliff come from the same inputs ``should_compact``
+    reads -- the config key, not the provider's class name -- so the history
+    is never clipped short of the point where compaction would have run.
+    """
+    config = getattr(provider, "config", None)
+    if config is None:
+        return 80000
+    configured = getattr(config, "context_window", None)
+    output = getattr(config, "max_tokens", None)
+    model = getattr(config, "model", "")
+    cliff = getattr(config, "effective_price_cliff", None)
+    window = window_for(provider_name,
+                        model if isinstance(model, str) else "",
+                        configured if isinstance(configured, int) else None)
+    threshold = compact_threshold(window, output if isinstance(output, int) else None,
+                                  cliff=cliff if isinstance(cliff, int) else None)
+    return max(4000, (threshold - min(8000, window // 8)) * 4)
 
 
 # A focused lane (recon/solve/pipeline/fanout) executes one task prompt in a
@@ -303,8 +416,12 @@ def _clip(text: str, cap: int) -> str:
     text = text.strip()
     if len(text) <= cap:
         return text
-    head = cap // 2
-    return text[:head].rstrip() + "\n[...]\n" + text[-(cap - head):].lstrip()
+    marker = "\n[...]\n"
+    if cap <= len(marker):
+        return text[:max(0, cap)]
+    head = (cap - len(marker)) // 2
+    tail = cap - len(marker) - head
+    return text[:head].rstrip() + marker + text[-tail:].lstrip()
 
 
 def _recover_compacted_referent(

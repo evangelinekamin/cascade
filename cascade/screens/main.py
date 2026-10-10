@@ -916,7 +916,7 @@ class MainScreen(Screen):
 
         # Build conversation history from state, injecting episodes
         from ..conversation import (
-            state_messages_to_provider, should_compact,
+            state_messages_to_provider, should_compact, history_char_budget,
             compact_messages_with_episodes,
         )
         from ..episodes import prune_live_episodes
@@ -1008,6 +1008,7 @@ class MainScreen(Screen):
             episodes=episode_list if episode_list else None,
             compaction_summary=summary_text,
             with_timeline=True,
+            max_chars=history_char_budget(prov, provider_name),
         )
 
         # Run BEFORE_ASK hooks (legacy)
@@ -1190,7 +1191,7 @@ class MainScreen(Screen):
         tool having been invoked -- so the decision arrives through a channel
         that validates the plan rather than as a sentence we would have to parse.
         """
-        from ..conversation import state_messages_to_provider
+        from ..conversation import state_messages_to_provider, history_char_budget
         from ..swarm.consult import build_consult_tool
         from ..swarm.plan_session import PlanSession, planning_system, planning_tools
         from ..swarm.run_log_tool import build_read_run_log_tool
@@ -1221,6 +1222,7 @@ class MainScreen(Screen):
             policy=self._memory_policy,
             episodes=list(self.app.state.episodes),
             compaction_summary=self.app.state.compaction_summary,
+            max_chars=history_char_budget(orchestrator, orchestrator_provider),
         )
         messages = history + [
             {"role": "user", "content": prompt, "provider": "openrouter"}
