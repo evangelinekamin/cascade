@@ -209,6 +209,16 @@ def test_bridged_tool_time_is_not_agent_silence(tmp_path):
     assert 'Slow result' in reply
 
 
+def test_a_turn_that_never_goes_quiet_still_has_a_ceiling(tmp_path, monkeypatch):
+    # Steady progress keeps the silence timeout from tripping, so only an
+    # absolute ceiling bounds an agent that never stops working.
+    from cascade.providers import _antigravity_acp
+    monkeypatch.setattr(_antigravity_acp, 'TURN_CEILING', .5)
+    p, _ = provider(tmp_path, 'slow', timeout=.4)
+    with pytest.raises(AcpError, match=r'ran past its 0\.5-second ceiling'):
+        p.ask_with_tools([{'role': 'user', 'content': 'Work'}], {})
+
+
 @pytest.mark.parametrize('mode', ['hang', 'stall', 'noisy'])
 def test_silent_agent_times_out(tmp_path, mode):
     # Stderr is not activity: a wedged agent can keep logging.

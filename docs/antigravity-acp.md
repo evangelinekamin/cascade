@@ -108,7 +108,8 @@ Cascade tool effects are checkpointed even when cancellation follows immediately
 Malformed streams, early exits and non-success stop reasons are failures. The
 transport bounds messages, queues, writes and request timeouts.
 
-`acp_timeout` bounds silence, not work. The prompt request fails only after the
+`acp_timeout` bounds silence, not work, and a one-hour ceiling bounds an agent
+that never goes quiet. The prompt request fails only after the
 agent goes that many seconds without sending a protocol message (a session
 update or a request to Cascade) while Cascade executes no bridged tool call for
 it; the time a bridged tool spends running does not count. Stderr output does

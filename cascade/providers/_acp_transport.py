@@ -105,21 +105,25 @@ class AcpProcess:
                 except OSError as exc:
                     raise AcpError('ACP input pipe closed') from exc
 
-    def request(self, method, params, *, timeout=90, tick=lambda: False, notification=lambda m: None,
-                incoming=lambda m: None):
+    def request(self, method, params, *, timeout=90, ceiling=None, tick=lambda: False,
+                notification=lambda m: None, incoming=lambda m: None):
         """``timeout`` bounds silence, not work: the deadline restarts on every
         agent message and every bridged call ``tick`` reports executing. Stderr
-        does not count; a wedged agent can keep logging."""
+        does not count; a wedged agent can keep logging. ``ceiling``, when set,
+        bounds the whole request however busy the agent stays."""
         self.sequence += 1
         rid = self.sequence
         self.send({'jsonrpc': '2.0', 'id': rid, 'method': method, 'params': params})
-        deadline = time.monotonic() + timeout
+        started = time.monotonic()
+        deadline = started + timeout
         while True:
             self.check_cancel()
             if tick():
                 deadline = time.monotonic() + timeout
             if self.overflow.is_set():
                 raise AcpError('ACP agent sent malformed or excessive output')
+            if ceiling is not None and time.monotonic() - started >= ceiling:
+                raise AcpError(f'ACP {method} ran past its {ceiling:g}-second ceiling; the agent was stopped')
             if time.monotonic() >= deadline:
                 raise AcpError(f'ACP {method} timed out: no activity from the agent for {timeout:g} seconds; '
                                'the agent was stopped')

@@ -27,6 +27,11 @@ class AcpSecurityError(AcpError):
 MUTATING_KINDS = frozenset({'execute', 'edit', 'delete', 'move'})
 
 
+# No turn runs longer than this, however steadily the agent keeps working.
+# acp_timeout bounds silence; this bounds an agent that never goes quiet.
+TURN_CEILING = 3600.0
+
+
 def agent_command(config):
     if config.acp_command:
         if not isinstance(config.acp_command, list) or not all(isinstance(v, str) and v for v in config.acp_command):
@@ -325,7 +330,7 @@ class AntigravityTurn:
                         else:
                             prompt.append({'type': 'image', 'data': img['b64'], 'mimeType': img['mime']})
                 result = self.process.request('session/prompt', {'sessionId': self.session_id, 'prompt': prompt},
-                    timeout=p.config.acp_timeout, tick=lambda: self.bridge.drain(self.execute),
+                    timeout=p.config.acp_timeout, ceiling=TURN_CEILING, tick=lambda: self.bridge.drain(self.execute),
                     incoming=self.incoming, notification=self.notification)
                 # Checked for every stop reason, since the model can pick one. A
                 # forged call left in_progress (a background exec) or flushed to
