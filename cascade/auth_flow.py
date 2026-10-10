@@ -14,7 +14,7 @@ import os
 import shutil
 import time
 import webbrowser
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urlencode
 from urllib.request import urlopen, Request
@@ -43,7 +43,7 @@ _store = TokenStore()
 class AuthResult:
     """Result of an authentication flow."""
     provider: str
-    token: str
+    token: str = field(repr=False)
     email: str
     method: str  # "oauth", "cli_detected", "api_key"
 

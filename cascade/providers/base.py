@@ -73,7 +73,7 @@ ToolEventCallback = Optional[Callable[[ToolEvent], None]]
 @dataclass
 class ProviderConfig:
     """Configuration for a provider."""
-    api_key: str
+    api_key: str = field(repr=False)
     model: str
     base_url: Optional[str] = None
     temperature: float = 0.7

@@ -11,7 +11,7 @@ when setting up those CLI tools.
 
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -21,7 +21,7 @@ class DetectedCredential:
     """A credential discovered from an installed CLI tool."""
     provider: str
     source: str
-    token: str
+    token: str = field(repr=False)
     email: str
     plan: str
 
