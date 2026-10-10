@@ -80,11 +80,13 @@ prompt's MCP metadata from any call's arguments, so a native command whose
 arguments carry `{"ServerName": "cascade", "ToolName": ..., "Arguments": ...}`
 asks exactly like a bridged Cascade call, and Cascade cannot tell the two apart
 when it answers. Cascade checks execution instead. Every call the agent reports
-as a Cascade tool call, in progress or completed, must match a call the bridge
-executed: same tool, same arguments, one execution per reported call. Completed
-calls are counted per tool as they are reported; the agent pairs parallel calls
-with permission prompts by arrival order, so arguments are matched when the
-turn ends. A native call of a mutating kind (execute, edit, delete, move) must
+as a Cascade tool call, in progress or completed, needs a bridge execution of
+its own: per tool, the agent may never report more calls than the bridge ran.
+Completed calls are counted as they are reported, and every reported call when
+the turn ends. Calls are counted, not matched by arguments: the agent pairs
+parallel calls with permission prompts by arrival order, and a report can spell
+a call's arguments differently from what the bridge received, so matching them
+would stop legitimate turns. A native call of a mutating kind (execute, edit, delete, move) must
 never start, because Cascade approves none. Either violation closes the agent's process group and
 fails the turn with a security error that the retry loop treats as fatal.
 Read-only native tools (listings, searches, file views) are unaffected. The

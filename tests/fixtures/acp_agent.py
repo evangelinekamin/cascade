@@ -136,9 +136,11 @@ for line in sys.stdin:
         update('agent_message_chunk', content={'type': 'text', 'text': 'Checking. '})
         if bridge:
             native_tools()
-            if mode == 'mismatch':
-                request_mcp('tools/call', {'name': 'work', 'arguments': {}})  # bridged, never reported
-                text = mcp_call('mcp-1', {'note': 'x'}, bridged=False)  # reported, never bridged
+            if mode == 'drift':
+                # One bridged call whose report spells its arguments differently: a
+                # schema default filled in on one side only. It is still one call.
+                announce('mcp-1', {'note': ''})
+                text = finish('mcp-1', {})
             elif mode == 'swapped':
                 # Agent 1.1.1 pairs executions with permission frames by tool name
                 # and arrival order, so parallel calls can report each other's run.

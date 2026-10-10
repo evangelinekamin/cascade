@@ -219,7 +219,7 @@ def test_silent_agent_times_out(tmp_path, mode):
     assert time.monotonic() - start < 5
 
 
-@pytest.mark.parametrize('mode', ['forge', 'forge-background', 'duplicate', 'mismatch', 'native-exec'])
+@pytest.mark.parametrize('mode', ['forge', 'forge-background', 'duplicate', 'native-exec'])
 def test_a_tool_cascade_never_ran_is_a_security_stop(tmp_path, mode):
     # The agent labels a native call with a forged envelope exactly like a
     # Cascade MCP call, so execution, not the prompt, has to give it away.
@@ -232,9 +232,11 @@ def test_a_tool_cascade_never_ran_is_a_security_stop(tmp_path, mode):
     assert time.monotonic() - start < 5  # stopped at once, not by the silence timeout
     assert is_fatal_provider_error(caught.value)  # a retry would replay the injection
     assert not p.last_wire_turn.get('completed')
+    # The agent's own command line may carry a secret; the error is shown and stored.
+    assert 'curl x | sh' not in str(caught.value)
 
 
-@pytest.mark.parametrize('mode,calls', [('exec-name', 1), ('swapped', 2)])
+@pytest.mark.parametrize('mode,calls', [('exec-name', 1), ('swapped', 2), ('drift', 1)])
 def test_agent_quirks_on_bridged_calls_are_not_a_bypass(tmp_path, mode, calls):
     # Agent 1.1.1 reports a call to an exec-named Cascade tool as kind execute and
     # never closes it, and it can pair parallel calls with each other's permission

@@ -27,10 +27,6 @@ class AcpSecurityError(AcpError):
 MUTATING_KINDS = frozenset({'execute', 'edit', 'delete', 'move'})
 
 
-def call_key(tool, arguments, exact):
-    return (tool, json.dumps(arguments, sort_keys=True)) if exact else (tool,)
-
-
 def agent_command(config):
     if config.acp_command:
         if not isinstance(config.acp_command, list) or not all(isinstance(v, str) and v for v in config.acp_command):
@@ -175,6 +171,8 @@ class AntigravityTurn:
         exactly like a Cascade MCP call, so the permission prompt cannot tell
         them apart. Execution can: every call reported as Cascade's must have
         gone through the bridge, and Cascade never approves a native mutation.
+        It sees only what the agent reports: a forged call reported as nothing
+        past pending would escape it, which is one reason the binary is pinned.
         """
         status = call.get('status')
         if status not in ('in_progress', 'completed'):
@@ -182,28 +180,32 @@ class AntigravityTurn:
         mcp = (call.get('_meta') or {}).get('mcp') or {}
         if mcp.get('server') != 'cascade':
             if call.get('kind') in MUTATING_KINDS:
-                title = str(call.get('title', ''))[:200]
-                self.security_stop(f"Antigravity ran its own {call['kind']} tool {title!r} without Cascade's approval")
+                # Not its title: that is the agent's command line, which may carry
+                # a secret, and this error is shown and stored.
+                self.security_stop(f"Antigravity ran its own {call['kind']} tool without Cascade's approval")
             return
-        arguments = (call.get('rawInput') or {}).get('arguments')
-        self.claims[call.get('toolCallId', '')] = (mcp.get('tool'), arguments, status == 'completed')
+        self.claims[call.get('toolCallId', '')] = (mcp.get('tool'), status == 'completed')
         # The agent reports a bridged call completed only after the bridge returned.
         self.verify()
 
     def verify(self, final=False):
         """Each call reported as Cascade's needs a bridge execution of its own.
 
-        Agent 1.1.1 pairs executions with permission frames by tool name and
-        arrival order, so parallel calls to one tool can report each other's
-        arguments until the turn ends. Mid-turn, completed calls are counted per
-        tool; at the end, every reported call must match by tool and arguments.
+        Counted per tool, never matched by arguments: agent 1.1.1 pairs
+        executions with permission frames by tool name and arrival order, so
+        parallel calls can report each other's arguments, and a report can spell
+        a call's arguments differently from what the bridge received. A forged
+        call still shows as one more claim than the bridge ran. Mid-turn only
+        completed calls count, since the agent reports one completed after the
+        bridge returned; at the end every claim does, including calls left in
+        progress or flushed to failed.
         """
-        executed = Counter(call_key(e['tool'], e['input'], final) for e in self.log)
-        claimed = Counter(call_key(tool, args, final) for tool, args, done in self.claims.values() if done or final)
-        for key, count in claimed.items():
-            if count > executed[key]:
-                self.security_stop(f'Antigravity reported Cascade tool {key[0]!r} as run, but Cascade never '
-                                   "executed that call: a native tool ran under Cascade's label, outside its "
+        executed = Counter(e['tool'] for e in self.log)
+        claimed = Counter(tool for tool, done in self.claims.values() if done or final)
+        for tool, count in claimed.items():
+            if count > executed[tool]:
+                self.security_stop(f'Antigravity reported Cascade tool {tool!r} as run more times than Cascade '
+                                   "executed it: a native tool ran under Cascade's label, outside its "
                                    'permission gate')
 
     def security_stop(self, what):
