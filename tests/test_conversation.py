@@ -558,3 +558,15 @@ def test_the_codex_lane_compacts_before_its_own_context_guard_refuses():
     assert sum(len(m.content) for m in nearly_full) < guard_chars
     assert should_compact(nearly_full, "openai", model="gpt-6-astra")
 
+
+def test_the_current_prompt_outlasts_old_pastes():
+    # A fresh 200K paste is the request; twelve old 10K pastes are history.
+    turns = [("you", "Build the exporter.")]
+    for i in range(12):
+        turns += [("you", f"PASTE {i} " + "p" * 10_000), ("claude", "ok")]
+    current = "NOW " + "q" * 200_000
+    turns.append(("you", current))
+    result = state_messages_to_provider(_msgs(*turns), "claude", max_chars=250_000)
+    assert sum(len(m["content"]) for m in result) <= 250_000
+    assert result[-1]["content"] == current
+    assert result[0]["content"] == "Build the exporter."

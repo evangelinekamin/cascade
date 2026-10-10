@@ -323,8 +323,8 @@ def _fit_history(messages: list[dict], budget: int) -> list[dict]:
     What gives, in order: oversized model and relayed outputs are clipped to a
     shared cap, then the oldest outputs are dropped and what remains is
     clipped further, then the carried summary is clipped to a floor, and only
-    then are the user's own turns clipped and, last, dropped -- never the first
-    instruction or the latest exchange.
+    then the user's own turns: old ones are clipped, then dropped, and the
+    first instruction and the latest exchange are clipped last of all.
     Elisions are explicit, and synthetic acknowledgements travel with their
     preceding context message. This is a last-resort projection; stored
     history is never changed.
@@ -375,8 +375,10 @@ def _fit_history(messages: list[dict], budget: int) -> list[dict]:
         summary = groups[carried][0]
         cap = max(_SUMMARY_FLOOR, len(summary["content"]) - excess())
         summary["content"] = _clip(summary["content"], cap)
-    _clip_largest([groups[i][0] for i in users], excess(), _BODY_FLOOR)
-    drop_oldest(users)
+    older = [i for i in users if i not in kept]
+    _clip_largest([groups[i][0] for i in older], excess(), _BODY_FLOOR)
+    drop_oldest(older)
+    _clip_largest([groups[i][0] for i in users if i in kept], excess(), _BODY_FLOOR)
     return [m for g in groups for m in g]
 
 
