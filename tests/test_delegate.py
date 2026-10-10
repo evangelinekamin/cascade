@@ -42,6 +42,14 @@ class _CliProxyProvider(_FakeProvider):
         self._use_cli_proxy = True
 
 
+class _AcpProvider(_FakeProvider):
+    """A provider hosting an ACP agent (Antigravity) that has native tools of its own."""
+
+    def __init__(self, config):
+        super().__init__(config)
+        self._use_acp = True
+
+
 class _FakeConfigManager:
     def __init__(self, orchestration, default="kimi"):
         self._orchestration = orchestration
@@ -249,6 +257,22 @@ def test_an_explicit_cli_proxy_provider_is_refused():
     }
     tool = build_delegate_tool(
         _app(providers=providers), provider_name="claude",
+    )
+
+    tool.handler("investigate")
+
+    assert _CALLS[0]["model"] == "recon-model"
+
+
+def test_an_acp_agent_is_refused_like_a_cli_proxy():
+    # Its native tools sit outside the read-only tool set, so even an explicit
+    # request falls through to the recon default.
+    providers = {
+        "openrouter": _FakeProvider(_FakeConfig(model="recon-model")),
+        "gemini": _AcpProvider(_FakeConfig(model="flash-model")),
+    }
+    tool = build_delegate_tool(
+        _app(providers=providers), provider_name="gemini",
     )
 
     tool.handler("investigate")

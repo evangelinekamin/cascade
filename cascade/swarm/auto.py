@@ -1101,16 +1101,18 @@ def _execute_auto_impl(
         disposable_provider = provider is not None
         if provider is None:
             # A direct-API active provider can still be constrained to read-only
-            # tools. A CLI proxy normally cannot -- its native tool set is not
-            # controlled by WorkspaceTools -- EXCEPT in test mode, where the
-            # _force_repo_write override below hands it a writable sandbox to
-            # actually run the project's checks, so it may serve as recon there.
+            # tools. A CLI proxy or an ACP agent normally cannot -- its native
+            # tool set is not controlled by WorkspaceTools -- EXCEPT in test
+            # mode, where it works in the throwaway worktree below (and the
+            # _force_repo_write override hands a CLI proxy a writable sandbox)
+            # to actually run the project's checks, so it may serve as recon there.
             candidate = app.providers.get(active_provider)
-            candidate_is_cli_proxy = candidate is not None and (
+            candidate_is_native_agent = candidate is not None and (
                 getattr(candidate, "_use_cli_proxy", False)
                 or getattr(candidate, "_use_oauth_cli", False)
+                or getattr(candidate, "_use_acp", False)
             )
-            if candidate is not None and (verify_mode or not candidate_is_cli_proxy):
+            if candidate is not None and (verify_mode or not candidate_is_native_agent):
                 provider = candidate
                 provider_name = active_provider
                 disposable_provider = False

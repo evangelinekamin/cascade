@@ -346,6 +346,26 @@ def test_non_test_mode_recon_still_refuses_a_cli_proxy(monkeypatch):
     assert codex.tools is None  # the proxy was never invoked
 
 
+def test_non_test_mode_recon_refuses_an_acp_agent(monkeypatch):
+    """An ACP agent (Antigravity) brings native tools of its own, so it cannot be
+    held to read-only either; recon blocks rather than run it."""
+    agent = _FakeCliProxy()
+    agent._use_cli_proxy = False
+    agent._use_acp = True
+    app = SimpleNamespace(config=_Config(), providers={"gemini": agent})
+    monkeypatch.setattr(
+        auto, "WorktreeManager",
+        MagicMock(side_effect=AssertionError("must not build a worktree")),
+    )
+    decision = RouteDecision(WorkflowKind.RECON, "inspect", 0.9)
+
+    result = auto.execute_auto(app, "review the codebase", "gemini", decision)
+
+    assert result.outcome == RunOutcome.BLOCKED
+    assert "no safe read-only provider" in result.text
+    assert agent.tools is None  # the agent was never invoked
+
+
 def test_test_mode_recon_restores_a_preexisting_force_flag(monkeypatch, tmp_path):
     """A provider that already carried _force_repo_write keeps its prior value."""
     app, codex = _recon_app("codex")

@@ -16,8 +16,9 @@ turn without any risk of them stepping on each other.
 That guarantee holds only for direct-API providers, whose tool set ``run_recon``
 fully controls. A CLI-proxy provider (Claude, Gemini, or Codex driving its own
 native agent) discards ``build_read_only()`` and would run a write-capable agent
-in the real checkout, so ``_investigation_lane`` refuses to select one -- the
-same refusal the recon lane makes. If no direct-API provider is configured,
+in the real checkout, and an ACP agent (Gemini through Antigravity) keeps native
+tools of its own beside it, so ``_investigation_lane`` refuses to select either
+-- the same refusal the recon lane makes. If no direct-API provider is configured,
 delegation reports that none is available rather than run an unconstrained agent.
 
 Concurrency is safe without locking because each call mints its OWN provider.
@@ -58,15 +59,17 @@ report findings.
 
 
 def _is_cli_proxy(provider) -> bool:
-    """Whether *provider* drives a native CLI agent instead of the direct API.
+    """Whether *provider* drives a native agent instead of the direct API.
 
-    Such a provider ignores the read-only tool set and runs a write-capable agent
-    in the real checkout, so it cannot serve a read-only investigation. Mirrors
-    the flags the recon lane checks.
+    A CLI proxy ignores the read-only tool set and runs a write-capable agent in
+    the real checkout; an ACP agent gets the tool set but keeps native tools of
+    its own beside it. Neither can serve a read-only investigation. Mirrors the
+    flags the recon lane checks.
     """
     return bool(
         getattr(provider, "_use_cli_proxy", False)
         or getattr(provider, "_use_oauth_cli", False)
+        or getattr(provider, "_use_acp", False)
     )
 
 
