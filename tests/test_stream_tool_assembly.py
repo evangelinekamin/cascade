@@ -286,25 +286,20 @@ def test_terminal_usage_chunk_captured_not_corrupting():
     assert len(acc.finalize()["tool_calls"]) == 1
 
 
-def test_length_mid_arguments_raises_no_half_object():
-    """A length-truncated tool call must raise, never hand back partial args."""
-    body = load_body("length_truncated_tool_call.json")
+@pytest.mark.parametrize("finish", ["length", "content_filter"])
+def test_a_cut_off_batch_seals_as_the_blocking_body_would(finish):
+    """A batch cut off mid-arguments seals exactly as the blocking body carries it.
+
+    Refusing it is the loop's job, on the one branch both transports share
+    (test_turn_resilience): the accumulator only reports what arrived, with the
+    finish_reason that says it was cut. Raising here instead killed the turn.
+    """
+    body = copy.deepcopy(load_body("length_truncated_tool_call.json"))
+    body["choices"][0]["finish_reason"] = finish
     acc = _ToolCallAccumulator()
     feed(acc, to_sse(body, split="per_char"))
-    assert acc.has_tool_calls  # fragments accumulated...
-    with pytest.raises(StreamAssemblyError):
-        acc.finalize()  # ...but finalize refuses to seal them
-
-
-def test_content_filter_with_calls_raises():
-    """content_filter is the same unsealable class as length."""
-    body = load_body("length_truncated_tool_call.json")
-    body = copy.deepcopy(body)
-    body["choices"][0]["finish_reason"] = "content_filter"
-    acc = _ToolCallAccumulator()
-    feed(acc, to_sse(body, split="whole"))
-    with pytest.raises(StreamAssemblyError):
-        acc.finalize()
+    assert acc.finish_reason == finish
+    assert canonical(acc.finalize()) == canonical(body["choices"][0]["message"])
 
 
 def test_length_without_tool_calls_seals():

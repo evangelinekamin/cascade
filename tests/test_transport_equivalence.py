@@ -137,6 +137,23 @@ def _final(text):
                          "finish_reason": "stop"}]}
 
 
+def _cut_batch(*, finish="length", content=""):
+    """A complete call beside one cut off mid-arguments, as an output limit leaves it.
+
+    The cut call's arguments are a JSON prefix that does not parse; the SSE
+    serializer fragments it like any other string.
+    """
+    return {"choices": [{"message": {
+        "role": "assistant", "content": content,
+        "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "read_file", "arguments": json.dumps({"path": "a.py"})}},
+            {"id": "c2", "type": "function",
+             "function": {"name": "read_file", "arguments": '{"path": "src/deep/mod'}},
+        ]},
+        "finish_reason": finish}]}
+
+
 def _read_tools(calls):
     def read_file(path: str) -> str:
         """Read a file from the workspace."""
@@ -270,8 +287,32 @@ def _sc_narration_bounce():
     ]
 
 
+def _sc_length_then_reissue():
+    # The whole cut-off batch is refused (the complete call too) and replayed;
+    # the model re-issues both and they run.
+    return [
+        _cut_batch(content="Reading both modules."),
+        _parallel_calls([("c3", "read_file", {"path": "a.py"}),
+                         ("c4", "read_file", {"path": "src/deep/mod.py"})]),
+        _final("read both after the re-issue"),
+    ]
+
+
+def _sc_length_streak():
+    # Cut off every time: refused twice, then handed off on the third.
+    return [_cut_batch() for _ in range(5)]
+
+
+def _sc_content_filter():
+    return [_cut_batch(finish="content_filter", content="Reading both modules."),
+            _final("unreachable")]
+
+
 SCENARIOS = {
     "text_only": dict(make_responses=_sc_text_only, split="whole"),
+    "length_then_reissue": dict(make_responses=_sc_length_then_reissue, split="adversarial"),
+    "length_streak": dict(make_responses=_sc_length_streak, split="per_char"),
+    "content_filter": dict(make_responses=_sc_content_filter, split="whole"),
     "single_then_final": dict(make_responses=_sc_single_then_final, split="per_char"),
     "multi_round": dict(make_responses=_sc_multi_round, split="per_char"),
     "parallel": dict(make_responses=_sc_parallel, split="interleaved"),
@@ -292,6 +333,34 @@ def test_transport_equivalence(scenario):
     make_responses = spec.pop("make_responses")
     assert_transport_equivalent(
         make_responses, _read_tools, **spec)
+
+
+def test_both_transports_refuse_a_cut_off_batch_the_same_way():
+    """Equivalence alone would also pass if both did the wrong thing.
+
+    Pin the shared behaviour: nothing in the cut batch runs, it is replayed with
+    arguments every upstream accepts, each call gets its own refusal, and only
+    the re-issued calls execute.
+    """
+    text, log, payloads = assert_transport_equivalent(
+        _sc_length_then_reissue, _read_tools, split="per_char")
+    assert text == "read both after the re-issue"
+    assert [entry["input"]["path"] for entry in log] == ["a.py", "src/deep/mod.py"]
+    replay = payloads[1]["messages"]
+    refused = next(m for m in replay if m.get("tool_calls"))
+    assert [c["id"] for c in refused["tool_calls"]] == ["c1", "c2"]
+    assert [c["function"]["arguments"] for c in refused["tool_calls"]] == ["{}", "{}"]
+    results = [m for m in replay if m.get("role") == "tool"]
+    assert [m["tool_call_id"] for m in results] == ["c1", "c2"]
+    assert all("NOT executed" in m["content"] for m in results)
+
+
+def test_both_transports_end_the_turn_on_a_content_filter():
+    text, log, payloads = assert_transport_equivalent(
+        _sc_content_filter, _read_tools, split="per_char")
+    assert log == []
+    assert len(payloads) == 1
+    assert "content filter" in text
 
 
 # --------------------------------------------------------------------------- #

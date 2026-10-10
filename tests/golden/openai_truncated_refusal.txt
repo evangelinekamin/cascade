@@ -3,5 +3,5 @@ tools=[read_file,write_file]
 temperature=0.6
 00 system                       <13 chars>
 01 user                         <15 chars>
-02 assistant                    <7 chars>  tool_calls=[write_file] <35 arg chars>
+02 assistant                    <7 chars>  tool_calls=[write_file] <2 arg chars>
 03 tool/<ID>                    <214 chars>

@@ -6,6 +6,7 @@ codex, opencode and crush: every one of them retries transport errors, and
 every one of them refuses tool calls from an output-truncated response.
 """
 
+import copy
 import json
 
 import httpx
@@ -129,6 +130,22 @@ class _Client:
         return _StreamCtx(body=item)
 
 
+class _RecordingClient(_Client):
+    """Captures each request's messages, whichever transport carries it."""
+
+    def __init__(self, items):
+        super().__init__(items)
+        self.sent = []
+
+    def post(self, url, json=None, headers=None):
+        self.sent.append(copy.deepcopy(json["messages"]))
+        return super().post(url, json=json, headers=headers)
+
+    def stream(self, method, url, json=None, headers=None):
+        self.sent.append(copy.deepcopy(json["messages"]))
+        return super().stream(method, url, json=json, headers=headers)
+
+
 def _call(client, **kw):
     return openai_ask_with_tools(
         client=client, url="http://x/v1/chat/completions", headers={},
@@ -241,59 +258,109 @@ def test_backoff_is_exponential_without_a_header(monkeypatch):
 
 
 # -- truncated tool calls --------------------------------------------------
+#
+# Each runs on both transports: streaming is the production default, and it
+# used to raise on a cut-off batch -- killing the turn -- where blocking
+# refused the batch and carried on.
+
+_TRANSPORTS = pytest.mark.parametrize("stream", [False, True], ids=["blocking", "streaming"])
+
+# What a cut at the output limit leaves of a write: a JSON prefix that won't parse.
+_CUT_ARGS = '{"path": "a.py", "content": "ha'
 
 
-def test_a_truncated_tool_call_is_not_executed():
+def _cut_round(call_id, finish="length"):
+    return {"choices": [{
+        "message": {"role": "assistant", "content": "writing", "tool_calls": [{
+            "id": call_id, "type": "function",
+            "function": {"name": "write_file", "arguments": _CUT_ARGS},
+        }]},
+        "finish_reason": finish,
+    }]}
+
+
+@_TRANSPORTS
+def test_a_truncated_tool_call_is_not_executed(stream):
     """The data-loss case: repair can complete a cut-off write into a short file."""
     client = _Client([
         _round("writing", "c1", "write_file",
                {"path": "a.py", "content": "half"}, finish="length"),
         _round("re-issued and done"),
     ])
-    text, tool_log = _call(client)
+    text, tool_log = _call(client, stream=stream)
     assert tool_log == []          # nothing ran
     assert text == "re-issued and done"
 
 
-def test_the_model_is_told_to_re_issue_the_truncated_call():
-    captured = {}
-
-    class _Recording(_Client):
-        def post(self, url, json=None, headers=None):
-            captured["messages"] = [dict(m) for m in json["messages"]]
-            return super().post(url, json=json, headers=headers)
-
-    client = _Recording([
+@_TRANSPORTS
+def test_the_model_is_told_to_re_issue_the_truncated_call(stream):
+    client = _RecordingClient([
         _round("writing", "c1", "write_file", {"path": "a.py"}, finish="length"),
         _round("done"),
     ])
-    _call(client)
-    tool_messages = [m for m in captured["messages"] if m.get("role") == "tool"]
+    _call(client, stream=stream)
+    tool_messages = [m for m in client.sent[-1] if m.get("role") == "tool"]
     assert len(tool_messages) == 1
     assert "output token limit" in tool_messages[0]["content"]
     assert "NOT" in tool_messages[0]["content"]
     assert tool_messages[0]["tool_call_id"] == "c1"
 
 
-def test_repeated_truncation_stops_instead_of_looping():
+@_TRANSPORTS
+def test_repeated_truncation_stops_instead_of_looping(stream):
     """A max_tokens too small for the work would otherwise re-issue forever."""
     client = _Client([
         _round("writing", f"c{i}", "write_file", {"path": "a.py"}, finish="length")
         for i in range(_TRUNCATION_ABORT + 2)
     ])
-    text, tool_log = _call(client)
+    text, tool_log = _call(client, stream=stream)
     assert tool_log == []
     assert "token limit" in text and "handing off" in text
     assert client.calls == _TRUNCATION_ABORT
 
 
-def test_a_complete_tool_call_still_runs():
+@_TRANSPORTS
+def test_a_refused_call_is_replayed_with_valid_json_arguments(stream):
+    """A strict upstream rejects a replayed tool_call whose arguments don't parse.
+
+    Anthropic models behind OpenRouter do, and the cut-off prefix never parses.
+    The call keeps its id so the refusal still pairs with it.
+    """
+    client = _RecordingClient([_cut_round("c1"), _round("re-issued and done")])
+    text, tool_log = _call(client, stream=stream)
+    assert (text, tool_log) == ("re-issued and done", [])
+    replayed = [c for m in client.sent[1] for c in m.get("tool_calls") or ()]
+    assert [c["id"] for c in replayed] == ["c1"]
+    for call in replayed:
+        json.loads(call["function"]["arguments"])
+
+
+@_TRANSPORTS
+def test_a_content_filtered_tool_call_ends_the_turn_unexecuted(stream):
+    """The filter cut the response, so the batch is as partial as a length cut.
+
+    Unlike a length cut there is nothing for the model to fix by re-issuing:
+    the same content trips the same filter. So the turn ends, plainly.
+    """
+    client = _Client([
+        _round("writing", "c1", "write_file",
+               {"path": "a.py", "content": "half"}, finish="content_filter"),
+        _round("unreachable"),
+    ])
+    text, tool_log = _call(client, stream=stream)
+    assert tool_log == []
+    assert "content filter" in text
+    assert client.calls == 1
+
+
+@_TRANSPORTS
+def test_a_complete_tool_call_still_runs(stream):
     """The guard must not fire on an ordinary finished round."""
     client = _Client([
         _round("writing", "c1", "write_file", {"path": "a.py", "content": "x"}),
         _round("done"),
     ])
-    text, tool_log = _call(client)
+    text, tool_log = _call(client, stream=stream)
     assert [entry["tool"] for entry in tool_log] == ["write_file"]
     assert text == "done"
 

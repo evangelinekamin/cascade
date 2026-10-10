@@ -385,6 +385,25 @@ def _repair_json(raw: str) -> Optional[dict]:
     return value if isinstance(value, dict) else None
 
 
+def _refused_batch_message(message: dict) -> dict:
+    """The assistant message to replay for a batch refused unexecuted.
+
+    Each call keeps its id and name, so its refusal still pairs with it, but
+    its arguments become ``{}``. A cut-off call's arguments are a JSON prefix,
+    and strict upstreams (Anthropic models behind OpenRouter) reject a replayed
+    tool_call whose arguments do not parse. Blanking every call, not only the
+    one that fails to parse, also stops re-sending dead weight -- often the
+    very payload that hit the limit -- on every later round of the turn.
+    """
+    return {
+        **message,
+        "tool_calls": [
+            {**call, "function": {**(call.get("function") or {}), "arguments": "{}"}}
+            for call in message.get("tool_calls") or ()
+        ],
+    }
+
+
 # Transient upstream conditions worth waiting out. A 400 is never retried: a
 # context-overflow or a malformed payload returns the same way every time.
 #
@@ -589,8 +608,7 @@ def _stream_round(
             raise
         except StreamAssemblyError as exc:
             # Only the truncated-transport form, and only headless: nothing
-            # was displayed, so the round replays whole. Unsealable finish
-            # reasons (length, content_filter) are model decisions and raise.
+            # was displayed, so the round replays whole.
             if (
                 not headless
                 or not getattr(exc, "retryable_transport", False)
@@ -627,15 +645,6 @@ def _stream_round(
     raise last_exc  # unreachable: the last attempt re-raises
 
 
-# A streamed tool call is never sealed under these finish reasons: the output
-# was cut off, so any accumulated `arguments` is a prefix of the real JSON. The
-# non-streaming loop can afford to inspect a length-truncated batch (:743-767)
-# because it has the whole, if short, arguments in hand; a stream only has a
-# fragment, and executing a half-streamed `rm` path is the catastrophe this
-# guards against. Refuse rather than hand back a plausible-looking half object.
-_UNSEALABLE_FINISH_REASONS = frozenset({"length", "content_filter"})
-
-
 class StreamAssemblyError(RuntimeError):
     """A streamed completion could not be assembled into a complete message.
 
@@ -646,8 +655,9 @@ class StreamAssemblyError(RuntimeError):
 
     ``retryable_transport`` marks the cut-transport form (no finish_reason, no
     [DONE]): the wire failed, not the model, so a headless round may replay it.
-    The unsealable-finish forms keep the default False -- the model itself
-    stopped, and replaying would just hit the same limit again.
+    A response the MODEL cut short (``length``, ``content_filter``) is not an
+    assembly failure at all: it seals with that finish_reason, and the loop
+    refuses its calls exactly as it does a blocking body's.
     """
 
     retryable_transport = False
@@ -799,11 +809,13 @@ class _ToolCallAccumulator:
 
         Raises ``StreamAssemblyError`` rather than returning a half object when
         the stream ended without a ``finish_reason`` (a truncated transport --
-        no ``[DONE]``, no seal) or when it was cut off at the output limit with
-        tool calls in flight. The seal itself is lenient the other way: any
-        ``finish_reason`` with calls present seals them, since some OpenRouter
-        upstreams end a tool-emitting turn with ``"stop"`` rather than
-        ``"tool_calls"``.
+        no ``[DONE]``, no seal). Any ``finish_reason`` seals what arrived, since
+        some OpenRouter upstreams end a tool-emitting turn with ``"stop"``
+        rather than ``"tool_calls"`` -- ``length`` and ``content_filter``
+        included, though their last call's arguments are only a prefix. Those
+        come back exactly as a blocking body carries them, finish_reason and
+        all: refusing a cut-off batch is the loop's decision, made once on the
+        branch both transports share so it cannot drift between them.
         """
         if self._finish_reason is None:
             exc = StreamAssemblyError(
@@ -814,12 +826,6 @@ class _ToolCallAccumulator:
             # safely retry the whole round, since nothing was displayed.
             exc.retryable_transport = True
             raise exc
-        if self._finish_reason in _UNSEALABLE_FINISH_REASONS and self._calls:
-            raise StreamAssemblyError(
-                f"stream truncated (finish_reason={self._finish_reason!r}) with "
-                f"tool calls in flight; their arguments are incomplete and must "
-                f"not be executed"
-            )
         # Empty accumulated content becomes None, matching the non-streaming
         # shape where a pure tool-call message carries content: null. Downstream
         # reads coerce with `... or ""`, so the two are interchangeable there,
@@ -1347,14 +1353,16 @@ def openai_ask_with_tools(
         message = choices[0].get("message", {})
         tool_calls = message.get("tool_calls", [])
         content = message.get("content", "") or ""
+        finish_reason = choices[0].get("finish_reason")
 
         # A response cut off at the output limit cannot have complete tool
         # arguments, and _repair_json only refuses a cut mid-STRING: a cut that
         # lands just after a closing quote repairs into well-formed JSON whose
         # last value is silently short -- a write_file that truncates a file on
         # disk and reports success. Refuse the whole batch and make the model
-        # re-issue instead of guessing which calls survived intact.
-        if choices[0].get("finish_reason") == "length" and tool_calls:
+        # re-issue instead of guessing which calls survived intact. Both
+        # transports land here with the same message, so they refuse alike.
+        if finish_reason == "length" and tool_calls:
             truncation_streak += 1
             if truncation_streak >= _TRUNCATION_ABORT:
                 _finalize_usage()
@@ -1365,7 +1373,7 @@ def openai_ask_with_tools(
                 )
                 return (carry if carry.strip() else note), tool_log
             _emit_text(content, round_num)
-            api_messages.append(message)
+            api_messages.append(_refused_batch_message(message))
             for call in tool_calls:
                 api_messages.append({
                     "role": "tool",
@@ -1379,6 +1387,22 @@ def openai_ask_with_tools(
                 })
             continue
         truncation_streak = 0
+
+        # A content filter cuts a batch off just as partially, so nothing in it
+        # runs -- but unlike a length cut, re-issuing cannot fix it: the same
+        # content trips the same filter, and the length remedy (smaller
+        # payloads) does not apply. Coaching the model to rephrase around the
+        # provider's filter is not the harness's call to make either. So the
+        # turn ends here, saying why, rather than spend rounds of full context
+        # on retries that fail the same way; the user decides what comes next.
+        if finish_reason == "content_filter" and tool_calls:
+            carry = "" if _emit_text(content, round_num) else content
+            _finalize_usage()
+            note = (
+                "\n\n[stopped: the provider's content filter cut this response "
+                "off mid-tool-call, so none of its tool calls ran.]"
+            )
+            return (carry + note).strip(), tool_log
 
         if not tool_calls:
             # Narration bounce: a registry-flagged model that ends a turn
