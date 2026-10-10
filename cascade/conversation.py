@@ -254,10 +254,9 @@ def state_messages_to_provider(
         elif include_cross or i in sticky_cross:
             # A sticky turn rides verbatim every turn, so clip an oversized
             # hand-off; 'full' carries the turn as-is (the user opted in).
-            content = (
-                _clip(msg.content, _STICKY_CROSS_MAX_CHARS)
-                if i in sticky_cross else msg.content
-            )
+            portable = msg.metadata.get("portable_context", "")
+            body = msg.content + ("\n[Prior tool evidence]\n" + portable if portable else "")
+            content = _clip(body, _STICKY_CROSS_MAX_CHARS) if i in sticky_cross else body
             result.append({
                 "role": "user",
                 "content": marker + f"[Response from {msg.role}]\n{content}",
@@ -409,7 +408,9 @@ def build_lane_context(
     for i in sorted(keep):
         m = msgs[i]
         cap = 400 if m.role == "you" else report_budget
-        lines.append(f"{m.role}: {_clip(m.content, cap)}")
+        portable = m.metadata.get("portable_context", "")
+        body = m.content + ("\n[Prior tool evidence]\n" + portable if portable else "")
+        lines.append(f"{m.role}: {_clip(body, cap)}")
 
     # No report survived among the visible turns (compacted away): recover the
     # referent from an episode outcome or the summary, prepended as the oldest

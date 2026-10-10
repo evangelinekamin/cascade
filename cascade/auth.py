@@ -103,10 +103,8 @@ def detect_gemini() -> Optional[DetectedCredential]:
 
 def detect_codex() -> Optional[DetectedCredential]:
     """Detect OpenAI Codex CLI credentials."""
-    data = _read_json(Path.home() / ".codex" / "auth.json")
-    if data is None:
-        return None
-    tokens = data.get("tokens", {})
+    from .codex_auth import detected_tokens
+    tokens = detected_tokens()
     access_token = tokens.get("access_token", "")
     if not access_token:
         return None

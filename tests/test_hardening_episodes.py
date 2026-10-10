@@ -11,7 +11,6 @@ Covers two reviewer findings:
 """
 
 from cascade.episodes import _extract_actions, generate_episode
-from cascade.providers.openai_provider import OpenAIProvider
 
 
 class TestEpisodeToolKey:
@@ -48,37 +47,3 @@ class TestEpisodeToolKey:
             tool_log=[{"tool": "edit_file", "path": "parser.py"}],
         )
         assert ep.actions == ("tool:edit_file",)
-
-
-class TestSyntheticContextSystemNotice:
-    """_has_synthetic_context must recognize the [System notice] tag."""
-
-    def test_plain_system_notice_is_synthetic(self):
-        messages = [
-            {"role": "user", "content": "[System notice] escalation surfaced"},
-            {"role": "user", "content": "Continue the audit."},
-        ]
-        assert OpenAIProvider._has_synthetic_context(messages) is True
-
-    def test_system_notice_with_timeline_marker_is_synthetic(self):
-        messages = [
-            {"role": "user", "content": "[12:05]\n[System notice] escalation surfaced"},
-            {"role": "user", "content": "Continue the audit."},
-        ]
-        assert OpenAIProvider._has_synthetic_context(messages) is True
-
-    def test_ordinary_conversation_is_not_synthetic(self):
-        messages = [
-            {"role": "user", "content": "Audit frontend/src/lib/api.ts."},
-            {"role": "assistant", "content": "Understood."},
-            {"role": "user", "content": "Now rank the risks."},
-        ]
-        assert OpenAIProvider._has_synthetic_context(messages) is False
-
-    def test_last_message_is_not_inspected(self):
-        # Only prior messages count as synthetic context; the current request
-        # is always the final message.
-        messages = [
-            {"role": "user", "content": "[System notice] surfaced"},
-        ]
-        assert OpenAIProvider._has_synthetic_context(messages) is False

@@ -236,11 +236,8 @@ def login_openai() -> Optional[AuthResult]:
         console.print(f"  {label} credentials detected.", style=PALETTE.accent)
         answer = _prompt("  Use existing credentials? [Y/n]: ", default="y")
         if answer.lower() in ("y", "yes", ""):
-            _store.save("openai", {
-                "access_token": cred.token,
-                "method": "cli_detected",
-                "email": cred.email,
-            })
+            # No copy: the @codex-cli sentinel reads the CLI's own file, which
+            # it keeps refreshed, while a copy would go stale.
             return AuthResult(
                 provider="openai",
                 token=cred.token,
@@ -248,15 +245,15 @@ def login_openai() -> Optional[AuthResult]:
                 method="cli_detected",
             )
 
-    if shutil.which("codex"):
-        console.print(
-            "  Codex CLI is installed. Run 'codex login' to authenticate,\n"
-            "  then try /login openai again.",
-            style="dim",
-        )
+    from .codex_auth import browser_login
+    console.print("  Sign in with ChatGPT in your browser.")
+    try:
+        tokens = browser_login(on_url=lambda url: console.print(url))
+    except (RuntimeError, OSError) as exc:
+        console.print(str(exc), style="red")
         return None
+    return AuthResult(provider="openai", token=tokens["access_token"], email="", method="oauth")
 
-    return _fallback_api_key("openai", url="https://platform.openai.com/api-keys")
 
 
 def login_openrouter() -> Optional[AuthResult]:

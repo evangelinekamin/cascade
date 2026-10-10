@@ -89,3 +89,28 @@ def test_a_launched_runs_outcome_reaches_the_next_same_model_turn():
     # (Mistral-style local models) reject consecutive same-role messages.
     roles = [m["role"] for m in sent]
     assert all(a != b for a, b in zip(roles, roles[1:]))
+
+
+def test_a_closing_report_joins_every_replayable_format_and_drops_the_rest():
+    from cascade.providers._responses import input_items
+    from cascade.providers.gemini import GeminiProvider
+    report = "PLAN\n\nRUN-SUMMARY"
+    gemini = {"model": "gemini-3.8-flash", "format": "gemini", "messages": [
+        {"role": "user", "parts": [{"text": "go"}]},
+        {"role": "model", "parts": [{"text": "Starting the run."}]}]}
+    closed = close_wire_turn(gemini, report)
+    contents = GeminiProvider(ProviderConfig(api_key="k", model="gemini-3.8-flash"))._messages_to_contents(
+        [{"role": "assistant", "content": "prose", "wire_turn": closed}])
+    assert contents[-1] == {"role": "model", "parts": [{"text": "Starting the run."}, {"text": report}]}
+    assert gemini["messages"][-1]["parts"] == [{"text": "Starting the run."}]
+    responses = {"model": "gpt-6-astra", "format": "responses", "messages": [
+        {"type": "message", "role": "assistant",
+         "content": [{"type": "output_text", "text": "Starting the run."}]}]}
+    items = input_items([{"role": "assistant", "content": "prose",
+                          "wire_turn": close_wire_turn(responses, report)}], "gpt-6-astra")
+    assert items[-1] == {"type": "message", "role": "assistant",
+                         "content": [{"type": "output_text", "text": report}]}
+    # The ACP agent replays its own session, which a report cannot join: without
+    # a wire the next turn falls back to the stored record, which has it.
+    acp = {"model": "gemini-3.8-flash-low", "format": "antigravity-acp", "messages": [{"type": "tool"}]}
+    assert close_wire_turn(acp, report) == {}

@@ -218,6 +218,8 @@ class TestOpenAILogin:
         assert result is not None
         assert result.provider == "openai"
         assert result.method == "cli_detected"
+        # The @codex-cli sentinel reads the CLI's file; a copy would only go stale.
+        mock_store.save.assert_not_called()
 
 
 # --- OpenRouter login ---

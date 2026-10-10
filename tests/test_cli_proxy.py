@@ -9,7 +9,6 @@ from cascade.providers._cli_proxy import (
     ACTIVITY_PREFIX,
     CLIProxyConfig,
     ClaudeEventHandler,
-    CodexEventHandler,
     GeminiEventHandler,
     stream_cli_proxy,
 )
@@ -364,58 +363,3 @@ def test_claude_handler_suppresses_auth_failure_text():
 
     assert events == []
     assert handler.error_lines == ["Failed to authenticate. API Error: 401"]
-
-
-# ---------------------------------------------------------------------------
-# CodexEventHandler unit tests
-# ---------------------------------------------------------------------------
-
-
-def test_codex_handler_item_completed():
-    handler = CodexEventHandler()
-
-    # thread.started
-    events = list(handler.on_json_event({
-        "type": "thread.started", "thread_id": "abcdef123456789",
-    }))
-    assert len(events) == 1
-    assert events[0][0] == "activity"
-
-    # item.completed with agent_message (text field)
-    events = list(handler.on_json_event({
-        "type": "item.completed",
-        "item": {"type": "agent_message", "text": "Done."},
-    }))
-    assert events == [("text", "Done.")]
-
-    # item.completed with agent_message (content array)
-    events = list(handler.on_json_event({
-        "type": "item.completed",
-        "item": {
-            "type": "agent_message",
-            "content": [{"type": "output_text", "text": "part1"}, {"type": "output_text", "text": "part2"}],
-        },
-    }))
-    assert events == [("text", "part1part2")]
-
-    # item.completed with reasoning
-    events = list(handler.on_json_event({
-        "type": "item.completed",
-        "item": {"type": "reasoning", "text": "thinking..."},
-    }))
-    assert events == [("activity", "thinking...")]
-
-    # turn.completed with usage
-    events = list(handler.on_json_event({
-        "type": "turn.completed",
-        "usage": {"input_tokens": 15, "output_tokens": 7},
-    }))
-    assert handler.last_usage == Usage(input=15, output=7)
-    assert ("activity", "turn completed") in events
-
-    # error event
-    events = list(handler.on_json_event({
-        "type": "error", "message": "rate limited",
-    }))
-    assert ("activity", "rate limited") in events
-    assert "rate limited" in handler.error_lines

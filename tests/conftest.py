@@ -86,6 +86,13 @@ def _isolated_run_log(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_native_codex_credentials(tmp_path, monkeypatch):
+    """Protocol tests must never read the operator's real subscription tokens."""
+    monkeypatch.setattr("cascade.codex_auth.native_auth_path", lambda: tmp_path / "native-codex.json")
+    monkeypatch.setattr("cascade.codex_auth.cli_auth_path", lambda: tmp_path / "cli-codex.json")
+
+
+@pytest.fixture(autouse=True)
 def _isolated_saved_tokens(tmp_path, monkeypatch):
     """Auth tests must not depend on or write the operator's saved logins."""
     import cascade.auth_store as auth_store

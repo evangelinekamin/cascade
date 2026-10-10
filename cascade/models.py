@@ -277,7 +277,8 @@ def is_subscription_lane(provider_obj) -> bool:
     so it needs no provider import.
     """
     return bool(
-        getattr(provider_obj, "_use_cli_proxy", False)
+        getattr(provider_obj, "_use_codex_oauth", False)
+        or getattr(provider_obj, "_use_cli_proxy", False)
         or getattr(provider_obj, "_use_oauth_cli", False)
     )
 

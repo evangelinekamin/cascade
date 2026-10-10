@@ -5,7 +5,7 @@ from cascade.capabilities import run_doctor
 
 class _Config:
     def get_enabled_providers(self):
-        return ["claude", "codex"]
+        return ["claude", "openai"]
 
     def get_permissions_config(self):
         return {"posture": "auto"}
@@ -49,7 +49,7 @@ def test_doctor_probes_and_caches_binary_capabilities(tmp_path, monkeypatch):
     assert second.cache_hit
     assert second.permission_posture == "auto"
     assert "permission-bypass" in next(
-        item for item in second.provider_clis if item.name == "codex"
+        item for item in second.provider_clis if item.name == "claude"
     ).features
     gemini = next(item for item in second.provider_clis if item.name == "gemini")
     assert not gemini.available

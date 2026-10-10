@@ -2872,6 +2872,9 @@ class MainScreen(Screen):
         facts = {"model": billed_model, "cost_source": cost_source or ESTIMATED}
         if wire_turn:
             facts["wire_turn"] = wire_turn
+            if wire_turn.get("format") == "responses":
+                from ..providers._responses import portable_context
+                facts["portable_context"] = portable_context(wire_turn.get("messages", []))
         self.app.state.add_message(
             provider, to_context(parts) if parts else full_text, tokens=total,
             metadata=dict(facts),
@@ -2924,7 +2927,10 @@ class MainScreen(Screen):
             return
         facts = {}
         if isinstance(wire_turn, dict) and wire_turn:
+            from ..providers._responses import portable_context
             facts = {"wire_turn": wire_turn, "model": wire_turn.get("model", "")}
+            if wire_turn.get("format") == "responses":
+                facts["portable_context"] = portable_context(wire_turn.get("messages", []))
         note = f"[turn {reason}]"
         prose = narration(parts)
         content = f"{prose}\n\n{note}" if prose else note
@@ -3035,6 +3041,9 @@ class MainScreen(Screen):
         facts = {"model": answering_model, "cost_source": cost_source}
         if isinstance(wire_turn, dict) and wire_turn:
             facts["wire_turn"] = wire_turn
+            if wire_turn.get("format") == "responses":
+                from ..providers._responses import portable_context
+                facts["portable_context"] = portable_context(wire_turn.get("messages", []))
             facts["model"] = wire_turn.get("model", answering_model)
         self.app.state.add_message(
             provider, full_text, tokens=total, metadata=dict(facts),

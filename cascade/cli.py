@@ -842,6 +842,44 @@ def cli():
     pass
 
 
+@cli.command(name="login")
+@click.argument("provider", type=click.Choice(["openai", "gemini"]))
+def login_command(provider):
+    """Sign in to native Codex or Google's official Antigravity ACP agent."""
+    if provider == "gemini":
+        from .providers._antigravity_acp import login
+        from .providers.base import ProviderConfig
+        config = ConfigManager()
+        data = config.data.setdefault("providers", {}).setdefault("gemini", {})
+        settings = ProviderConfig(api_key="", model="", acp_command=data.get("acp_command"),
+                                  acp_home=data.get("acp_home"))
+        click.echo("Signing in through Google's official Antigravity ACP server. Complete its browser flow.")
+        try:
+            models = login(settings, on_stderr=lambda line: click.echo(line, err=True, nl=False))
+        except Exception as exc:
+            raise click.ClickException(str(exc)) from exc
+        available = {m["modelId"] for m in models.get("availableModels", [])}
+        model = data.get("model") if data.get("model") in available else None
+        if not model:
+            model = "gemini-3.8-flash-low" if "gemini-3.8-flash-low" in available else models.get("currentModelId", "")
+        if not model:
+            raise click.ClickException("Signed in, but Antigravity returned no available model; configuration was not changed")
+        data.update(enabled=True, requires_key=False, api_key="", auth_mode="antigravity-acp", model=model,
+                    acp_models=models.get("availableModels", []))
+        config.save()
+        click.echo("Signed in. Gemini now uses Antigravity ACP; your planner and worker defaults are unchanged.")
+        return
+    from .auth_flow import login_openai
+    result = login_openai()
+    if result is None:
+        raise click.ClickException("Sign-in did not complete")
+    config = ConfigManager()
+    config.apply_credential(provider, result.token, overwrite=True)
+    config.data["providers"][provider]["auth_mode"] = "codex"
+    config.save()
+    click.echo("Signed in to Codex. Cascade will use native Responses with your subscription.")
+
+
 @cli.command()
 @click.argument("prompt", nargs=-1, required=True)
 @click.option("--provider", "-p", help="Provider to use (gemini, claude)")

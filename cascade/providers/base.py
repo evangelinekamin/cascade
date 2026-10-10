@@ -113,6 +113,9 @@ class ProviderConfig:
     # A live config (~/.config/cascade/config.yaml overrides repo defaults) can
     # still set it False to force the blocking transport.
     stream_tool_loop: bool = True
+    auth_mode: str = "auto"
+    auth_file: Optional[str] = None
+    reasoning_effort: str = "low"
 
     @property
     def effective_price_cliff(self) -> Optional[int]:

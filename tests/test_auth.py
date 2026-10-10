@@ -155,8 +155,7 @@ class TestDetectCodex:
             }
         }))
 
-        with patch("cascade.auth.Path") as mock_path:
-            mock_path.home.return_value = tmp_path
+        with patch("cascade.codex_auth.cli_auth_path", return_value=tmp_path / ".codex" / "auth.json"):
             result = detect_codex()
 
         assert result is not None
@@ -166,8 +165,7 @@ class TestDetectCodex:
         assert result.plan == "plus"
 
     def test_returns_none_when_missing(self, tmp_path):
-        with patch("cascade.auth.Path") as mock_path:
-            mock_path.home.return_value = tmp_path
+        with patch("cascade.codex_auth.cli_auth_path", return_value=tmp_path / ".codex" / "auth.json"):
             assert detect_codex() is None
 
 

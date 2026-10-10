@@ -2007,7 +2007,7 @@ class CommandHandler:
                 "Run `gemini`, then use `/auth` and choose Login with Google.",
             ),
             "claude": (detect_claude, "claude login"),
-            "openai": (detect_codex, "codex login"),
+            "openai": (detect_codex, "Run `cascade-cli login openai` to sign in natively."),
         }
 
         if not args:

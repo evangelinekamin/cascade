@@ -66,17 +66,7 @@ _CLI_FEATURES = {
             "sandbox": "--sandbox",
         },
     },
-    "codex": {
-        "command": ("codex", "exec", "--help"),
-        "markers": {
-            "non-interactive": "codex exec",
-            "structured-output": "--json",
-            "sandbox": "--sandbox",
-            "permission-bypass": "--dangerously-bypass-approvals-and-sandbox",
-            "extra-workspace": "--add-dir",
-            "resume": "resume",
-        },
-    },
+
 }
 
 

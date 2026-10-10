@@ -401,6 +401,9 @@ class ConfigManager:
             fallback_provider=provider_data.get("fallback_provider"),
             first_token_deadline=provider_data.get("first_token_deadline"),
             stream_tool_loop=provider_data.get("stream_tool_loop", True),
+            auth_mode=provider_data.get("auth_mode", "auto"),
+            auth_file=provider_data.get("auth_file"),
+            reasoning_effort=provider_data.get("reasoning_effort", "low"),
         )
 
     def _resolve_api_key(self, value: str) -> str:
