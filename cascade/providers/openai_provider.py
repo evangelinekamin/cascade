@@ -149,7 +149,9 @@ class OpenAIProvider(BaseProvider):
             cache_probe=self._cache_probe,
             hook_runner=self.hook_runner,
             permissions=self.permission_engine,
-            context_window=window_for(
+            # The openai window is already the input share of the model's
+            # window, so it is the budget itself, not a window to take 0.7 of.
+            context_budget=window_for(
                 "openai", self.config.model, self.config.context_window,
             ),
             check_cancelled=self.raise_if_cancelled,

@@ -1093,6 +1093,7 @@ def openai_ask_with_tools(
     hook_runner=None,
     permissions=None,
     context_window: int = 128000,
+    context_budget: Optional[int] = None,
     provider_preferences: Optional[dict] = None,
     session_id: Optional[str] = None,
     extra_payload: Optional[dict] = None,
@@ -1116,6 +1117,9 @@ def openai_ask_with_tools(
         context_window: The model's real context window in tokens. Tool context
             is kept under a fraction of this before each request so small-window
             local models do not overflow as file reads accumulate.
+        context_budget: The tool-context budget in tokens, for a lane whose
+            window is already the input a request may carry; it replaces the
+            fraction of ``context_window``.
         provider_preferences: Optional OpenRouter upstream-host routing hint,
             passed through as the request's "provider" field. None omits it.
 
@@ -1175,7 +1179,7 @@ def openai_ask_with_tools(
     # is caught -- the classic invisible break -- exactly as claude.py does; a
     # bare call (tests, one-shots) gets a fresh, harmless per-call probe.
     probe = cache_probe if cache_probe is not None else CacheProbe()
-    budget = int(context_window * _CONTEXT_BUDGET_FRACTION)
+    budget = context_budget or int(context_window * _CONTEXT_BUDGET_FRACTION)
     # dedup_key -> the tool_call_id whose result holds that read. When budget
     # compaction later ELIDES that result, the key is dropped so a repeat read
     # re-fetches the file instead of being told "[already read above]" while the

@@ -202,3 +202,14 @@ def test_the_context_guard_counts_characters_not_ascii_escapes():
     reply, _ = p.ask_with_tools([{"role": "user", "content": "—" * 6_000}], {})
     assert reply == "ok"
 
+
+def test_the_api_key_lane_keeps_its_whole_input_window_for_tool_context(monkeypatch):
+    # The openai window is already the input share of the model's window; the
+    # shared loop must not hold back another 30% of it for the reply.
+    import cascade.providers.openai_provider as openai_provider
+    seen = {}
+    monkeypatch.setattr(openai_provider, "openai_ask_with_tools",
+                        lambda **kwargs: seen.update(kwargs) or ("ok", []))
+    p = OpenAIProvider(ProviderConfig(api_key="sk-test", model="gpt-5.6"))
+    p.ask_with_tools([{"role": "user", "content": "hi"}], {})
+    assert seen["context_budget"] == 280_000

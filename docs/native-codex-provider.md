@@ -52,7 +52,11 @@ more capable. Portable evidence is bounded, so it is not a complete execution lo
 
 The subscription backend has different request constraints from the public API:
 Cascade omits unsupported temperature and output-token limits. It still enforces
-tool-round limits and supports cancellation. Endpoint compatibility and account
+tool-round limits and supports cancellation. The lane's context window is the
+input a request may carry, 280K tokens for the GPT-5 family by default, not the
+advertised 400K, which includes room for output; a `context_window` set for this
+provider means the same. Compaction, the history budget and the request guard
+all read that one number. Endpoint compatibility and account
 model availability may change; authentication, quota, and incomplete-stream
 failures surface as errors rather than triggering a subprocess fallback.
 

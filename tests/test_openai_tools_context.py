@@ -423,14 +423,16 @@ def test_openrouter_forwards_context_window():
     assert captured["context_window"] == 64000
 
 
-def test_openai_provider_forwards_context_window():
+def test_openai_provider_forwards_its_window_as_the_tool_budget():
+    # The openai window is the input a request may carry, so it reaches the
+    # loop as the budget itself rather than a window to take a fraction of.
     from cascade.providers.openai_provider import OpenAIProvider
 
     prov = OpenAIProvider(ProviderConfig(api_key="sk-test", model="gpt", context_window=200000))
     captured, patcher = _capture_context_window("cascade.providers.openai_provider")
     with patcher:
         prov.ask_with_tools([{"role": "user", "content": "hi"}], tools={})
-    assert captured["context_window"] == 200000
+    assert captured["context_budget"] == 200000
 
 
 # --------------------------------------------------------------------------- #
