@@ -83,3 +83,12 @@ def _isolated_run_log(tmp_path_factory, monkeypatch):
     """
     root = tmp_path_factory.mktemp("run-log")
     monkeypatch.setenv("CASCADE_RUN_LOG_ROOT", str(root))
+
+
+@pytest.fixture(autouse=True)
+def _isolated_saved_tokens(tmp_path, monkeypatch):
+    """Auth tests must not depend on or write the operator's saved logins."""
+    import cascade.auth_store as auth_store
+    import cascade.auth_flow as auth_flow
+    monkeypatch.setattr(auth_store, "_TOKENS_DIR", tmp_path / "tokens")
+    monkeypatch.setattr(auth_flow._store, "_dir", tmp_path / "tokens")

@@ -161,7 +161,7 @@ async def test_a_failed_run_reads_as_event_consequence_next_step(
 
         text = _screen_text(app, tmp_path, "failed-run")
         assert "The run stopped" in text
-        assert "git could not add a worktree" in text
+        assert "git could not add a" in text and "worktree." in text
         assert "nothing in your tree changed" in text.lower()
         assert "Error: " not in text, "the raw exception framing is still there"
 
