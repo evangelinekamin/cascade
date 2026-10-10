@@ -64,6 +64,31 @@ _EDIT_RUN_STEER = (
     "you genuinely cannot make progress, say so plainly and stop."
 )
 
+# Runaway guard: a model can degenerate INSIDE one response. mimo-v2.6-flash
+# did, twice in a 96-run eval: ~7,000 tool calls each, the same few repeated,
+# ~140k output tokens -- and every call ran, then was replayed with its result
+# on every later round, 69% of that model's spend. The doom guard above sees
+# only back-to-back identical calls, which the same few calls in rotation never
+# are. So within one response an identical call runs once, and at most this
+# many distinct calls run. 32 is four full waves of the executor's eight
+# workers, well past the batches the system prompt asks for ("read three files
+# at once"), yet it caps a degenerate response's replay at a few dozen calls,
+# not thousands.
+_MAX_CALLS_PER_RESPONSE = 32
+
+# Streaming can stop paying for a runaway instead of trimming it afterwards:
+# nothing past the cap can ever run, so once a response has opened this many
+# calls the stream is abandoned, which lets the upstream stop generating. Four
+# times the cap because the cut costs the round's usage report (the terminal
+# usage chunk never arrives), so it is kept for a response that has clearly
+# run away. At ~20 output tokens a call, the 7,000-call responses would have
+# stopped after ~2.5k tokens and a few seconds instead of ~140k and minutes.
+_RUNAWAY_STREAM_CALLS = 4 * _MAX_CALLS_PER_RESPONSE
+
+# The finish_reason an abandoned stream is sealed with: the client ended that
+# response, not the model, and the loop says so.
+_RUNAWAY_FINISH = "runaway"
+
 # Narration guard: models flagged in the registry (cheap coders) tend to end a
 # turn describing an edit instead of calling the tool. A text-only round is
 # bounced back up to this many times before the text is accepted as final.
@@ -404,6 +429,73 @@ def _refused_batch_message(message: dict) -> dict:
     }
 
 
+def _call_signature(call: dict) -> tuple[str, str]:
+    """What makes two tool calls in one response the same call.
+
+    The name, plus the arguments as parsed JSON with sorted keys, so key order
+    and whitespace never make a repeat look new. Arguments that do not parse
+    compare as written; empty ones read as ``{}``, as the loop reads them.
+    """
+    function = call.get("function") or {}
+    raw = function.get("arguments") or "{}"
+    try:
+        arguments = json.dumps(json.loads(raw), sort_keys=True)
+    except json.JSONDecodeError:
+        arguments = raw
+    return function.get("name") or "", arguments
+
+
+def _trim_tool_calls(tool_calls: list[dict]) -> tuple[list[dict], int, int]:
+    """Which of one response's tool calls run: ``(kept, repeats, excess)``.
+
+    ``kept`` is the first occurrence of each distinct call, in order, at most
+    ``_MAX_CALLS_PER_RESPONSE`` of them. ``repeats`` counts calls identical to
+    an earlier one in the same response, and ``excess`` the distinct calls
+    past the cap; every call lands in exactly one of the three. Per response
+    only: repeating a call in a later round (re-running tests after an edit)
+    is legitimate, so nothing carries over between calls to this.
+    """
+    kept: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    repeats = excess = 0
+    for call in tool_calls:
+        signature = _call_signature(call)
+        if signature in seen:
+            repeats += 1
+        elif len(kept) < _MAX_CALLS_PER_RESPONSE:
+            kept.append(call)
+        else:
+            excess += 1
+        seen.add(signature)
+    return kept, repeats, excess
+
+
+def _dropped_calls_summary(repeats: int, excess: int, stopped: bool) -> str:
+    """What a trimmed response lost, worded for the model and the user alike."""
+    clauses = []
+    if stopped:
+        clauses.append(
+            f"the response was stopped after {_RUNAWAY_STREAM_CALLS} tool calls"
+        )
+    if repeats:
+        clauses.append(
+            f"{repeats:,} calls repeated an earlier call in the same response "
+            f"and were not re-run"
+        )
+    if excess:
+        clauses.append(
+            f"{excess:,} distinct calls beyond the limit of "
+            f"{_MAX_CALLS_PER_RESPONSE} per response were not run"
+        )
+    return "; ".join(clauses)
+
+
+def _with_dropped_note(tool_message: dict, summary: str) -> dict:
+    """A copy of a round's last tool result that tells the model what was dropped."""
+    note = f"[tool calls dropped: {summary}. Re-issue any you still need.]"
+    return {**tool_message, "content": f"{tool_message['content']}\n\n{note}"}
+
+
 # Transient upstream conditions worth waiting out. A 400 is never retried: a
 # context-overflow or a malformed payload returns the same way every time.
 #
@@ -519,6 +611,10 @@ def _stream_round(
     still stream. Both callbacks are listener-only: neither touches the payload
     or the return, so a headless lane passing both None is bit-identical.
 
+    One deliberate difference from the blocking body: a response that opens
+    more than ``_RUNAWAY_STREAM_CALLS`` tool calls is abandoned there and
+    sealed with finish_reason ``_RUNAWAY_FINISH`` (see those constants).
+
     Retry is from birth only WHEN THE ROUND IS DISPLAYED: a non-200 status, a
     connect error, or a read timeout BEFORE the first ``data:`` byte is retried
     (reusing the shared backoff), because nothing was billed or shown yet. Once
@@ -596,6 +692,13 @@ def _stream_round(
                             fragment = (choice.get("delta") or {}).get("content")
                             if fragment:
                                 on_delta(fragment)
+                    # A response that has opened far more calls than can ever
+                    # run has run away. Stop reading: leaving the block closes
+                    # the stream, so the upstream can stop generating (and
+                    # billing) the rest. The loop then trims what was sealed.
+                    if acc.call_count > _RUNAWAY_STREAM_CALLS:
+                        acc.abandon(_RUNAWAY_STREAM_CALLS)
+                        break
             message = acc.finalize()
             return {
                 "choices": [
@@ -801,8 +904,21 @@ class _ToolCallAccumulator:
         return self._usage
 
     @property
-    def has_tool_calls(self) -> bool:
-        return bool(self._calls)
+    def call_count(self) -> int:
+        """How many tool calls the stream has opened so far."""
+        return len(self._calls)
+
+    def abandon(self, keep: int) -> None:
+        """Seal a stream the caller stopped reading, keeping its first *keep* calls.
+
+        Tool calls stream one after another, so every call but the last one
+        opened is complete. The caller stops as soon as a call opens past
+        *keep*, and everything past *keep* -- the call still streaming among
+        it -- is dropped rather than sealed as a fragment. The finish_reason
+        records that the client ended this response, not the model.
+        """
+        self._calls = dict(list(self._calls.items())[:keep])
+        self._finish_reason = _RUNAWAY_FINISH
 
     def finalize(self) -> dict:
         """Return the assistant message in non-streaming shape, or raise.
@@ -1355,6 +1471,23 @@ def openai_ask_with_tools(
         content = message.get("content", "") or ""
         finish_reason = choices[0].get("finish_reason")
 
+        # Trim a runaway before anything acts on it -- the refusal below too,
+        # so a cut-off runaway is replayed trimmed as well. What is dropped
+        # never reaches api_messages, so later requests and the saved turn are
+        # spared it; the count rides on the round's last tool result instead.
+        tool_calls, repeats, excess = _trim_tool_calls(tool_calls or [])
+        dropped = ""
+        if repeats or excess:
+            message = {**message, "tool_calls": tool_calls}
+            dropped = _dropped_calls_summary(
+                repeats, excess, stopped=finish_reason == _RUNAWAY_FINISH,
+            )
+            if on_tool_event is not None:
+                on_tool_event(ToolEvent(
+                    kind="notice", tool_name="", round_num=round_num,
+                    max_rounds=max_rounds, text=f"tool calls dropped: {dropped}",
+                ))
+
         # A response cut off at the output limit cannot have complete tool
         # arguments, and _repair_json only refuses a cut mid-STRING: a cut that
         # lands just after a closing quote repairs into well-formed JSON whose
@@ -1385,6 +1518,8 @@ def openai_ask_with_tools(
                         "if the payload was large, split it into smaller writes."
                     ),
                 })
+            if dropped:
+                api_messages[-1] = _with_dropped_note(api_messages[-1], dropped)
             continue
         truncation_streak = 0
 
@@ -1534,6 +1669,8 @@ def openai_ask_with_tools(
                     "tool_call_id": tool_call["id"],
                     "content": result,
                 })
+            if dropped:
+                api_messages[-1] = _with_dropped_note(api_messages[-1], dropped)
             if steer_after_round:
                 api_messages.append({"role": "user", "content": steer_after_round})
             continue
@@ -1699,6 +1836,9 @@ def openai_ask_with_tools(
                 "content": result,
             })
 
+        # The last result just appended belongs to the last kept call.
+        if dropped:
+            api_messages[-1] = _with_dropped_note(api_messages[-1], dropped)
         # Every tool_call_id is now paired, so a steering message is safe to
         # append -- a following user message is valid in the chat format.
         if steer_after_round:
