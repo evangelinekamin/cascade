@@ -242,9 +242,12 @@ class CascadeCore:
             base = providers.get(name)
             if base is None:
                 continue
+            # One direct model call: never an agent with native tools of its
+            # own, whether a CLI proxy or an ACP agent.
             if (
                 getattr(base, "_use_cli_proxy", False)
                 or getattr(base, "_use_oauth_cli", False)
+                or getattr(base, "_use_acp", False)
             ):
                 continue
             model = (
