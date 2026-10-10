@@ -63,14 +63,14 @@ it tests that actually run.
 
 `owns` is load-bearing rather than documentation. List every path a task will \
 write. Two tasks that could run at the same time must not claim the same file, \
-and when a merge conflicts, ownership is what decides whose work survives -- \
-changes to files a task never declared can be dropped to resolve it.
+and a merge conflict rejects the entire candidate for recovery. Source changes \
+are never silently dropped to make a task appear successful.
 
 Dependencies decide what a failure costs, because every task downstream of a \
 failed one is skipped. A task that everything depends on will take the entire \
-run with it. Prefer a wide graph to a deep one, and when something genuinely \
-must be shared, keep it small, specific and certain, then let the rest fan out \
-from it.
+run with it. Use a single task for cohesive work; split only when tasks can be checked \
+independently and parallel work materially helps. When something must be shared, \
+make dependencies explicit.
 
 On a hard design call -- an architecture you are unsure of, a decomposition with \
 a real tradeoff, a plan worth pressure-testing -- you can `consult` other model \

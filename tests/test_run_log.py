@@ -115,7 +115,7 @@ def _rich_run(harness, **kwargs):
 
     t1 fails after two attempts; t2 depends on t1 and is stranded; t3 escalates
     then passes; t4 and t5 share a wave and collide on an unowned file, so t5
-    lands only what it owns -- a partial land.
+    fails integration without silently discarding its conflicting edit.
     """
     harness["fail"].add("t1")
     harness["attempts"]["t1"] = ["first failure", "second failure"]
@@ -247,9 +247,11 @@ def test_blobs_are_in_sidecars_not_inlined(repo, harness):
     assert sidecar.read_text() in ("first failure", "second failure")
 
     landed = next(
-        r for r in records if r["kind"] == "landed" and r["data"]["dropped"]
+        r for r in records if r["kind"] == "landed" and r["task"] == "t4"
     )
-    assert landed["data"]["dropped"] == ["shared.txt"]  # the partial land
+    assert landed["data"]["dropped"] == []
+    assert not any(r["kind"] == "landed" and r["task"] == "t5"
+                   and r["data"]["integrated"] for r in records)
     patch_rel = landed["data"]["patch_path"]
     assert patch_rel.startswith("patches/")
     assert "diff" not in landed["data"]  # the diff itself is not inlined

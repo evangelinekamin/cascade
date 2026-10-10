@@ -9,32 +9,17 @@ import shutil
 import subprocess
 import tempfile
 
+from .artifacts import BUILD_DIRS, is_debris
 
-# Verification runs the project's own test command, and running it rewrites
-# lockfiles and build output. Those are not the worker's contribution, but they
-# land in its diff all the same -- so the first task to integrate brings a
-# lockfile, the second collides on it, and a complete task is discarded over a
-# file nobody wrote. `scoring.py` already excludes these from a judged diff for
-# the same reason; an integrated diff needs it more, because there the noise
-# does not merely mislead, it destroys work.
+
+# Dependency/build directories are omitted from candidate patches. Lockfiles
+# remain source changes; verification snapshots and restores test-runner churn.
 GENERATED_EXCLUDES = (
-    ":(exclude)package-lock.json",
-    ":(exclude)npm-shrinkwrap.json",
-    ":(exclude)yarn.lock",
-    ":(exclude)pnpm-lock.yaml",
-    ":(exclude)bun.lockb",
-    ":(exclude)Cargo.lock",
-    ":(exclude)poetry.lock",
-    ":(exclude)Pipfile.lock",
-    ":(exclude)composer.lock",
-    ":(exclude)Gemfile.lock",
-    ":(exclude)go.sum",
-    ":(exclude)*.lock",
     # Both forms per directory: `**/dist/**` does not match a top-level `dist/`,
     # which is exactly where a single-package project puts its build output.
     *(
         spec
-        for name in ("node_modules", "dist", "build", ".next", "target")
+        for name in BUILD_DIRS
         for spec in (f":(exclude){name}/**", f":(exclude)**/{name}/**")
     ),
 )
@@ -260,7 +245,7 @@ class WorktreeManager:
         changed_files = tuple(
             path
             for path in self._parse_changed_files(status)
-            if not self._is_generated_artifact(path)
+            if not is_debris(path)
         )
         return WorktreeSnapshot(
             status=status.strip(),
@@ -497,24 +482,6 @@ class WorktreeManager:
                 files.append(path)
         return files
 
-    @staticmethod
-    def _is_generated_artifact(path: str) -> bool:
-        """Whether an untracked path is execution debris, never a deliverable."""
-        parsed = Path(path)
-        cache_dirs = {
-            "__pycache__",
-            ".pytest_cache",
-            ".mypy_cache",
-            ".ruff_cache",
-            ".tox",
-            ".nox",
-        }
-        return (
-            any(part in cache_dirs for part in parsed.parts)
-            or parsed.suffix in {".pyc", ".pyo"}
-            or parsed.name in {".coverage", ".DS_Store"}
-        )
-
     def _discard_untracked_generated_artifacts(
         self,
         worktree_path: str,
@@ -535,7 +502,7 @@ class WorktreeManager:
         root = Path(worktree_path)
         parents: set[Path] = set()
         for relative in self._parse_changed_files(status):
-            if relative in baseline_files or not self._is_generated_artifact(relative):
+            if relative in baseline_files or not is_debris(relative):
                 continue
             target = root / relative
             try:

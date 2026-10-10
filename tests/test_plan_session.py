@@ -209,7 +209,9 @@ def test_the_orchestrator_is_told_how_the_run_it_starts_behaves():
     """
     system = planning_system().lower()
 
-    assert "owns" in system and "declared" in system
+    assert "owns" in system and "list every path" in system
+    assert "never silently dropped" in system
+    assert "single task for cohesive work" in system
     assert "downstream" in system and "skipped" in system
     assert "test command" in system
     assert "only write inside its own worktree" in system

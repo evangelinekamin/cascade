@@ -550,12 +550,14 @@ def test_verification_churn_never_enters_a_task_diff(tmp_path):
     first = Path(manager.prepare("w1_t01").path)
     second = Path(manager.prepare("w1_t02").path)
 
+    from cascade.swarm.verification import check_candidate
     for worktree, name in ((first, "first"), (second, "second")):
-        (worktree / "package-lock.json").write_text(
-            '{"lockfileVersion": 1, "by": "%s"}\n' % name
-        )
-        (worktree / "dist").mkdir()
-        (worktree / "dist" / "bundle.js").write_text(f"// built by {name}\n")
+        def checks():
+            (worktree / "package-lock.json").write_text('{"by": "%s"}\n' % name)
+            (worktree / "dist").mkdir()
+            (worktree / "dist" / "bundle.js").write_text("built")
+            return "tests passed", 0
+        assert check_candidate(str(worktree), checks)[1] == 0
     (first / "scripts").mkdir()
     (first / "scripts" / "parse.mjs").write_text("// first\n")
     (second / "core").mkdir()

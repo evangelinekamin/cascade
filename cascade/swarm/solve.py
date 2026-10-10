@@ -412,15 +412,15 @@ def _run_tests_in(
     cancel_token: Optional[CancellationToken] = None,
 ) -> "tuple[str, int]":
     """Run *cmd* inside *cwd*; return (combined output, returncode)."""
-    try:
-        output, returncode, timed_out = run_cancellable_shell(
-            cmd, cwd, timeout, cancel_token,
-        )
+    from .verification import check_candidate
+
+    def run():
+        output, returncode, timed_out = run_cancellable_shell(cmd, cwd, timeout, cancel_token)
         if timed_out:
             return f"[tests timed out after {timeout}s]", -1
         return output.strip(), returncode
-    except RunCancelled:
-        raise
+
+    return check_candidate(cwd, run)
 
 
 # Signatures that mean the verify command never actually ran -- an environment
@@ -852,7 +852,7 @@ def _snapshot_worktree(path: str) -> Optional[str]:
     try:
         if _git_in(path, ["add", "-N", "."]).returncode != 0:
             return None
-        diff = _git_in(path, ["diff", "HEAD"])
+        diff = _git_in(path, ["diff", "--binary", "HEAD"])
     except Exception:
         return None
     return diff.stdout if diff.returncode == 0 else None

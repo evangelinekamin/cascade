@@ -673,36 +673,9 @@ def run_cascade(
                     elif result.passed:
                         whole = manager.diff_patch(result.worktree_path)
                         integrated = manager.apply_patch(integration_path, whole)
-                        if not integrated and result.task.owns:
-                            # The conflict is usually not over the task's work. Running
-                            # the tests regenerates lockfiles and build outputs, and
-                            # those land in the diff of every task that ran them --
-                            # so the second task to integrate collides on a file no
-                            # task ever claimed, and its entire contribution is
-                            # thrown away. Ownership already says which files are
-                            # this task's; retry with just those.
-                            owned = manager.diff_patch(
-                                result.worktree_path, only=result.task.owns,
-                            )
-                            if owned.strip() and owned != whole:
-                                integrated = manager.apply_patch(integration_path, owned)
-                                if integrated:
-                                    # Landing a subset silently is the worst outcome
-                                    # available here: the run reports the task green
-                                    # while work it actually did is missing, and the
-                                    # first sign is something downstream failing for
-                                    # no visible reason. Name the dropped paths.
-                                    dropped = _dropped_paths(whole, owned)
-                                    landed_dropped = dropped
-                                    if dropped:
-                                        error = (
-                                            "landed only what it owns; not merged: "
-                                            + ", ".join(dropped[:6])
-                                            + (
-                                                f" (+{len(dropped) - 6} more)"
-                                                if len(dropped) > 6 else ""
-                                            )
-                                        )
+                        # A partial patch is not the verified candidate. Keep
+                        # the complete patch for recovery instead of silently
+                        # dropping source changes outside declared ownership.
                         if not integrated:
                             error = error or "integration conflict"
                         # What landed, as a first-class fact rather than an error
