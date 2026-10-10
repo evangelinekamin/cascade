@@ -175,7 +175,7 @@ COMMANDS: tuple[CommandDef, ...] = (
     CommandDef("image", "/image <path-or-url>", "Attach an image to send with your next message"),
     CommandDef("context", "/context [clear]", "Show or clear uploaded context"),
     CommandDef("status", "/status", "Show model, context, permissions, route, and last run"),
-    CommandDef("doctor", "/doctor [refresh]", "Check local CLI and provider capabilities"),
+    CommandDef("doctor", "/doctor [refresh]", "Check provider CLIs and that each credential works"),
     CommandDef("login", "/login [provider]", "Sync provider auth from installed CLIs"),
     CommandDef("config", "/config reload", "Reload config from disk"),
     CommandDef("clear", "/clear [screen]", "Start a fresh conversation, or wipe only the display"),
@@ -1998,11 +1998,12 @@ class CommandHandler:
             return
         from .capabilities import format_doctor, run_doctor
 
-        report = run_doctor(
-            cli_app.config,
-            refresh=bool(args and args[0].lower() == "refresh"),
+        refresh = bool(args and args[0].lower() == "refresh")
+        # Credential checks go over the network: keep them off the UI thread.
+        self._run_in_worker(
+            lambda: format_doctor(run_doctor(cli_app.config, refresh=refresh)),
+            label="doctor",
         )
-        self._post_system(format_doctor(report))
 
     def _cmd_login(self, args: list[str]) -> None:
         """Sync provider credentials from installed CLI tools."""

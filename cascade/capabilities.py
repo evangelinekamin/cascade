@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
+from .credentials import CredentialCheck, check_credentials
+
 
 @dataclass(frozen=True)
 class CliCapability:
@@ -34,10 +36,16 @@ class DoctorReport:
     configured_providers: tuple[str, ...]
     permission_posture: str
     cache_hit: bool = False
+    credentials: tuple[CredentialCheck, ...] = ()
 
     @property
     def ok(self) -> bool:
-        return self.python_ok and self.git.available and bool(self.configured_providers)
+        return (
+            self.python_ok
+            and self.git.available
+            and bool(self.configured_providers)
+            and not any(check.failing for check in self.credentials)
+        )
 
     def to_dict(self) -> dict:
         payload = asdict(self)
@@ -163,8 +171,13 @@ def run_doctor(
     cache_path: str | Path | None = None,
     which: Callable[[str], Optional[str]] = shutil.which,
     runner: Callable[[tuple[str, ...], float], subprocess.CompletedProcess] = _default_runner,
+    credential_check: Callable[[object], tuple[CredentialCheck, ...]] = check_credentials,
 ) -> DoctorReport:
-    """Inspect the actual installed binaries, caching by binary fingerprint."""
+    """Inspect the actual installed binaries, caching by binary fingerprint.
+
+    Credentials are checked afresh every time: a cached "the key works" is
+    exactly the answer that hid a dead key for weeks.
+    """
     from .runtime import user_cache_path
 
     destination = Path(cache_path or user_cache_path("capabilities.json")).expanduser()
@@ -229,6 +242,16 @@ def run_doctor(
             posture = str(config.get_permissions_config().get("posture") or "auto")
         except Exception:
             posture = "unknown"
+    credentials: tuple[CredentialCheck, ...] = ()
+    if config is not None:
+        try:
+            credentials = credential_check(config)
+        except Exception as exc:
+            # Doctor is what gets run when things are broken, so a failure here
+            # must not take the rest of the report down. The type alone is
+            # shown: an exception's text is not trusted to be free of keys.
+            failed = f"check failed ({type(exc).__name__})"
+            credentials = (CredentialCheck("credentials", "unverified", detail=failed),)
     return DoctorReport(
         generated_at=datetime.now(timezone.utc).isoformat(),
         python=sys.version.split()[0],
@@ -238,6 +261,7 @@ def run_doctor(
         configured_providers=configured,
         permission_posture=posture,
         cache_hit=cache_hit,
+        credentials=credentials,
     )
 
 
@@ -260,4 +284,11 @@ def format_doctor(report: DoctorReport) -> str:
             lines.append("  unavailable flags: " + ", ".join(item.missing_features))
     if report.cache_hit:
         lines.append("Capability probe: cached (use --refresh after upgrading a CLI)")
+    if report.credentials:
+        lines.append("Credentials:")
+    for check in report.credentials:
+        name = f"{check.provider} ({check.source})" if check.source else check.provider
+        lines.append(f"  {name}: {check.state}" + (f", {check.detail}" if check.detail else ""))
+        if check.failing and check.lanes:
+            lines.append("    needed by: " + ", ".join(check.lanes))
     return "\n".join(lines)

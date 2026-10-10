@@ -990,7 +990,7 @@ def run_prompt(prompt, provider, mode, as_json):
 @click.option("--json", "as_json", is_flag=True, help="Emit machine-readable diagnostics.")
 @click.option("--refresh", is_flag=True, help="Re-probe CLIs instead of using the cache.")
 def doctor(as_json, refresh):
-    """Check provider CLIs, auth configuration, Git, and permission capabilities."""
+    """Check provider CLIs, live credentials, Git, and permission capabilities."""
     from .capabilities import format_doctor, run_doctor
 
     app = get_app()
