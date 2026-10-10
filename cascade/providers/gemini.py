@@ -205,6 +205,11 @@ class GeminiProvider(BaseProvider):
             contents.append({"role": "user", "parts": [{"text": system}]})
             contents.append({"role": "model", "parts": [{"text": "Understood."}]})
         for msg in messages:
+            wire = msg.get("wire_turn") or {}
+            if wire.get("format") == "gemini" and wire.get("model") == self.config.model:
+                from copy import deepcopy
+                contents.extend(deepcopy(wire["messages"]))
+                continue
             gemini_role = "model" if msg["role"] == "assistant" else "user"
             contents.append({"role": gemini_role, "parts": parts_for_gemini(msg)})
         return contents
@@ -382,6 +387,8 @@ class GeminiProvider(BaseProvider):
             function_declarations.append(decl)
 
         contents = self._messages_to_contents(messages, system)
+        turn_start = len(contents)
+        self.record_wire_turn([])
 
         tool_log = []
         headers, params = self._auth_params()
@@ -460,6 +467,7 @@ class GeminiProvider(BaseProvider):
                     function_calls.append(part["functionCall"])
 
             if not function_calls:
+                self.record_wire_turn(contents[turn_start:] + [{"role": "model", "parts": parts}], "gemini")
                 return "".join(text_parts), tool_log
 
             # Append the model response

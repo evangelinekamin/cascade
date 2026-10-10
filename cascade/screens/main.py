@@ -1473,6 +1473,9 @@ class MainScreen(Screen):
                     roles[ORCHESTRATOR].provider,
                 )
             live_run.checkpoint()
+            planning_wire = getattr(orchestrator, "last_wire_turn", {})
+            if not isinstance(planning_wire, dict):
+                planning_wire = {}
             # Planning rendered live -- narration and tool rows -- beneath the
             # answer slot that was mounted before any work. Whatever follows
             # must read after what the orchestrator read, not above it.
@@ -1547,6 +1550,7 @@ class MainScreen(Screen):
                     ESTIMATED if turn_estimated else REPORTED,
                     0,
                     tuple(live_run.participants),
+                    planning_wire,
                     terminal=True,
                 )
                 return
@@ -1657,6 +1661,8 @@ class MainScreen(Screen):
             # reading, which now renders live. Either way /resume replayed a
             # turn whose first half had silently gone missing.
             full_text = _joined(narration(plan_parts), plan_block, summary)
+            from ..conversation import close_wire_turn
+            planning_wire = close_wire_turn(planning_wire, _joined(plan_block, summary))
             if hasattr(cli_app, "record_turn"):
                 cli_app.record_turn(provider_name, prompt, full_text)
 
@@ -1753,6 +1759,7 @@ class MainScreen(Screen):
                 ESTIMATED if run_estimated else REPORTED,
                 0,
                 tuple(live_run.participants),
+                planning_wire,
                 terminal=True,
             )
         except RunCancelled as exc:
@@ -2089,6 +2096,8 @@ class MainScreen(Screen):
                 usage,
                 cost_source,
                 getattr(prov, "last_rounds", None) or 0,
+                (),
+                getattr(prov, "last_wire_turn", {}) or {},
                 terminal=True,
             )
 
@@ -2276,6 +2285,7 @@ class MainScreen(Screen):
                 provider_name, response_text, usage.prompt_total, usage.output,
                 tool_log, usage, bound(parts), turn_id,
                 getattr(prov, "last_rounds", None) or 0,
+                getattr(prov, "last_wire_turn", {}) or {},
                 terminal=True,
             )
 
@@ -2300,9 +2310,9 @@ class MainScreen(Screen):
             live_run.add_turns(getattr(prov, "last_rounds", None) or 0)
             live_run.add_cost(usage.cost or 0.0, REPORTED)
             live_run.finish(RunOutcome.CANCELLED, error=str(exc))
-            self._emit_for_run(
-                run, self._record_partial_turn,
-                provider_name, bound(parts), "cancelled", turn_id,
+            self.app.call_from_thread(
+                self._record_partial_turn, provider_name, bound(parts), "cancelled", turn_id,
+                getattr(prov, "last_wire_turn", {}) or {},
             )
         except Exception as e:
             usage = prov.last_usage or Usage()
@@ -2321,6 +2331,7 @@ class MainScreen(Screen):
             self._emit_for_run(
                 run, self._record_partial_turn,
                 provider_name, bound(parts), f"failed: {e}", turn_id,
+                getattr(prov, "last_wire_turn", {}) or {},
             )
             cli_app.hook_runner.emit(
                 HookEvent.ON_ERROR,
@@ -2768,6 +2779,7 @@ class MainScreen(Screen):
         parts: "tuple[dict, ...]" = (),
         turn_id: str = "",
         rounds: int = 0,
+        wire_turn: dict | None = None,
     ) -> None:
         """Called when tool-calling loop completes.
 
@@ -2858,6 +2870,8 @@ class MainScreen(Screen):
         # resumed session reads them back instead of reconstructing them from
         # whatever the lane happens to be configured with later.
         facts = {"model": billed_model, "cost_source": cost_source or ESTIMATED}
+        if wire_turn:
+            facts["wire_turn"] = wire_turn
         self.app.state.add_message(
             provider, to_context(parts) if parts else full_text, tokens=total,
             metadata=dict(facts),
@@ -2898,6 +2912,7 @@ class MainScreen(Screen):
     def _record_partial_turn(
         self, provider: str, parts: "tuple[dict, ...]", reason: str,
         turn_id: str = "",
+        wire_turn: dict | None = None,
     ) -> None:
         """Persist the work of a turn that ended without a final answer.
 
@@ -2905,19 +2920,22 @@ class MainScreen(Screen):
         on disk. Without this the turn vanishes from history entirely and the
         next resume contradicts the working tree.
         """
-        if not parts:
+        if not parts and not wire_turn:
             return
+        facts = {}
+        if isinstance(wire_turn, dict) and wire_turn:
+            facts = {"wire_turn": wire_turn, "model": wire_turn.get("model", "")}
         note = f"[turn {reason}]"
         prose = narration(parts)
         content = f"{prose}\n\n{note}" if prose else note
         try:
             self.app.state.add_message(
-                provider, f"{to_context(parts)}\n\n{note}".strip(),
+                provider, f"{to_context(parts)}\n\n{note}".strip(), metadata=facts,
             )
             if turn_id:
-                self.app.finish_turn(turn_id, content)
+                self.app.finish_turn(turn_id, content, metadata=facts)
             else:
-                self.app.record_message(provider, content, parts=list(parts))
+                self.app.record_message(provider, content, parts=list(parts), metadata=facts)
         except Exception:
             pass
 
@@ -2945,6 +2963,7 @@ class MainScreen(Screen):
         cost_source: str = ESTIMATED,
         rounds: int = 0,
         participants: "tuple[dict, ...]" = (),
+        wire_turn: dict | None = None,
     ) -> None:
         """Called when streaming is complete.
 
@@ -3014,6 +3033,9 @@ class MainScreen(Screen):
         total = input_tokens + output_tokens
         answering_model = self._effective_provider(provider)[1]
         facts = {"model": answering_model, "cost_source": cost_source}
+        if isinstance(wire_turn, dict) and wire_turn:
+            facts["wire_turn"] = wire_turn
+            facts["model"] = wire_turn.get("model", answering_model)
         self.app.state.add_message(
             provider, full_text, tokens=total, metadata=dict(facts),
         )

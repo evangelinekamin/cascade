@@ -2612,7 +2612,7 @@ class CommandHandler:
             stored = msg.get("metadata") or {}
             facts = {
                 key: stored[key]
-                for key in ("model", "cost_source")
+                for key in ("model", "cost_source", "wire_turn", "portable_context", "images")
                 if stored.get(key)
             }
             self.app.state.add_message(

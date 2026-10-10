@@ -976,6 +976,7 @@ def openai_ask_with_tools(
     extra_payload: Optional[dict] = None,
     check_cancelled: Optional[Callable[[], None]] = None,
     stream: bool = False,
+    on_conversation: Optional[Callable[[list[dict]], None]] = None,
 ) -> tuple[str, list[dict]]:
     """OpenAI-compatible tool calling loop.
 
@@ -1029,10 +1030,15 @@ def openai_ask_with_tools(
     api_messages = []
     if system:
         api_messages.append({"role": "system", "content": system})
-    api_messages.extend(
-        {"role": m["role"], "content": content_for_openai(m)}
-        for m in messages
-    )
+    for m in messages:
+        wire = m.get("wire_turn") or {}
+        if wire.get("model") == model and wire.get("format") == "openai":
+            api_messages.extend(json.loads(json.dumps(wire["messages"])))
+        else:
+            api_messages.append({"role": m["role"], "content": content_for_openai(m)})
+    turn_start = len(api_messages)
+    if on_conversation:
+        on_conversation([])
 
     tool_log = []
     content = ""
@@ -1397,6 +1403,8 @@ def openai_ask_with_tools(
                 # description was not applied, so it doesn't read as success.
                 note = "[no changes made -- described the edit but did not perform it]"
                 return ((content.rstrip() + "\n\n" + note) if content.strip() else note), tool_log
+            if on_conversation:
+                on_conversation(api_messages[turn_start:] + [message])
             return content, tool_log
 
         narration_streak = 0

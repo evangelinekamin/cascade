@@ -9,6 +9,7 @@ lossy LLM summarization with structured episode records that preserve
 key decisions, artifacts, and outcomes without burning model tokens.
 """
 
+import copy
 import re
 import time
 from typing import TYPE_CHECKING
@@ -232,7 +233,11 @@ def state_messages_to_provider(
                 user_msg["images"] = images
             result.append(user_msg)
         elif msg.role == target_provider:
-            result.append({"role": "assistant", "content": marker + msg.content})
+            projected = {"role": "assistant", "content": marker + msg.content}
+            wire = msg.metadata.get("wire_turn")
+            if wire:
+                projected["wire_turn"] = wire
+            result.append(projected)
         elif msg.role == "system":
             # ONLY orchestration session-events ("[Solve] <objective>", etc.) are
             # surfaced -- factual, provider-agnostic, and short. Other system
@@ -666,3 +671,37 @@ def compact_messages_with_episodes(
         if not msg.metadata.get("compacted")
     ]
     return compact_to_episodes(active_messages, keep_recent=keep_recent)
+
+
+def close_wire_turn(wire: dict, text: str) -> dict:
+    """A recorded native turn, closed by *text* as the model's final reply.
+
+    A same-model next turn replays the wire instead of the stored record, so a
+    report joined to the record after the turn -- a launched run's plan and
+    summary -- must join the wire too, or the model that launched the run never
+    sees what it did. The report merges into the final reply where it can,
+    which keeps user/assistant turns alternating for strict chat templates. A
+    format that cannot carry it is dropped, and the next turn falls back to
+    the stored record.
+    """
+    if not wire or not text:
+        return wire
+    form = wire.get("format")
+    if form not in ("openai", "responses", "gemini"):
+        return {}
+    closed = copy.deepcopy(wire)
+    messages = closed["messages"]
+    last = messages[-1] if messages else {}
+    if form == "responses":
+        messages.append({"type": "message", "role": "assistant",
+                         "content": [{"type": "output_text", "text": text}]})
+    elif form == "gemini" and last.get("role") == "model":
+        last.setdefault("parts", []).append({"text": text})
+    elif form == "gemini":
+        messages.append({"role": "model", "parts": [{"text": text}]})
+    elif (last.get("role") == "assistant" and isinstance(last.get("content"), str)
+          and not last.get("tool_calls")):
+        last["content"] = "\n\n".join(part for part in (last["content"], text) if part)
+    else:
+        messages.append({"role": "assistant", "content": text})
+    return closed

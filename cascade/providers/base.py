@@ -38,6 +38,7 @@ class Message(TypedDict, total=False):
     # `content` stays a plain string everywhere; images ride alongside it so the
     # ~10 sites that assume str content are untouched.
     images: list[dict]
+    wire_turn: dict  # same-model native assistant/tool exchange; never cross-provider
 
 
 @dataclass(frozen=True)
@@ -130,6 +131,7 @@ class BaseProvider(ABC):
 
     def __init__(self, config: ProviderConfig):
         self.config = config
+        self.last_wire_turn: dict = {}
         self.name = self.__class__.__name__
         # The operator-configured baseline, captured before any provider
         # derives metadata into the live config (OpenRouter re-snapshots this
@@ -165,6 +167,18 @@ class BaseProvider(ABC):
         self._emit_activity: bool = False
         self._workdir_override: Optional[str] = None
         self._cancellation = threading.local()
+
+    def record_wire_turn(self, messages: list[dict], format: str = "openai", *, model: str | None = None) -> None:
+        """Keep a detached native turn for same-model continuation and persistence."""
+        import json
+        # Never let a partial/failed turn reuse a previous turn's state.
+        self.last_wire_turn = {}
+        if not messages:
+            return
+        encoded = json.dumps(messages, ensure_ascii=False)
+        if len(encoded) <= 2_000_000:
+            self.last_wire_turn = {"model": model or self.config.model, "format": format,
+                                   "messages": json.loads(encoded)}
 
     @property
     def last_usage(self) -> Optional[Usage]:

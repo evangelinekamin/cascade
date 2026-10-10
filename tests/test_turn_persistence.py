@@ -377,8 +377,8 @@ def _drive_tool_worker(rounds, on_record, raise_after=None):
     app.record_turn_part = lambda mid, seq, part: on_record(
         "part", mid, seq=seq, part=part,
     )
-    app.finish_turn = lambda mid, content, token_count=0: on_record(
-        "finish", content, token_count=token_count,
+    app.finish_turn = lambda mid, content, token_count=0, metadata=None: on_record(
+        "finish", content, token_count=token_count, metadata=metadata,
     )
     app.state = MagicMock()
     object.__setattr__(screen, "_MainScreen__app_override", None)

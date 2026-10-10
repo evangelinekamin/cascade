@@ -309,6 +309,7 @@ class OpenAICompatibleProvider(BaseProvider):
                 on_usage=lambda usage: setattr(self, "_last_usage", usage),
                 on_round_usage=lambda usage: setattr(self, "_last_round_usage", usage),
                 on_rounds=lambda n: setattr(self, "_last_rounds", n),
+                on_conversation=self.record_wire_turn,
                 cache_probe=self._cache_probe,
                 hook_runner=self.hook_runner,
                 permissions=self.permission_engine,
