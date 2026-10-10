@@ -32,8 +32,7 @@ def write_private_json(path: Path, data: Any, indent: int | None = None) -> None
             os.fsync(out.fileno())
         os.replace(temporary, path)
     finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+        Path(temporary).unlink(missing_ok=True)
 
 
 class TokenStore:
