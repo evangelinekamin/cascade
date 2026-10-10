@@ -404,6 +404,10 @@ class ConfigManager:
             auth_mode=provider_data.get("auth_mode", "auto"),
             auth_file=provider_data.get("auth_file"),
             reasoning_effort=provider_data.get("reasoning_effort", "low"),
+            acp_command=provider_data.get("acp_command"),
+            acp_home=provider_data.get("acp_home"),
+            acp_timeout=provider_data.get("acp_timeout", 300.0),
+            acp_models=provider_data.get("acp_models"),
         )
 
     def _resolve_api_key(self, value: str) -> str:

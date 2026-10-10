@@ -1195,6 +1195,11 @@ class CommandHandler:
                 source=f"mode:{mode_name}" if mode_name else "",
             ),
         ]
+        active = getattr(cli_app, "providers", {}).get(provider_name) if cli_app else None
+        catalog = getattr(active, "last_acp_models", [])
+        if isinstance(catalog, list) and catalog:
+            lines.append("  Antigravity account models:")
+            lines.extend("    " + m["modelId"] for m in catalog if isinstance(m, dict) and m.get("modelId"))
         lines.append("  modes")
         for mode, binding in live_mode_bindings(cli_app).items():
             lines.append("  " + format_participant_line(
@@ -1230,6 +1235,13 @@ class CommandHandler:
             *FAST_MODELS.values(),
             *(binding["model"] for binding in live_mode_bindings(cli_app).values()),
         }
+        for prov in getattr(cli_app, "providers", {}).values() if cli_app else ():
+            model = getattr(getattr(prov, "config", None), "model", "")
+            if isinstance(model, str) and model:
+                known.add(model)
+            catalog = getattr(prov, "last_acp_models", [])
+            if isinstance(catalog, list):
+                known.update(m["modelId"] for m in catalog if isinstance(m, dict) and m.get("modelId"))
         return candidate in known
 
     def _set_active_model(self, cli_app, model: str) -> None:
@@ -2004,7 +2016,7 @@ class CommandHandler:
         detectors = {
             "gemini": (
                 detect_gemini,
-                "Run `gemini`, then use `/auth` and choose Login with Google.",
+                "Run `cascade-cli login gemini` to sign in through Antigravity ACP.",
             ),
             "claude": (detect_claude, "claude login"),
             "openai": (detect_codex, "Run `cascade-cli login openai` to sign in natively."),
@@ -2013,6 +2025,13 @@ class CommandHandler:
         if not args:
             lines = ["Auth status:"]
             for provider, (detect_fn, _hint) in detectors.items():
+                if provider == "gemini":
+                    config = cli_app.config.get_provider_config("gemini")
+                    if config and config.auth_mode == "antigravity-acp":
+                        from .providers._antigravity_acp import agent_home
+                        saved = (agent_home(config) / "antigravity-acp/acp_token.json").is_file()
+                        lines.append("  gemini: Antigravity ACP " + ("login saved" if saved else "sign-in required"))
+                        continue
                 cred = detect_fn()
                 if cred:
                     label = cred.source
@@ -2033,25 +2052,15 @@ class CommandHandler:
             self._post_system("Usage: /login <gemini|claude|openai>")
             return
 
+        if provider == "gemini":
+            self._post_system(
+                "Run `cascade-cli login gemini` in a terminal for Google Antigravity sign-in, "
+                "then `/config reload` here. Existing API-key configurations remain available."
+            )
+            return
         detect_fn, login_hint = detectors[provider]
         cred = detect_fn()
         if cred is None:
-            if provider == "gemini":
-                oauth_path = Path.home() / ".gemini" / "oauth_creds.json"
-                if oauth_path.is_file():
-                    try:
-                        data = json.loads(oauth_path.read_text(encoding="utf-8"))
-                        expiry_ms = data.get("expiry_date")
-                        if isinstance(expiry_ms, (int, float)):
-                            expiry_dt = datetime.datetime.fromtimestamp(expiry_ms / 1000.0)
-                            self._post_system(
-                                "No valid gemini CLI credentials found. "
-                                f"Detected expired token (expired {expiry_dt}). "
-                                f"{login_hint} Then retry /login gemini."
-                            )
-                            return
-                    except Exception:
-                        pass
             self._post_system(
                 f"No {provider} CLI credentials found. "
                 f"{login_hint} Then retry /login {provider}."

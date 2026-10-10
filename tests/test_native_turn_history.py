@@ -2,6 +2,7 @@
 import json
 
 import httpx
+import pytest
 
 from cascade.conversation import close_wire_turn, state_messages_to_provider
 from cascade.providers.base import ProviderConfig
@@ -49,6 +50,47 @@ def test_signature_and_tool_result_survive_second_turn_and_json_storage():
     assert all("wire_turn" not in m for m in state_messages_to_provider([
         ChatMessage(role="openrouter", content=reply, metadata={"wire_turn": stored}),
     ], "claude", policy="full"))
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tool_turn', [False, True, 'partial'])
+@pytest.mark.parametrize('wire_format', ['responses', 'antigravity-acp'])
+async def test_terminal_completion_persists_native_state_and_portable_evidence(tmp_path, monkeypatch, tool_turn, wire_format):
+    from cascade.app import CascadeTUI
+    from cascade.history import HistoryDB
+    monkeypatch.setattr('cascade.app.HistoryDB', lambda: HistoryDB(db_path=str(tmp_path / 'history.db')))
+    app = CascadeTUI(cli_app=None)
+    wire = {'format': 'responses', 'model': 'gpt-6-astra', 'messages': [
+        {'type': 'reasoning', 'encrypted_content': 'opaque-not-for-workers', 'summary': []},
+        {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'Verified contract: 42'},
+    ]}
+    if wire_format == 'antigravity-acp':
+        wire = {'format': wire_format, 'model': 'gemini-3.8-flash-low', 'session_id': 'session-1',
+                'messages': [{'type': 'tool', 'name': 'read', 'input': {}, 'output': 'Verified contract: 42'}]}
+    try:
+        async with app.run_test(size=(100, 35)) as pilot:
+            await pilot.pause()
+            screen = app.screen
+            if tool_turn == 'partial':
+                screen._record_partial_turn('openai', (), 'cancelled', wire_turn=wire)
+            elif tool_turn:
+                screen._on_tool_done('openai', 'Use the verified contract.', 10, 5, [], wire_turn=wire)
+            else:
+                screen._on_stream_done('openai', 'Use the verified contract.', 10, 5, wire_turn=wire)
+            stored = app.state.messages[-1]
+            assert stored.metadata['wire_turn'] == wire
+            assert 'Verified contract: 42' in stored.metadata['portable_context']
+            rows = app.db.get_session_messages(app.ensure_session()['id'])
+            metadata = rows[-1]['metadata']
+            if isinstance(metadata, str):
+                metadata = json.loads(metadata)
+            assert metadata['wire_turn'] == wire
+            carried = state_messages_to_provider(app.state.messages, 'openrouter', policy='full')
+            assert 'Verified contract: 42' in json.dumps(carried)
+            assert 'opaque-not-for-workers' not in json.dumps(carried)
+    finally:
+        app.db.close()
 
 
 def test_a_launched_runs_outcome_reaches_the_next_same_model_turn():

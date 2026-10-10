@@ -116,6 +116,10 @@ class ProviderConfig:
     auth_mode: str = "auto"
     auth_file: Optional[str] = None
     reasoning_effort: str = "low"
+    acp_command: Optional[list[str]] = None
+    acp_home: Optional[str] = None
+    acp_timeout: float = 300.0
+    acp_models: Optional[list[dict]] = None
 
     @property
     def effective_price_cliff(self) -> Optional[int]:

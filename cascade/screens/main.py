@@ -2875,6 +2875,9 @@ class MainScreen(Screen):
             if wire_turn.get("format") == "responses":
                 from ..providers._responses import portable_context
                 facts["portable_context"] = portable_context(wire_turn.get("messages", []))
+            elif wire_turn.get("format") == "antigravity-acp":
+                from ..providers._antigravity_acp import portable_context as acp_context
+                facts["portable_context"] = acp_context(wire_turn)
         self.app.state.add_message(
             provider, to_context(parts) if parts else full_text, tokens=total,
             metadata=dict(facts),
@@ -2931,6 +2934,9 @@ class MainScreen(Screen):
             facts = {"wire_turn": wire_turn, "model": wire_turn.get("model", "")}
             if wire_turn.get("format") == "responses":
                 facts["portable_context"] = portable_context(wire_turn.get("messages", []))
+            elif wire_turn.get("format") == "antigravity-acp":
+                from ..providers._antigravity_acp import portable_context as acp_context
+                facts["portable_context"] = acp_context(wire_turn)
         note = f"[turn {reason}]"
         prose = narration(parts)
         content = f"{prose}\n\n{note}" if prose else note
@@ -3044,6 +3050,9 @@ class MainScreen(Screen):
             if wire_turn.get("format") == "responses":
                 from ..providers._responses import portable_context
                 facts["portable_context"] = portable_context(wire_turn.get("messages", []))
+            elif wire_turn.get("format") == "antigravity-acp":
+                from ..providers._antigravity_acp import portable_context as acp_context
+                facts["portable_context"] = acp_context(wire_turn)
             facts["model"] = wire_turn.get("model", answering_model)
         self.app.state.add_message(
             provider, full_text, tokens=total, metadata=dict(facts),

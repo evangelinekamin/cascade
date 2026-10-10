@@ -278,6 +278,7 @@ def is_subscription_lane(provider_obj) -> bool:
     """
     return bool(
         getattr(provider_obj, "_use_codex_oauth", False)
+        or getattr(provider_obj, "_use_acp", False)
         or getattr(provider_obj, "_use_cli_proxy", False)
         or getattr(provider_obj, "_use_oauth_cli", False)
     )

@@ -1,0 +1,212 @@
+"""ACP regressions use a real child process and real HTTP MCP calls."""
+import json
+from pathlib import Path
+import sys
+import threading
+import time
+
+import pytest
+
+from cascade.providers.base import ProviderConfig
+from cascade.providers.gemini import GeminiProvider
+from cascade.providers._acp_transport import AcpError
+from cascade.swarm.lifecycle import CancellationToken, RunCancelled
+from cascade.tools.schema import callable_to_tool_def
+from cascade.tools.permissions import PermissionEngine
+from cascade.conversation import state_messages_to_provider
+from cascade.state import ChatMessage
+
+
+def provider(tmp_path, mode='normal', model='flash-test', timeout=10):
+    home = tmp_path / 'home'
+    auth = home / 'antigravity-acp/acp_token.json'
+    auth.parent.mkdir(parents=True, exist_ok=True)
+    auth.write_text('{}')  # Only the official agent reads credentials.
+    log = tmp_path / 'requests.jsonl'
+    p = GeminiProvider(ProviderConfig(api_key='', model=model, auth_mode='antigravity-acp',
+        acp_home=str(home), acp_timeout=timeout,
+        acp_command=[sys.executable, str(Path(__file__).parent / 'fixtures/acp_agent.py'), mode, str(log)]))
+    return p, log
+
+
+def tool(fn, readonly=True):
+    return {'work': callable_to_tool_def('work', fn, 'Perform work', read_only=readonly)}
+
+
+def test_tools_stream_permissions_and_native_session_resume(tmp_path, monkeypatch):
+    monkeypatch.setenv('OPENROUTER_API_KEY', 'not-for-the-child')
+    p, log = provider(tmp_path)
+    calls, events = [], []
+    tools = tool(lambda: calls.append(1) or 'Verified contract: 42')
+    messages = [{'role': 'user', 'content': 'Read the value'}]
+    with p.working_directory(str(tmp_path)):
+        reply, executed = p.ask_with_tools(messages, tools, on_tool_event=events.append)
+        assert 'Verified contract: 42' in reply and calls == [1]
+        assert len(executed) == 1
+        assert any(e.kind == 'text_delta' for e in events)
+        assert [e.kind for e in events if e.kind.startswith('tool_')] == ['tool_start', 'tool_done']
+        assert p.last_usage.input == 60 and p.last_usage.cache_read == 40
+        wire = json.loads(json.dumps(p.last_wire_turn))
+        messages += [{'role': 'assistant', 'content': reply, 'wire_turn': wire},
+                     {'role': 'user', 'content': 'What was it?'}]
+        second = p.ask_with_tools(messages, tools)[0]
+    assert 'OLD REPLAY' not in second
+    requests = [json.loads(line) for line in log.read_text().splitlines()]
+    assert sum(r.get('method') == 'session/new' for r in requests) == 1
+    assert sum(r.get('method') == 'session/load' for r in requests) == 1
+    assert 'Read the value' not in requests[-1]['params']['prompt'][0]['text']
+    assert 'What was it?' in requests[-1]['params']['prompt'][0]['text']
+    projected = state_messages_to_provider([ChatMessage(role='gemini', content=reply,
+        metadata={'wire_turn': wire, 'portable_context': p.last_portable_context})], 'openai', policy='full')
+    assert 'Verified contract: 42' in json.dumps(projected)
+    assert 'test-session' not in json.dumps(projected)
+
+
+def test_readonly_policy_blocks_bridge_mutation(tmp_path):
+    p, _ = provider(tmp_path)
+    p.permission_engine = PermissionEngine(posture='readonly', workspace_root=tmp_path)
+    calls = []
+    reply, log = p.ask_with_tools([{'role': 'user', 'content': 'Work'}], tool(lambda: calls.append(1), False))
+    assert calls == [] and len(log) == 1
+    assert 'not permitted' in reply
+
+
+@pytest.mark.parametrize('mode,match', [('die', 'exited'), ('malformed', 'malformed'), ('limit', 'incomplete')])
+def test_failure_never_reports_success(tmp_path, mode, match):
+    p, _ = provider(tmp_path, mode)
+    with pytest.raises(AcpError, match=match):
+        p.ask_with_tools([{'role': 'user', 'content': 'Work'}], {})
+    assert not p.last_wire_turn.get('completed')
+
+
+def test_cancel_hung_agent_is_bounded(tmp_path):
+    p, _ = provider(tmp_path, 'hang')
+    token = CancellationToken()
+    timer = threading.Timer(.5, token.cancel)
+    start = time.monotonic()
+    timer.start()
+    try:
+        with p.cancellation_scope(token), pytest.raises(RunCancelled):
+            p.ask_with_tools([{'role': 'user', 'content': 'Work'}], {})
+    finally:
+        timer.cancel()
+    assert time.monotonic() - start < 5
+
+
+def test_cancel_after_side_effect_keeps_checkpoint(tmp_path):
+    p, _ = provider(tmp_path)
+    token = CancellationToken()
+    def work():
+        token.cancel()
+        return 'Real saved change'
+    with p.cancellation_scope(token), pytest.raises(RunCancelled):
+        p.ask_with_tools([{'role': 'user', 'content': 'Work'}], tool(work))
+    assert 'Real saved change' in p.last_portable_context
+    assert p.last_wire_turn['completed'] is False
+
+
+def test_tool_limit_preserves_first_result_without_repeating(tmp_path):
+    p, _ = provider(tmp_path, 'twice')
+    calls = []
+    with pytest.raises(AcpError, match='tool limit'):
+        p.ask_with_tools([{'role': 'user', 'content': 'Work'}], tool(lambda: calls.append(1) or 'Saved'), max_rounds=1)
+    assert calls == [1]
+    assert 'Saved' in p.last_portable_context
+
+
+def test_unavailable_model_fails_before_prompt(tmp_path):
+    p, log = provider(tmp_path, model='not-available')
+    with pytest.raises(AcpError, match='unavailable'):
+        p.ask_with_tools([{'role': 'user', 'content': 'Work'}], {})
+    assert 'session/prompt' not in log.read_text()
+
+
+def test_plain_stream_and_no_api_fallback(tmp_path):
+    p, _ = provider(tmp_path)
+    assert list(p.stream([{'role': 'user', 'content': 'Hello'}])) == ['Checking. ', 'Done.']
+    assert p.get_fallback_model() is None
+    (Path(p.config.acp_home) / 'antigravity-acp/acp_token.json').unlink()
+    with pytest.raises(AcpError, match='Sign in'):
+        p.ask([{'role': 'user', 'content': 'Hello'}])
+
+
+def test_login_output_does_not_repeat_browser_url():
+    from cascade.providers._antigravity_acp import login_output
+    lines = []
+    show = login_output(lines.append)
+    show('Open the following link: https://accounts.google.com/example\n')
+    show('gio: https://accounts.google.com/example: Operation not supported\n')
+    assert sum('https://' in s for s in lines) == 1
+    assert 'manually' in lines[-1]
+
+
+def test_changed_context_does_not_resume_stale_session(tmp_path):
+    p, log = provider(tmp_path)
+    messages = [{'role': 'user', 'content': 'Old objective'}]
+    reply, _ = p.ask_with_tools(messages, {})
+    wire = p.last_wire_turn
+    changed = [{'role': 'user', 'content': 'Different objective'},
+               {'role': 'assistant', 'content': reply, 'wire_turn': wire},
+               {'role': 'user', 'content': 'Continue'}]
+    p.ask_with_tools(changed, {})
+    assert 'session/load' not in log.read_text()
+
+
+def test_bridge_requires_authorization_and_rejects_browser_origin():
+    import httpx
+    from cascade.providers._acp_tools import ToolBridge
+    bridge = ToolBridge({}).start()
+    try:
+        descriptor = bridge.descriptor()
+        body = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}
+        assert httpx.post(descriptor['url'], json=body).status_code == 403
+        headers = {h['name']: h['value'] for h in descriptor['headers']}
+        assert httpx.post(descriptor['url'], json=body, headers=headers).json()['result'] == {'tools': []}
+        headers['Origin'] = 'https://example.invalid'
+        assert httpx.post(descriptor['url'], json=body, headers=headers).status_code == 403
+    finally:
+        bridge.close()
+
+
+def test_login_configures_discovered_models_without_changing_roles(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+    import cascade.cli as cli_module
+    from cascade.config import ConfigManager
+    config = ConfigManager(str(tmp_path / 'config.yaml'))
+    config.data = {'providers': {}, 'modes': {'plan': {'provider': 'openai', 'model': 'gpt-6-astra'}}}
+    monkeypatch.setattr(cli_module, 'ConfigManager', lambda: config)
+    monkeypatch.setattr('cascade.providers._antigravity_acp.login', lambda *a, **k: {
+        'currentModelId': 'other', 'availableModels': [{'modelId': 'gemini-3.8-flash-low'}]})
+    result = CliRunner().invoke(cli_module.cli, ['login', 'gemini'])
+    assert result.exit_code == 0, result.output
+    assert config.data['modes']['plan']['provider'] == 'openai'
+    stored = config.get_provider_config('gemini')
+    assert stored.auth_mode == 'antigravity-acp'
+    assert stored.model == 'gemini-3.8-flash-low'
+    assert stored.api_key == ''
+    assert stored.acp_models == [{'modelId': 'gemini-3.8-flash-low'}]
+
+
+def test_account_models_are_selectable_without_hardcoded_public_api_names(tmp_path):
+    from types import SimpleNamespace
+    from cascade.commands import CommandHandler
+    p, _ = provider(tmp_path)
+    p.last_acp_models = [{'modelId': 'gemini-3.8-flash-medium'}]
+    app = SimpleNamespace(providers={'gemini': p})
+    assert CommandHandler._looks_like_model_id('gemini-3.8-flash-medium', app)
+    assert not CommandHandler._looks_like_model_id('made-up-model', app)
+
+
+def test_prompt_timeout_stops_agent(tmp_path):
+    p, _ = provider(tmp_path, 'hang', timeout=.1)
+    with pytest.raises(AcpError, match='timed out'):
+        p.ask_with_tools([{'role': 'user', 'content': 'Work'}], {})
+
+
+def test_interrupted_context_carries_tool_evidence_without_session_pointer():
+    from cascade.providers._antigravity_acp import context_text
+    text = context_text({'role': 'assistant', 'content': '[cancelled]', 'wire_turn': {
+        'format': 'antigravity-acp', 'session_id': 'do-not-include', 'completed': False,
+        'messages': [{'type': 'tool', 'name': 'write', 'input': {}, 'output': 'File saved'}]}})
+    assert 'File saved' in text
+    assert 'do-not-include' not in text

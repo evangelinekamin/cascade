@@ -325,10 +325,10 @@ class TestLoginCommand:
         mock_path.home.return_value.__truediv__ = lambda *a: MagicMock(is_file=lambda: False)
 
         handler._cmd_login(["gemini"])
-        assert "No gemini CLI credentials found." in posted[-1]
+        assert "cascade-cli login gemini" in posted[-1]
 
     @patch("cascade.auth.detect_gemini")
-    def test_login_syncs_and_verifies(self, mock_gemini):
+    def test_google_login_uses_antigravity_instead_of_importing_legacy_token(self, mock_gemini):
         handler, cli_app, posted = self._make_handler()
         mock_gemini.return_value = DetectedCredential(
             provider="gemini",
@@ -340,10 +340,6 @@ class TestLoginCommand:
 
         handler._cmd_login(["gemini"])
 
-        cli_app.config.apply_credential.assert_called_once_with(
-            "gemini", "ya29.new", overwrite=True,
-        )
-        cli_app.config.save.assert_called_once()
-        cli_app._init_providers.assert_called_once()
-        cli_app._build_prompt_pipeline.assert_called_once()
-        assert "synced and verified" in posted[-1]
+        cli_app.config.apply_credential.assert_not_called()
+        assert "cascade-cli login gemini" in posted[-1]
+        assert "/config reload" in posted[-1]

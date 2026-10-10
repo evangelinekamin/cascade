@@ -2,7 +2,8 @@
 
 Supports two auth paths:
 - Gemini API key (direct HTTP requests)
-- Gemini CLI OAuth token (``ya29.*``), proxied through ``gemini -p``
+- Google subscription through the official Antigravity ACP server
+- Legacy Gemini CLI OAuth (enterprise installations) through ``gemini -p``
 """
 
 from typing import Optional, Iterator, TYPE_CHECKING
@@ -129,7 +130,10 @@ class GeminiProvider(BaseProvider):
         self.client = httpx.Client(timeout=60.0)
         # OAuth tokens (from Gemini CLI) start with "ya29." and use Bearer auth
         # API keys use ?key= query param
-        self._use_bearer = config.api_key.startswith("ya29.")
+        self._use_acp = config.auth_mode == "antigravity-acp"
+        self.last_portable_context = ""
+        self.last_acp_models = list(config.acp_models or [])
+        self._use_bearer = config.api_key.startswith("ya29.") and not self._use_acp
         self._use_oauth_cli = self._use_bearer
         self._gemini_bin = shutil.which("gemini")
         self._use_cli_proxy = self._use_oauth_cli and bool(self._gemini_bin)
@@ -184,6 +188,8 @@ class GeminiProvider(BaseProvider):
 
     def get_fallback_model(self) -> Optional[str]:
         """Fall back from Gemini Pro to Flash on rate limits."""
+        if self._use_acp:
+            return None
         if "pro" in self.config.model:
             return self.config.model.replace("pro", "flash")
         return None
@@ -289,6 +295,9 @@ class GeminiProvider(BaseProvider):
         self._last_usage = None
         self._last_round_usage = None
         self.reset_activity_state()
+        if self._use_acp:
+            yield from self._stream_acp(messages, system)
+            return
         if self._use_cli_proxy:
             yield from self._filter_activity(self._stream_via_cli(messages, system))
             return
@@ -343,6 +352,55 @@ class GeminiProvider(BaseProvider):
         except httpx.RequestError as exc:
             raise RuntimeError(str(exc)) from exc
 
+    def _stream_acp(self, messages, system):
+        # The tool-enabled path runs directly on the caller thread. Plain stream
+        # callers need an iterator, so bridge only that path with a bounded queue.
+        import queue
+        import threading
+        from ..swarm.lifecycle import CancellationToken
+        from ._antigravity_acp import AntigravityTurn
+        output = queue.Queue(maxsize=128)
+        stopped = threading.Event()
+        token = self.cancellation_token() or CancellationToken()
+        cwd = self.get_working_directory()
+        def emit(item):
+            while not stopped.is_set():
+                try:
+                    output.put(item, timeout=.1)
+                    return
+                except queue.Full:
+                    pass
+        def worker():
+            try:
+                with self.cancellation_scope(token), self.working_directory(cwd):
+                    AntigravityTurn(self, messages, {}, system, 1,
+                        lambda e: emit(('text', e.text)) if e.kind == 'text_delta' else None).run()
+            except BaseException as exc:
+                emit(('error', exc))
+            finally:
+                emit(('done', None))
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        finished = False
+        try:
+            while True:
+                self.raise_if_cancelled()
+                try:
+                    kind, value = output.get(timeout=.1)
+                except queue.Empty:
+                    continue
+                if kind == 'done':
+                    finished = True
+                    return
+                if kind == 'error':
+                    raise value
+                yield value
+        finally:
+            stopped.set()
+            if not finished:
+                token.cancel()
+            thread.join(timeout=5)
+
     def ask_with_tools(
         self,
         messages: list[Message],
@@ -352,7 +410,11 @@ class GeminiProvider(BaseProvider):
         on_tool_event: ToolEventCallback = None,
         on_pending_message=None,  # accepted for parity; dispatch-on-completion.
     ) -> tuple[str, list[dict]]:
-        """Gemini-native tool calling using function_declarations."""
+        """Gemini-native tool calling or Antigravity's ACP agent with MCP tools."""
+        if self._use_acp:
+            from ._antigravity_acp import AntigravityTurn
+            self.reset_activity_state()
+            return AntigravityTurn(self, messages, tools, system, max_rounds, on_tool_event).run()
         if self._use_cli_proxy:
             return self.ask(messages, system), []
         self._last_usage = None
