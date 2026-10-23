@@ -128,8 +128,8 @@ class GeminiProvider(BaseProvider):
         super().__init__(config)
         self.base_url = config.base_url or "https://generativelanguage.googleapis.com/v1beta/models"
         self.client = httpx.Client(timeout=60.0)
-        # OAuth tokens (from Gemini CLI) start with "ya29." and use Bearer auth
-        # API keys use ?key= query param
+        # OAuth tokens (from Gemini CLI) start with "ya29." and use Bearer auth;
+        # API keys use the x-goog-api-key header (never ?key=, see _auth_params)
         self._use_acp = config.auth_mode == "antigravity-acp"
         self.last_portable_context = ""
         self.last_acp_models = list(config.acp_models or [])
@@ -195,12 +195,18 @@ class GeminiProvider(BaseProvider):
         return None
 
     def _auth_params(self) -> tuple[dict, dict]:
-        """Return (headers, params) for authentication."""
+        """Return (headers, params) for authentication.
+
+        The key always rides in a header. Google also accepts ``?key=``, but a
+        URL is part of every httpx error string, which Cascade shows on screen
+        and keeps in the transcript, the history db and the run ledger.
+        """
         headers = {"Content-Type": "application/json"}
         if self._use_bearer:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
-            return headers, {}
-        return headers, {"key": self.config.api_key}
+        else:
+            headers["x-goog-api-key"] = self.config.api_key
+        return headers, {}
 
     def _messages_to_contents(
         self, messages: list[Message], system: Optional[str] = None,
