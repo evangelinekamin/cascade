@@ -205,3 +205,19 @@ def test_exit_codes_are_read_from_what_the_real_executor_returns():
     assert assign_mod._exit_code(output) == "exit 3"
     refused = ConcurrentToolExecutor(tools).execute("missing_tool", {})
     assert assign_mod._exit_code(refused).startswith("refused")
+
+
+def test_a_helper_runs_on_a_bounded_round_budget(repo):
+    """One step, not a session: running out triggers the loop's tools-withheld
+    wrap-up, so a looping helper still ends with a report."""
+    seen = {}
+
+    class _Budgeted(_Helper):
+        def ask_with_tools(self, messages, tools, system=None, max_rounds=0, **kwargs):
+            seen["max_rounds"] = max_rounds
+            return super().ask_with_tools(messages, tools, system=system, **kwargs)
+
+    _run(_Budgeted())
+
+    assert seen["max_rounds"] == assign_mod.HELPER_MAX_ROUNDS
+    assert 30 < assign_mod.HELPER_MAX_ROUNDS <= 80

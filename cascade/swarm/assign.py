@@ -32,11 +32,16 @@ from typing import Callable, Optional
 
 from ..history.checkpoint import changed_between, snapshot
 from ..prompts.contract import BRIEF_GUIDE, IN_PROJECT, worker_contract
-from ..providers.base import CHAT_TOOL_MAX_ROUNDS
 from ..runtime import python_invocation_hint
 from ..tools.schema import ToolDef, callable_to_tool_def
 from .delegate import _is_cli_proxy
 from .lifecycle import RunCancelled
+
+# One step, not a session. The longest real step in the 2026-10-22 trials took
+# 31 rounds; a helper that degenerated into a loop ran on toward the chat
+# agent's 400. Running out triggers the tool loop's tools-withheld wrap-up, so
+# a helper stopped here still ends with its report.
+HELPER_MAX_ROUNDS = 60
 
 # Planner-only tools. A helper that could delegate or assign would nest a
 # second layer of agents nobody briefed; the todo list is the planner's plan.
@@ -205,7 +210,7 @@ def build_assign_tool(app, *, lane: Optional[Callable[[], object]] = None) -> To
                     [{"role": "user", "content": brief}],
                     tools,
                     system=helper_system(helper.config.model, set(tools)),
-                    max_rounds=CHAT_TOOL_MAX_ROUNDS,
+                    max_rounds=HELPER_MAX_ROUNDS,
                 )
         except RunCancelled:
             raise
