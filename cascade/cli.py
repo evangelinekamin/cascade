@@ -67,6 +67,11 @@ class CascadeCore:
         # match how the rest of cli.py defers the swarm import chain.
         from .swarm.delegate import build_delegate_tool
         self.tool_registry["delegate"] = build_delegate_tool(self)
+        # The write-capable sibling: an approved plan step handed to a helper on
+        # the build lane, working in this folder behind the same permission
+        # engine, so the planner's context keeps the overview, not the detail.
+        from .swarm.assign import build_assign_tool
+        self.tool_registry["assign"] = build_assign_tool(self)
         # Single-turn task list the chat agent keeps for multi-step work. Lives
         # here (not on the TUI's CascadeState) because the tool handler is built
         # in this registry and can only close over CascadeCore, and the system

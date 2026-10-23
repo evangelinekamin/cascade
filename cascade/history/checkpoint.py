@@ -177,6 +177,21 @@ def _diff_names(cwd: str, old: str, new: str, filters: str = "") -> list[str]:
     return [line for line in out.splitlines() if line]
 
 
+def snapshot(cwd: str) -> str:
+    """A commit of the worktree as it is now, untracked files included.
+
+    Unreferenced and never checked out: a way to ask later which files changed
+    in between, without touching the user's index, worktree or refs. "" when
+    *cwd* is not a git repository.
+    """
+    return _snapshot_commit(cwd) if is_repo(cwd) else ""
+
+
+def changed_between(cwd: str, old: str, new: str) -> list[str]:
+    """Files that differ between two snapshots; [] when either is missing."""
+    return _diff_names(cwd, old, new) if old and new else []
+
+
 def changed_since(cwd: str, checkpoint: Checkpoint) -> list[str]:
     """Files that differ between the snapshot and the tree right now.
 

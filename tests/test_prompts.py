@@ -114,6 +114,34 @@ class TestDefaultPrompt:
         assert "explicitly asks" in directive
         assert "then execute" not in directive
 
+    def test_plan_mode_hands_off_approved_steps_and_checks_them(self):
+        """The loop: a request is not approval, one yes covers the whole plan,
+        approved steps go to `assign`, and each is checked before the next."""
+        from cascade.prompts.default import get_mode_directive
+
+        directive = get_mode_directive("plan")
+        assert "A request is not approval" in directive
+        assert "approves the whole" in directive
+        assert "`assign`" in directive
+        assert "before starting the next" in directive
+
+    def test_delegation_policy_runs_both_ways(self):
+        """Told only to delegate, an agent hands off lookups and its decisions."""
+        prompt = build_default_prompt()
+        assert "`assign`" in prompt and "`delegate`" in prompt
+        assert "never hand off a decision" in prompt
+        assert "Do small things yourself" in prompt
+
+    def test_instruction_precedence_is_stated(self):
+        prompt = build_default_prompt()
+        assert "the user's messages, then the project's own" in prompt
+
+    def test_build_mode_implements_rather_than_assigning(self):
+        from cascade.prompts.default import get_mode_directive
+
+        assert "Make the" in get_mode_directive("build")
+        assert "`assign` is for a planner" in get_mode_directive("build")
+
 
 class TestPromptLayer:
     """Tests for the frozen PromptLayer dataclass."""
