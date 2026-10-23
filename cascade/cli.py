@@ -24,6 +24,7 @@ from .providers.base import CHAT_TOOL_MAX_ROUNDS
 from .providers.registry import discover_providers, get_registry
 from .providers.response import ProviderResponse
 from .providers.usage import Usage
+from .runtime import secure_state_roots
 from .tools import build_tool_registry
 from .ui import render_header, render_response, render_comparison
 from .ui.output import render_error, stream_response
@@ -842,7 +843,7 @@ def cli():
 
     Ask questions, compare providers, chat interactively, analyze files.
     """
-    pass
+    secure_state_roots()
 
 
 @cli.command(name="login")

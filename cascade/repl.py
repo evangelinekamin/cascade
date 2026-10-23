@@ -6,6 +6,7 @@ import uuid
 
 from .cli import CascadeCore
 from .history import HistoryDB
+from .runtime import secure_state_roots
 from .theme import PALETTE
 from .ui.output import console
 from .utils.time import formatted_time, get_timezone
@@ -335,6 +336,7 @@ def main():
     """
     import sys
 
+    secure_state_roots()
     if "--no-motion" in sys.argv[1:]:
         os.environ["CASCADE_NO_MOTION"] = "1"
         sys.argv.remove("--no-motion")

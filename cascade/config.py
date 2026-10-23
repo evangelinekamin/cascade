@@ -19,6 +19,17 @@ from .providers.base import ProviderConfig
 from .theme import MODE_CYCLE, MODES
 
 
+def _open_owner_only(path: Path):
+    """Open *path* for writing as a file only its owner can read (0600).
+
+    The config holds API keys. A file that already exists looser (a copy, an
+    older install) is tightened as well, so no save leaves keys readable.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, "w")
+
+
 _DEFAULT_MODE_CONFIG = {
     mode_name: {
         "provider": mode_cfg["provider"],
@@ -344,7 +355,7 @@ class ConfigManager:
             "mcp_servers": {},
         }
         
-        with open(self.config_path, "w") as f:
+        with _open_owner_only(self.config_path) as f:
             yaml.dump(default_config, f, default_flow_style=False)
 
     def apply_credential(self, provider_name: str, token: str, overwrite: bool = False) -> None:
@@ -834,5 +845,5 @@ class ConfigManager:
 
     def save(self) -> None:
         """Save configuration to file."""
-        with open(self.config_path, "w") as f:
+        with _open_owner_only(self.config_path) as f:
             yaml.dump(self.data, f, default_flow_style=False)

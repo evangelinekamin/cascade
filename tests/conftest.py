@@ -43,6 +43,22 @@ def _no_real_dotenv(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_state_roots(monkeypatch):
+    """Entry points never create or chmod the user's real state dirs in tests.
+
+    `cascade` and `cascade-cli` call secure_state_roots() before anything else,
+    so any test that invokes either would otherwise create ~/.config/cascade
+    and its siblings on the machine running the suite. Tests of the function
+    itself import it from cascade.runtime, which this leaves alone.
+    """
+    import cascade.cli as _cli
+    import cascade.repl as _repl
+
+    monkeypatch.setattr(_cli, "secure_state_roots", lambda: None)
+    monkeypatch.setattr(_repl, "secure_state_roots", lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def _isolated_worktree_cache(tmp_path_factory, monkeypatch):
     """Keep test worktrees out of the user's real cache.
 

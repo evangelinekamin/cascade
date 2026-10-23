@@ -23,6 +23,41 @@ def user_cache_path(*parts: str) -> Path:
     return cache_home / "cascade" / Path(*parts)
 
 
+def state_roots() -> tuple[Path, ...]:
+    """Cascade's per-user state roots: config, cache and data, in that order."""
+    home = Path.home()
+    return (
+        home / ".config" / "cascade",
+        user_cache_path(),
+        home / ".local" / "share" / "cascade",
+    )
+
+
+def ensure_private_dir(path: Path) -> Path:
+    """Create *path* readable only by its owner, tightening it if it is looser.
+
+    Only *path* itself is made 0700. Missing parents get the default mode, as
+    with ``mkdir -p``: they are the user's directories, not Cascade's.
+    """
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.stat().st_mode & 0o077:
+        path.chmod(0o700)
+    return path
+
+
+def secure_state_roots() -> None:
+    """Make Cascade's state roots owner-only, creating any that are missing.
+
+    Everything Cascade keeps per user lives under one of these roots:
+    conversations, the config and its API keys, command output, fetched pages,
+    run logs, worktrees. A 0700 root keeps all of it private whatever mode each
+    file beneath it is written with, including the files sqlite and git create
+    themselves, so each entry point calls this before anything writes.
+    """
+    for root in state_roots():
+        ensure_private_dir(root)
+
+
 def portable_python_command(command: str) -> str:
     """Use Cascade's interpreter when a command assumes a missing ``python`` alias."""
     if not command or shutil.which("python") is not None:
