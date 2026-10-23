@@ -990,14 +990,6 @@ def run_cascade(
             pass
 
 
-def _dropped_paths(whole: str, owned: str) -> list[str]:
-    """Paths in the full diff that the ownership-narrowed one left behind."""
-    from .worktree import WorktreeManager
-
-    kept = set(WorktreeManager._patched_paths(owned))
-    return [p for p in WorktreeManager._patched_paths(whole) if p not in kept]
-
-
 def _unlanded_summary(unlanded: list, stranded: int) -> str:
     """Why a run whose tests passed still did not succeed.
 

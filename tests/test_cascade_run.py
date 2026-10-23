@@ -710,21 +710,6 @@ def test_a_worker_clone_keeps_the_permission_gate():
     assert clone.hook_runner == "hooks"
 
 
-def test_landing_only_owned_files_names_what_was_dropped():
-    """Silently landing a subset is the worst outcome available.
-
-    The run reports the task green while work it did is missing, and the first
-    symptom is something downstream failing for no visible reason.
-    """
-    from cascade.swarm.cascade_run import _dropped_paths
-
-    whole = "+++ b/core/a.ts\n+++ b/package.json\n+++ b/docs/x.md\n"
-    owned = "+++ b/core/a.ts\n"
-
-    assert _dropped_paths(whole, owned) == ["package.json", "docs/x.md"]
-    assert _dropped_paths(whole, whole) == []
-
-
 def test_a_setup_failure_inside_a_repo_is_not_diagnosed_as_a_missing_repo(
     repo, harness, monkeypatch
 ):
