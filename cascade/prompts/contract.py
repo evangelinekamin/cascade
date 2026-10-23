@@ -6,8 +6,9 @@ only its final message is read. The worker contract says how to work from a
 brief, when to stop, and the exact report to end with. The brief guide tells
 the delegating agent what a brief must carry for that to work.
 
-Calibrated on the coding-CLI survey and the research notes behind the
-2026-10 prompt rewrite: verbose about decisions, scope and the done criteria;
+Calibrated on a survey of seven coding CLIs and the published research on
+agent handoffs (2026-10; the notes live outside the repo because they quote
+proprietary source): verbose about decisions, scope and the done criteria;
 terse about procedure; pointers to files rather than pasted contents; a first
 class "blocked" exit; calm wording with a reason on each rule, because frontier
 models over-follow emphasis and small models drop rules as their count grows.
