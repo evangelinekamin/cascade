@@ -127,14 +127,27 @@ def _landed_line(task, facts: dict) -> str:
     dropped = facts.get("dropped") or []
     if dropped:
         detail += f" (partial land -- dropped {', '.join(dropped)})"
-    return f"  {task.description}{detail}"
+    return f"  {task.description}{detail}{_report_block(task)}"
 
 
 def _dropped_line(task) -> str:
     """One task that did not land: description, whether it failed or was skipped."""
     verb = "failed" if task.status is TaskStatus.FAILED else "skipped"
     reason = task.reason or "no reason recorded"
-    return f"  {task.description} -- {verb}: {reason}"
+    return f"  {task.description} -- {verb}: {reason}{_report_block(task)}"
+
+
+def _report_block(task) -> str:
+    """The worker's own report, indented under its task line, or nothing.
+
+    The harness can say whether the tests passed; only the worker can say what
+    it stubbed, skipped or assumed, so the orchestrator reads both.
+    """
+    report = (getattr(task, "report", "") or "").strip()
+    if not report:
+        return ""
+    body = "\n".join(f"      {line}" for line in report.splitlines())
+    return f"\n    Worker's report:\n{body}"
 
 
 def build_read_run_log_tool() -> ToolDef:

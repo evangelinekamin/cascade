@@ -74,6 +74,7 @@ class TaskOutcome:
     worktree_path: str = ""
     seconds: float = 0.0
     error: str = ""
+    report: str = ""
 
 
 @dataclass
@@ -105,6 +106,25 @@ class CascadeResult:
     objective_complete: Optional[bool] = None
     verification_passed: bool = False
     _clock: Callable[[], float] = field(default=None, repr=False, compare=False)
+
+
+# A worker's final reply is its report: what it changed, what it ran, what it
+# left undone. Capped so one runaway reply cannot crowd the planner's digest.
+_REPORT_CAP = 2000
+
+
+def _worker_report(result) -> str:
+    """The final attempt's reply, stripped and capped, or "" when there is none."""
+    attempts = getattr(result, "attempts", None) or ()
+    if not attempts:
+        return ""
+    text = (attempts[-1].agent_response or "").strip()
+    if len(text) <= _REPORT_CAP:
+        return text
+    return (
+        f"{text[:_REPORT_CAP]}\n"
+        f"[report truncated: first {_REPORT_CAP} of {len(text)} chars]"
+    )
 
 
 def _noop(_event: RunEvent) -> None:
@@ -654,6 +674,7 @@ def run_cascade(
                             task=task, passed=passed, models_used=tuple(seen_models),
                             changed_files=changed, worktree_path=path,
                             seconds=max(0.0, now() - task_started), error=error,
+                            report=_worker_report(result),
                         )
                     except RunCancelled:
                         raise
@@ -708,13 +729,14 @@ def run_cascade(
                         task=result.task, passed=result.passed, integrated=integrated,
                         models_used=result.models_used, changed_files=result.changed_files,
                         worktree_path=result.worktree_path, seconds=result.seconds,
-                        error=error,
+                        error=error, report=result.report,
                     ))
 
                     if integrated:
                         emit(TaskFinished(
                             task_id=result.task.id, seconds=result.seconds,
                             diffstat=f"{len(result.changed_files)} file(s)",
+                            report=result.report,
                         ))
                         status = TaskStatus.INTEGRATED
                     else:
@@ -722,6 +744,7 @@ def run_cascade(
                         emit(TaskFailed(
                             task_id=result.task.id,
                             reason=error or "did not pass verification",
+                            report=result.report,
                         ))
                         status = TaskStatus.FAILED
                         for stranded in plan.dependents_of(result.task.id):

@@ -93,18 +93,26 @@ class TaskAction(RunEvent):
 
 @dataclass(frozen=True)
 class TaskFinished(RunEvent):
+    """A task that landed. ``report`` is the worker's own final account."""
+
     task_id: str
     seconds: float = 0.0
     diffstat: str = ""
+    report: str = ""
 
 
 @dataclass(frozen=True)
 class TaskFailed(RunEvent):
-    """A structured failure. ``reason`` is required; a bare 'failed' is not one."""
+    """A structured failure. ``reason`` is required; a bare 'failed' is not one.
+
+    ``reason`` is the harness's verdict; ``report`` is what the worker itself
+    said it did, which is often the only explanation of a block.
+    """
 
     task_id: str
     reason: str
     failing_tests: tuple[str, ...] = ()
+    report: str = ""
 
 
 @dataclass(frozen=True)
@@ -165,6 +173,7 @@ class TaskView:
     seconds: float = 0.0
     reason: str = ""
     retries: int = 0
+    report: str = ""
 
     @property
     def glyph(self) -> str:
@@ -245,9 +254,16 @@ def fold(events: "list[RunEvent] | tuple[RunEvent, ...]") -> RunView:
                 status=TaskStatus.SUCCEEDED,
                 seconds=event.seconds,
                 action="",
+                report=event.report,
             )
         elif isinstance(event, TaskFailed):
-            edit(event.task_id, status=TaskStatus.FAILED, reason=event.reason, action="")
+            edit(
+                event.task_id,
+                status=TaskStatus.FAILED,
+                reason=event.reason,
+                action="",
+                report=event.report,
+            )
         elif isinstance(event, TaskSkipped):
             edit(event.task_id, status=TaskStatus.SKIPPED, reason=event.reason)
         elif isinstance(event, TaskEscalated):
