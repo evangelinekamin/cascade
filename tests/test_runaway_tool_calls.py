@@ -20,6 +20,7 @@ from cascade.providers._openai_tools import (
     _RUNAWAY_STREAM_CALLS,
     _dropped_calls_summary,
     _trim_tool_calls,
+    _MAX_NEAR_REPEATS,
     openai_ask_with_tools,
 )
 from cascade.tools.schema import callable_to_tool_def
@@ -111,6 +112,29 @@ def test_unparseable_arguments_compare_as_written():
 def test_the_same_arguments_to_another_tool_are_another_call():
     calls = [_tool_call("read_file", {"path": "a.py"}, "r"),
              _tool_call("write_file", {"path": "a.py"}, "w")]
+    assert _trim_tool_calls(calls) == (calls, 0, 0)
+
+
+def test_shell_commands_that_differ_only_in_numbers_are_near_repeats():
+    """2026-10-22 live trial: a MiMo helper sent 32 calls per response for 100
+    rounds, `grep -rn "def emit" -A 2803 runner.py` with the number counting up.
+    Each was distinct, so neither the dedupe nor the doom guard saw it."""
+    calls = [_tool_call("run_command", {"command": f'grep -rn "def emit" -A {2800 + i} r.py'}, f"g{i}")
+             for i in range(10)]
+    kept, repeats, excess = _trim_tool_calls(calls)
+    assert kept == calls[:_MAX_NEAR_REPEATS]
+    assert (repeats, excess) == (10 - _MAX_NEAR_REPEATS, 0)
+
+
+def test_numbered_files_are_still_distinct_reads():
+    """Reading test_01.py .. test_09.py at once is ordinary work, not a loop."""
+    calls = [_tool_call("read_file", {"path": f"tests/test_0{i}.py"}, f"r{i}") for i in range(9)]
+    assert _trim_tool_calls(calls) == (calls, 0, 0)
+
+
+def test_distinct_shell_commands_are_untouched():
+    calls = [_tool_call("run_command", {"command": c}, c)
+             for c in ("pytest -q", "ruff check .", "git status", "git diff --stat")]
     assert _trim_tool_calls(calls) == (calls, 0, 0)
 
 

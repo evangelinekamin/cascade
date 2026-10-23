@@ -76,6 +76,14 @@ _EDIT_RUN_STEER = (
 # not thousands.
 _MAX_CALLS_PER_RESPONSE = 32
 
+# Shell commands in one response that differ only in their numbers are a
+# degenerate loop, not a batch: a live MiMo helper sent `grep -rn "def emit"
+# -A 2803 runner.py` with the number counting up, 32 per response for 100
+# rounds, and every call was distinct. Shell only: reading numbered files
+# (test_01.py, test_02.py) in one response is ordinary work.
+_MAX_NEAR_REPEATS = 3
+_DIGITS = re.compile(r"\d+")
+
 # Streaming can stop paying for a runaway instead of trimming it afterwards:
 # nothing past the cap can ever run, so once a response has opened this many
 # calls the stream is abandoned, which lets the upstream stop generating. Four
@@ -457,12 +465,17 @@ def _trim_tool_calls(tool_calls: list[dict]) -> tuple[list[dict], int, int]:
     """
     kept: list[dict] = []
     seen: set[tuple[str, str]] = set()
+    shapes: dict[str, int] = {}
     repeats = excess = 0
     for call in tool_calls:
         signature = _call_signature(call)
-        if signature in seen:
+        shape = _DIGITS.sub("#", signature[1]) if signature[0] == "run_command" else ""
+        near_repeat = bool(shape) and shapes.get(shape, 0) >= _MAX_NEAR_REPEATS
+        if signature in seen or near_repeat:
             repeats += 1
         elif len(kept) < _MAX_CALLS_PER_RESPONSE:
+            if shape:
+                shapes[shape] = shapes.get(shape, 0) + 1
             kept.append(call)
         else:
             excess += 1
@@ -480,7 +493,8 @@ def _dropped_calls_summary(repeats: int, excess: int, stopped: bool) -> str:
     if repeats:
         clauses.append(
             f"{repeats:,} calls repeated an earlier call in the same response "
-            f"and were not re-run"
+            f"(or an earlier command with only its numbers changed) and were "
+            f"not re-run"
         )
     if excess:
         clauses.append(
