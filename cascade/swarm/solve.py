@@ -19,7 +19,7 @@ from typing import Callable, Optional
 from ..context.pricing import ESTIMATED, REPORTED, UNKNOWN, priced_cost
 from ..models import is_subscription_lane
 from ..prompts.contract import IN_WORKTREE, worker_contract
-from ..providers.errors import is_fatal_provider_error
+from ..providers.errors import is_fatal_provider_error, is_terminal_provider_error
 from ..providers.usage import Usage
 from ..runtime import portable_python_command, python_invocation_hint
 from .lifecycle import (
@@ -1072,8 +1072,12 @@ def run_verified_task(
                 if is_fatal_provider_error(exc):
                     # Retire the failing account, not an independently configured
                     # healthy fallback. Never retry a fatal error on this lane.
+                    # A terminal error (an exhausted absolute turn ceiling) is
+                    # excluded from the fallback as well: replaying the turn on
+                    # a different provider would replay the same overrun.
                     if (escalate and escalation_provider is not None
                             and agent is not escalation_provider
+                            and not is_terminal_provider_error(exc)
                             and state["iteration"] < max_iterations):
                         transport["error"] = (
                             f"{label} ({model}) is unavailable: {exc}. "

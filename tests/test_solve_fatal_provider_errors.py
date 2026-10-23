@@ -9,6 +9,9 @@ the budget on them only delays the answer and hides it behind "abandoned after
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
+from cascade.providers._acp_transport import AcpTurnCeilingError
 from cascade.swarm import solve as solve_mod
 from cascade.swarm.solve import run_verified_task
 
@@ -153,3 +156,67 @@ def test_a_fatal_death_mid_edit_rewinds_the_worktree(tmp_path, monkeypatch):
     assert result.passed is False
     assert (root / "keep.py").read_text() == "original\n"
     assert not (root / "half.py").exists()
+
+
+CEILING_MESSAGE = (
+    "ACP session/prompt ran past its 0.5-second ceiling; the agent was stopped"
+)
+
+
+def test_turn_ceiling_exhaustion_ends_after_one_attempt_with_the_diagnostic_intact(
+        monkeypatch):
+    calls: list[str] = []
+
+    def agent(provider, prompt, path, **kw):
+        calls.append(provider.config.model)
+        raise AcpTurnCeilingError(CEILING_MESSAGE)
+
+    _patch(monkeypatch, agent, [])
+    result, models, _providers, _tok, _cost = run_verified_task(
+        _prov(), "/tmp/wt", "task", "pytest",
+        bulk_model="claude-fable-5", frontier_model="frontier-x",
+        max_iterations=5, escalate_after=1, provider_label="claude",
+    )
+    assert result.passed is False
+    assert calls == ["claude-fable-5"]  # exactly one attempt: no retry, no escalation
+    assert models == ["claude-fable-5"]
+    assert result.iterations == 1
+    assert CEILING_MESSAGE in result.error
+    assert "claude" in result.error
+    assert "claude-fable-5" in result.error
+    assert "abandoned after" not in result.error
+
+
+@pytest.mark.parametrize("escalate", [True, False])
+def test_turn_ceiling_exhaustion_never_falls_back_to_a_configured_escalation_provider(
+        monkeypatch, escalate):
+    """A distinct configured provider is an independent recovery lane for every
+    other fatal error -- but not for an exhausted ceiling: it would replay the
+    exact overrun that stopped the turn."""
+    primary, recovery = _prov("cheap"), _prov("healthy")
+    calls = []
+    events = []
+
+    def agent(provider, prompt, path, **kwargs):
+        calls.append(provider)
+        raise AcpTurnCeilingError(CEILING_MESSAGE)
+
+    _patch(monkeypatch, agent, [])
+    result, models, providers, _tok, _cost = run_verified_task(
+        primary, "/tmp/wt", "task", "pytest", bulk_model="cheap",
+        frontier_model="unused", max_iterations=3, escalate_after=1,
+        escalation_provider=recovery, escalation_model="healthy",
+        provider_label="primary", escalation_label="recovery",
+        escalate=escalate,
+        on_progress=lambda phase, detail="": events.append((phase, detail)),
+    )
+    assert result.passed is False
+    assert calls == [primary]  # the healthy lane is never asked
+    assert models == ["cheap"]
+    assert providers == ["primary"]
+    assert result.iterations == 1
+    assert CEILING_MESSAGE in result.error
+    assert "abandoned after" not in result.error
+    assert any(phase == "aborted" for phase, _ in events)
+    assert not any(phase == "provider-unavailable" for phase, _ in events)
+    assert not any(phase == "provider-error" for phase, _ in events)

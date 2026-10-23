@@ -21,6 +21,14 @@ class AcpError(RuntimeError):
     pass
 
 
+class AcpTurnCeilingError(AcpError):
+    """The absolute turn ceiling was exhausted while the agent kept working.
+
+    Terminal for the turn: replaying it -- on this provider or any other --
+    would replay the same overrun. Raised only by the ceiling check below.
+    """
+
+
 class AcpRpcError(AcpError):
     def __init__(self, method, code):
         self.code = code
@@ -123,7 +131,7 @@ class AcpProcess:
             if self.overflow.is_set():
                 raise AcpError('ACP agent sent malformed or excessive output')
             if ceiling is not None and time.monotonic() - started >= ceiling:
-                raise AcpError(f'ACP {method} ran past its {ceiling:g}-second ceiling; the agent was stopped')
+                raise AcpTurnCeilingError(f'ACP {method} ran past its {ceiling:g}-second ceiling; the agent was stopped')
             if time.monotonic() >= deadline:
                 raise AcpError(f'ACP {method} timed out: no activity from the agent for {timeout:g} seconds; '
                                'the agent was stopped')

@@ -9,10 +9,12 @@ upstream message strings.
 
 import pytest
 
+from cascade.providers._acp_transport import AcpError, AcpTurnCeilingError
 from cascade.providers.errors import (
     ProviderErrorKind,
     classify_provider_error,
     is_fatal_provider_error,
+    is_terminal_provider_error,
 )
 
 FATAL_MESSAGES = [
@@ -106,3 +108,34 @@ def test_status_code_attributes_are_read_when_the_message_is_bare():
 
     assert classify_provider_error(ApiError(402)) is ProviderErrorKind.FATAL
     assert classify_provider_error(ApiError(503)) is ProviderErrorKind.TRANSIENT
+
+
+CEILING_MESSAGE = (
+    "ACP session/prompt ran past its 30-second ceiling; the agent was stopped"
+)
+INACTIVITY_MESSAGE = (
+    "ACP session/prompt timed out: no activity from the agent for 30 seconds; "
+    "the agent was stopped"
+)
+
+
+def test_an_exhausted_turn_ceiling_is_fatal_and_terminal():
+    """The turn spent its whole budget while actively working: no retry could differ."""
+    exc = AcpTurnCeilingError(CEILING_MESSAGE)
+    assert classify_provider_error(exc) is ProviderErrorKind.FATAL
+    assert is_fatal_provider_error(exc) is True
+    assert is_terminal_provider_error(exc) is True
+
+
+def test_an_ordinary_acp_inactivity_timeout_stays_transient_and_retryable():
+    """Silence is weather: the same turn can succeed once the agent answers."""
+    exc = AcpError(INACTIVITY_MESSAGE)
+    assert classify_provider_error(exc) is ProviderErrorKind.TRANSIENT
+    assert is_fatal_provider_error(exc) is False
+    assert is_terminal_provider_error(exc) is False
+
+
+def test_only_the_ceiling_is_terminal_so_other_fatal_errors_may_still_fall_back():
+    exc = RuntimeError("You've hit your session limit - resets 12:50am")
+    assert is_fatal_provider_error(exc) is True
+    assert is_terminal_provider_error(exc) is False

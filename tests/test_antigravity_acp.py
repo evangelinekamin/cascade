@@ -9,7 +9,7 @@ import pytest
 
 from cascade.providers.base import ProviderConfig
 from cascade.providers.gemini import GeminiProvider
-from cascade.providers._acp_transport import AcpError
+from cascade.providers._acp_transport import AcpError, AcpTurnCeilingError
 from cascade.swarm.lifecycle import CancellationToken, RunCancelled
 from cascade.tools.schema import callable_to_tool_def
 from cascade.tools.permissions import PermissionEngine
@@ -215,7 +215,7 @@ def test_a_turn_that_never_goes_quiet_still_has_a_ceiling(tmp_path, monkeypatch)
     from cascade.providers import _antigravity_acp
     monkeypatch.setattr(_antigravity_acp, 'TURN_CEILING', .5)
     p, _ = provider(tmp_path, 'slow', timeout=.4)
-    with pytest.raises(AcpError, match=r'ran past its 0\.5-second ceiling'):
+    with pytest.raises(AcpTurnCeilingError, match=r'ran past its 0\.5-second ceiling'):
         p.ask_with_tools([{'role': 'user', 'content': 'Work'}], {})
 
 
@@ -224,8 +224,9 @@ def test_silent_agent_times_out(tmp_path, mode):
     # Stderr is not activity: a wedged agent can keep logging.
     p, _ = provider(tmp_path, mode, timeout=.4)
     start = time.monotonic()
-    with pytest.raises(AcpError, match=r'no activity from the agent for 0\.4 seconds'):
+    with pytest.raises(AcpError, match=r'no activity from the agent for 0\.4 seconds') as caught:
         p.ask_with_tools([{'role': 'user', 'content': 'Work'}], {})
+    assert type(caught.value) is AcpError  # ordinary silence timeout, not the terminal ceiling
     assert time.monotonic() - start < 5
 
 

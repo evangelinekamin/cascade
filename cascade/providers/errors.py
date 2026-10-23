@@ -22,6 +22,7 @@ __all__ = [
     "ProviderErrorKind",
     "classify_provider_error",
     "is_fatal_provider_error",
+    "is_terminal_provider_error",
 ]
 
 
@@ -47,6 +48,16 @@ _FATAL_TYPE_NAMES = frozenset({
     "InsufficientCreditsError",
     "ContextLengthExceededError",
     "AcpSecurityError",
+    # Exhausting the absolute turn ceiling spent the turn's whole budget while
+    # actively working; no retry on any provider could make it succeed.
+    "AcpTurnCeilingError",
+})
+
+# Error classes whose turn may not be replayed at all -- not on the provider
+# that raised them and not on a different one. Matched by bare class name for
+# the same reason as the fatal table above.
+_TERMINAL_TYPE_NAMES = frozenset({
+    "AcpTurnCeilingError",
 })
 
 # HTTP statuses that describe the request itself, not the weather.
@@ -137,3 +148,18 @@ def classify_provider_error(exc: BaseException) -> ProviderErrorKind:
 def is_fatal_provider_error(exc: BaseException) -> bool:
     """Convenience predicate over :func:`classify_provider_error`."""
     return classify_provider_error(exc) is ProviderErrorKind.FATAL
+
+
+def is_terminal_provider_error(exc: BaseException) -> bool:
+    """Whether *exc* ends the turn with no replay allowed at all.
+
+    A fatal error says this attempt cannot succeed; a terminal error says no
+    further attempt at the turn may be made even by a different provider that
+    would otherwise be an independent recovery lane. Exhausting the absolute
+    turn ceiling is terminal: replaying the turn anywhere -- same lane,
+    escalation lane, configured fallback -- replays the exact overrun that
+    stopped it. Identified by bare class name, like the fatal table, so this
+    module still imports no provider. Every other fatal error remains eligible
+    for the configured-provider recovery path.
+    """
+    return type(exc).__name__ in _TERMINAL_TYPE_NAMES
