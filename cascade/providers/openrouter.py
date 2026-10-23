@@ -161,6 +161,11 @@ class OpenRouterProvider(BaseProvider):
         several, and a single order computed once for one of them is inert
         for the rest, which leaves routing free to hop hosts. Hopping is what
         makes the prompt cache worthless, since cache lives per host.
+
+        A configured ``order`` is the operator's pin and leads, limited to the
+        hosts that actually serve this model: one lane runs several models,
+        and a pin naming a host that serves none of them must not disturb
+        their ranking. The computed ranking fills in behind it.
         """
         prefs = dict(self.config.provider_preferences or {})
         prefs.setdefault("require_parameters", True)
@@ -172,7 +177,12 @@ class OpenRouterProvider(BaseProvider):
             if _META_ENABLED else None
         )
         if meta is not None and meta.recommended_order:
-            prefs["order"] = list(meta.recommended_order[:6])
+            serving = {endpoint.provider_name for endpoint in meta.endpoints}
+            pinned = [
+                host for host in prefs.get("order") or ()
+                if isinstance(host, str) and host in serving
+            ]
+            prefs["order"] = list(dict.fromkeys([*pinned, *meta.recommended_order]))[:6]
         else:
             # No metadata: a stale order computed for a DIFFERENT model is
             # worse than none, because hosts that do not serve this one make

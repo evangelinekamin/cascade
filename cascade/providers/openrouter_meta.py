@@ -108,6 +108,9 @@ class Endpoint:
     # Prompt-token count above which this endpoint's published pricing steps up
     # (``pricing.overrides[].min_prompt_tokens``). None when it prices flat.
     price_cliff_tokens: int | None = None
+    # OpenRouter's own health signal: a negative ``status`` marks a degraded
+    # or failing endpoint. Missing status reads as healthy.
+    healthy: bool = True
 
     @property
     def unquantized(self) -> bool:
@@ -171,9 +174,17 @@ def _parse_endpoints(data: dict) -> list[Endpoint]:
                 cache_read_price=_as_float(cache_read) if cache_read is not None else None,
                 supports_temperature="temperature" in supported,
                 price_cliff_tokens=_price_cliff(pricing),
+                healthy=_status(e) >= 0,
             )
         )
     return out
+
+
+def _status(endpoint: dict) -> int:
+    try:
+        return int(endpoint.get("status") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _price_cliff(pricing: dict) -> int | None:
@@ -248,10 +259,14 @@ def _analyze(endpoints: list[Endpoint], *, prefer_unquantized: bool = True) -> M
     min_price = min(_blended_price(e) for e in pool)
     known_tput = [e.throughput for e in pool if e.throughput]
     max_tput = max(known_tput) if known_tput else 0.0
+    # Health before desirability: a degraded host that is cheapest on paper
+    # still costs the user its latency on every round, and when throughput is
+    # unpublished the score cannot see that at all.
     ranked = sorted(
         pool,
-        key=lambda e: _score(
-            e, min_price=min_price, max_tput=max_tput, weigh_quant=prefer_unquantized
+        key=lambda e: (
+            e.healthy,
+            _score(e, min_price=min_price, max_tput=max_tput, weigh_quant=prefer_unquantized),
         ),
         reverse=True,
     )

@@ -296,3 +296,56 @@ def test_comparable_windows_are_all_retained():
 
     assert set(meta.recommended_order) == {"A", "B", "C"}
     assert meta.effective_context == 131_072
+
+
+# -- health and operator pins ---------------------------------------------------
+#
+# 2026-10-22: OpenRouter stopped publishing throughput, so the ranking became
+# cost-only and put GMICloud first for mimo-v2.6-flash while its status was -2
+# (degraded, 64% uptime): 8-10 s to first token and ~38 tok/s at a 25k prompt,
+# against Makora's 1.3 s and ~145 tok/s. A pinned order -- the one way to say
+# "use Makora" -- was discarded per request.
+
+
+def test_parse_endpoints_reads_health_from_status():
+    eps = orm._parse_endpoints({"data": {"endpoints": [
+        {"provider_name": "GMICloud", "context_length": 1000, "status": -2, "pricing": {}},
+        {"provider_name": "Makora", "context_length": 1000, "status": 0, "pricing": {}},
+        {"provider_name": "Quiet", "context_length": 1000, "pricing": {}},
+    ]}})
+    assert [e.healthy for e in eps] == [False, True, True]
+
+
+def test_an_unhealthy_endpoint_ranks_behind_every_healthy_one():
+    degraded = _ep("GMICloud", 1_000_000, "bf16", price=0.1, cache_read=0.001)
+    degraded = Endpoint(**{**degraded.__dict__, "healthy": False})
+    healthy = _ep("Makora", 1_000_000, "fp8", price=0.2, cache_read=0.002)
+
+    assert _analyze([degraded, healthy]).recommended_order == ("Makora", "GMICloud")
+
+
+def _served_by(*names):
+    return ModelMeta(1_000_000, names[:2], tuple(_ep(n, 1_000_000, "fp8") for n in names))
+
+
+def test_a_configured_order_leads_for_the_hosts_that_serve_the_model():
+    prov = OpenRouterProvider(ProviderConfig(
+        api_key="k", model="xiaomi/mimo",
+        provider_preferences={"order": ["Makora", "NotServing"]},
+    ))
+    meta = _served_by("GMICloud", "Io Net", "Makora")
+    with patch("cascade.providers.openrouter_meta.model_meta", return_value=meta):
+        order = prov._prefs_for("xiaomi/mimo")["order"]
+
+    # The pin leads, a host that does not serve this model is dropped, and the
+    # computed ranking fills in behind it without repeating the pin.
+    assert order == ["Makora", "GMICloud", "Io Net"]
+
+
+def test_a_pin_for_another_model_leaves_this_models_ranking_alone():
+    prov = OpenRouterProvider(ProviderConfig(
+        api_key="k", model="openai/sol", provider_preferences={"order": ["Makora"]},
+    ))
+    meta = _served_by("OpenAI", "Azure")
+    with patch("cascade.providers.openrouter_meta.model_meta", return_value=meta):
+        assert prov._prefs_for("openai/sol")["order"] == ["OpenAI", "Azure"]
