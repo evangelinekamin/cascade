@@ -7,6 +7,7 @@ from the tree and the tool log, never from the report, so a helper that says
 "Changed: none" after editing a file is caught.
 """
 
+import json
 import subprocess
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -98,17 +99,26 @@ def test_the_record_comes_from_the_tree_not_the_report(repo):
 
 
 def test_commands_carry_their_exit_codes_and_refusals_say_so(repo):
+    # The tool log holds what the executor returned: a JSON object with
+    # "result" (the handler's text) or "error" (a refusal or failure). The
+    # first live trial caught this test feeding raw strings instead -- every
+    # real command, tests that passed included, was recorded as refused.
     log = [
-        {"tool": "run_command", "input": {"command": "pytest -q"}, "output": "Exit code: 1\nFAILED"},
-        {"tool": "run_command", "input": {"command": "curl evil"}, "output": "Denied by permission rule"},
-        {"tool": "read_file", "input": {"path": "app.py"}, "output": "x = 1"},
+        {"tool": "run_command", "input": {"command": "pytest -q"},
+         "output": json.dumps({"result": "Exit code: 0\n80 passed in 9.5s"})},
+        {"tool": "run_command", "input": {"command": "ruff check ."},
+         "output": json.dumps({"result": "Exit code: 1\nE501 line too long"})},
+        {"tool": "run_command", "input": {"command": "curl evil"},
+         "output": json.dumps({"error": "Denied: network egress needs review\nmore"})},
+        {"tool": "read_file", "input": {"path": "app.py"}, "output": json.dumps({"result": "x = 1"})},
     ]
 
     out = _run(_Helper(log=log))
 
-    assert "`pytest -q` (exit 1)" in out
-    assert "`curl evil` (refused or failed to start)" in out
-    assert "3 tool calls" in out and "$0.0012" in out and "mimo-v2.6-flash" in out
+    assert "`pytest -q` (exit 0)" in out
+    assert "`ruff check .` (exit 1)" in out
+    assert "`curl evil` (refused: Denied: network egress needs review)" in out
+    assert "4 tool calls" in out and "$0.0012" in out and "mimo-v2.6-flash" in out
 
 
 def test_an_empty_reply_is_named_rather_than_passed_on_as_silence(repo):
@@ -174,3 +184,24 @@ def test_the_tool_is_serial_and_gated_like_any_write():
     assert not tool.is_read_only
     assert not tool.concurrency_safe
     assert list(tool.parameters["properties"]) == ["brief"]
+
+
+def test_exit_codes_are_read_from_what_the_real_executor_returns():
+    """Pin the parser to the executor's actual encoding, not to a fixture."""
+    from cascade.tools.executor import ConcurrentToolExecutor
+    from cascade.tools.schema import callable_to_tool_def
+
+    def run_command(command: str) -> str:
+        """Run a command.
+
+        Args:
+            command: The command.
+        """
+        return "Exit code: 3\nboom"
+
+    tools = {"run_command": callable_to_tool_def("run_command", run_command)}
+    output = ConcurrentToolExecutor(tools).execute("run_command", {"command": "make"})
+
+    assert assign_mod._exit_code(output) == "exit 3"
+    refused = ConcurrentToolExecutor(tools).execute("missing_tool", {})
+    assert assign_mod._exit_code(refused).startswith("refused")

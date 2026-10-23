@@ -25,6 +25,7 @@ stops the helper too.
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from typing import Callable, Optional
@@ -117,11 +118,26 @@ def _caller(app):
 
 
 def _exit_code(output: object) -> str:
-    """'exit N' from a run_command result, or 'refused' when it never ran."""
-    first = str(output or "").splitlines()[0:1]
+    """'exit N' from a run_command result, or why it never ran.
+
+    The tool log holds what the executor returned: a JSON object carrying
+    "result" (the handler's text, which starts "Exit code: N") or "error" (a
+    permission refusal or a failure to start).
+    """
+    text = str(output or "")
+    try:
+        decoded = json.loads(text)
+    except ValueError:
+        decoded = None
+    if isinstance(decoded, dict):
+        if "error" in decoded:
+            reason = str(decoded["error"]).strip().splitlines()[:1]
+            return f"refused: {reason[0][:120]}" if reason else "refused"
+        text = str(decoded.get("result", ""))
+    first = text.splitlines()[:1]
     if first and first[0].startswith("Exit code:"):
         return "exit " + first[0].split(":", 1)[1].strip()
-    return "refused or failed to start"
+    return "did not report an exit code"
 
 
 def _commands(tool_log: list) -> list[str]:
