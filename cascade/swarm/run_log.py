@@ -280,7 +280,10 @@ def _resolve_run_dir(run_id: str) -> Optional[Path]:
     so the caller reports 'no such run' rather than landing the wrong one.
     """
     run_id = (run_id or "").strip()
-    if not run_id:
+    # An id names a dir inside the runs root and nothing else: read_run_log is
+    # model-callable and /apply takes user text, so "../x" or an absolute path
+    # must not resolve to a log planted elsewhere on disk.
+    if not run_id or Path(run_id).name != run_id or run_id in (".", ".."):
         return None
     root = runs_root()
     exact = root / run_id

@@ -243,3 +243,17 @@ def test_seam_helpers_build_native_content_from_path(tmp_path):
     gemini = parts_for_gemini(msg)
     assert gemini[0] == {"text": "what is this"}
     assert "inline_data" in gemini[1]
+
+
+def test_the_image_guard_refuses_the_tailnet_and_mapped_loopback(monkeypatch):
+    """The /image fetcher shares web_fetch's address rules: the 100.64.0.0/10
+    tailnet range and IPv4-mapped loopback are internal, not public."""
+    import socket
+
+    for address in ("100.64.1.1", "::ffff:127.0.0.1"):
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        monkeypatch.setattr(
+            ip.socket, "getaddrinfo",
+            lambda *_a, _addr=address, _fam=family, **_k: [(_fam, 0, 0, "", (_addr, 0))],
+        )
+        assert ip._is_public_host("example.test") is False, address

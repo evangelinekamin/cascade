@@ -57,8 +57,11 @@ class ToolBridge:
                 self.respond(405)
 
             def do_POST(self):
+                # Bytes, not str: compare_digest raises TypeError on non-ASCII
+                # str, which killed the handler instead of answering 403.
                 if self.path != '/mcp' or not secrets.compare_digest(
-                    self.headers.get('Authorization', ''), 'Bearer ' + bridge.token
+                    self.headers.get('Authorization', '').encode(),
+                    ('Bearer ' + bridge.token).encode(),
                 ) or self.headers.get('Origin'):
                     self.respond(403)
                     return

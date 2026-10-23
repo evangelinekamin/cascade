@@ -178,3 +178,22 @@ def test_a_run_without_an_integration_patch_says_none_is_available():
     assert "add rate limiting to the API" in digest
     # No patch was written, so it must not promise an /apply that would find none.
     assert "no integration patch" in digest.lower()
+
+
+# -- a run id is a name inside the runs root, never a path ---------------------
+
+
+def test_a_run_id_cannot_reach_outside_the_runs_root(tmp_path):
+    """read_run_log is model-callable and /apply takes user text, so '../x' or
+    an absolute path must not resolve to a planted log elsewhere on disk."""
+    from cascade.swarm.run_log import load_run
+
+    planted = runs_root().parent / "planted"
+    planted.mkdir(parents=True, exist_ok=True)
+    (planted / "log.jsonl").write_text(
+        '{"seq": 0, "kind": "run_started", "task": "", "data": {"objective": "planted"}}\n'
+    )
+
+    assert load_run("../planted") is None
+    assert load_run(str(planted)) is None
+    assert build_read_run_log_tool().handler(run_id="../planted").startswith("No such run")

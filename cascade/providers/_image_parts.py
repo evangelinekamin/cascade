@@ -23,6 +23,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from ..web.url_safety import is_blocked_ip
+
 # Frontier vision APIs cap around 5 MB per image; anything larger is a mistake
 # or an attempt to exhaust memory through the url fetch. Applied to both lanes.
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
@@ -90,14 +92,9 @@ def _is_public_host(host: str) -> bool:
             ip = ipaddress.ip_address(info[4][0])
         except ValueError:
             return False
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        ):
+        # web_fetch's rule, so both fetchers agree on what is internal:
+        # it also covers the 100.64.0.0/10 tailnet and IPv4-mapped forms.
+        if is_blocked_ip(ip):
             return False
     return True
 

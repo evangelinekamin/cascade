@@ -284,3 +284,22 @@ def test_interrupted_context_carries_tool_evidence_without_session_pointer():
         'messages': [{'type': 'tool', 'name': 'write', 'input': {}, 'output': 'File saved'}]}})
     assert 'File saved' in text
     assert 'do-not-include' not in text
+
+
+def test_bridge_refuses_a_non_ascii_authorization_header_instead_of_crashing():
+    """compare_digest raises TypeError on non-ASCII str; the handler thread
+    died and printed a traceback over the TUI rather than answering 403."""
+    import http.client
+    from cascade.providers._acp_tools import ToolBridge
+    bridge = ToolBridge({}).start()
+    try:
+        host, port = bridge.server.server_address[:2]
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        body = b'{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}'
+        conn.putrequest('POST', '/mcp')
+        conn.putheader('Authorization', 'Bearer caf\xe9'.encode('latin-1'))
+        conn.putheader('Content-Length', str(len(body)))
+        conn.endheaders(body)
+        assert conn.getresponse().status == 403
+    finally:
+        bridge.close()
