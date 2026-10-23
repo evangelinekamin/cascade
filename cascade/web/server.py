@@ -61,7 +61,31 @@ class FileUploaderServer:
         from .templates import UPLOAD_HTML
         return HTMLResponse(UPLOAD_HTML)
 
+    def _from_own_page(self, request: Request) -> bool:
+        """Whether *request* came from this server's own page, not another site.
+
+        The endpoint is unauthenticated, and what it accepts is injected into
+        the system prompt of every later turn. Any web page open in the same
+        browser can POST to 127.0.0.1, and a DNS-rebinding page reaches it
+        under its own hostname, so the Host header must name this server and a
+        browser's Origin -- sent on every cross-site POST -- must be its page.
+        """
+        hosts = {f"{name}:{self.port}" for name in {self.host, "127.0.0.1", "localhost"}}
+        if request.headers.get("host", "") not in hosts:
+            return False
+        origin = request.headers.get("origin")
+        return origin is None or origin in {f"http://{host}" for host in hosts}
+
+    @staticmethod
+    def _refused() -> JSONResponse:
+        return JSONResponse(
+            {"ok": False, "error": "Uploads are accepted only from this server's own page"},
+            status_code=403,
+        )
+
     async def _upload(self, request: Request) -> JSONResponse:
+        if not self._from_own_page(request):
+            return self._refused()
         form = await request.form()
         upload = form.get("file")
         if upload is None:
@@ -99,6 +123,8 @@ class FileUploaderServer:
             return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
     async def _context(self, request: Request) -> JSONResponse:
+        if not self._from_own_page(request):
+            return self._refused()
         return JSONResponse({
             "source_count": self.context_builder.source_count,
             "token_estimate": self.context_builder.token_estimate,
