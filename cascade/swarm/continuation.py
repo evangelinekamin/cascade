@@ -50,6 +50,11 @@ with the reason for each failure.
 
 Decide one thing: is the objective met?
 
+A task line may carry the worker's own report. Read it as the worker's account, \
+not as proof: the merged files and the test result are the evidence. A report \
+that says blocked, partial or not done names work that is still missing -- \
+re-plan it, or drop it deliberately.
+
 If it is met, return exactly {"tasks": [], "done": true}.
 
 If it is not, return a follow-up plan in the same shape you planned with:

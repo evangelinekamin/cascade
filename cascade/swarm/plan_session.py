@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from ..prompts.contract import BRIEF_GUIDE
 from ..tools.schema import ToolDef
 from .dag import Plan
 from .plan_store import save_plan
@@ -83,6 +84,14 @@ Call `launch_cascade` when, and only when, the plan is settled and you would be 
 comfortable walking away while it runs. Everything the workers know comes from \
 the prompts you write, so write them to stand alone -- each worker sees its own \
 prompt, the repository, and the work of the tasks it depends on. Nothing else.
+
+Write each task's `prompt` as a brief. """ + BRIEF_GUIDE + """
+
+Every worker ends with a report: its status (done, partial or blocked), what it \
+changed, what it checked, what it did not do, and what it assumed. After each \
+round you see those reports beside the test results. A report is the worker's \
+account of what it meant to do; the merged files and the test result are the \
+evidence of what happened.
 
 Do not call it to show the user a draft. Describe a draft in prose; the tool \
 call is the launch.

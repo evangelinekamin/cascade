@@ -104,3 +104,34 @@ def test_a_runaway_report_is_capped_and_says_so():
 def test_a_result_without_attempts_has_no_report():
     assert _worker_report(SimpleNamespace()) == ""
     assert _worker_report(_result()) == ""
+
+
+# -- the worker is told what its report is, in the same words as a chat helper --
+
+
+def test_the_cascade_worker_runs_the_shared_contract_in_a_worktree():
+    from cascade.prompts.contract import IN_WORKTREE, worker_contract
+    from cascade.swarm.solve import worker_system_for
+
+    system = worker_system_for("xiaomi/mimo-v2.6-flash")
+
+    assert system.startswith(worker_contract(IN_WORKTREE))
+    for field in ("Status:", "Changed:", "Checked:", "Not done:", "Assumptions:", "Notes:"):
+        assert field in system, field
+
+
+def test_a_retry_offers_blocked_instead_of_gaming_the_tests():
+    from cascade.swarm.verify_loop import _RETRY_PROMPT
+
+    assert "not in the tests" in _RETRY_PROMPT
+    assert "blocked" in _RETRY_PROMPT
+
+
+def test_the_cascade_planner_writes_briefs_and_reads_reports_as_accounts():
+    from cascade.prompts.contract import BRIEF_GUIDE
+    from cascade.swarm.continuation import _FOLLOW_UP_SYSTEM
+    from cascade.swarm.plan_session import _PLANNING_SYSTEM
+
+    assert BRIEF_GUIDE in _PLANNING_SYSTEM
+    assert "ends with a report" in _PLANNING_SYSTEM
+    assert "not as proof" in _FOLLOW_UP_SYSTEM

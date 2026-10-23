@@ -18,6 +18,7 @@ from typing import Callable, Optional
 
 from ..context.pricing import ESTIMATED, REPORTED, UNKNOWN, priced_cost
 from ..models import is_subscription_lane
+from ..prompts.contract import IN_WORKTREE, worker_contract
 from ..providers.errors import is_fatal_provider_error
 from ..providers.usage import Usage
 from ..runtime import portable_python_command, python_invocation_hint
@@ -47,13 +48,10 @@ TurnsCallback = Optional[Callable[[int], None]]
 
 DEFAULT_TEST_CMD = "python -m pytest -x -q"
 
-_WORKER_SYSTEM = """\
-You are a coding agent working in an isolated git worktree.
-
-Make the requested change directly in this workspace. The project's test suite
-will be run to verify your work -- your goal is to make it pass. Keep the change
-focused, do not ask for confirmation, and stay inside the workspace.
-"""
+# The shared helper contract (cascade.prompts.contract), placed in a worktree:
+# how to work from a brief, when to stop, and the report its final message is.
+# That report reaches the orchestrator through the task's run-log event.
+_WORKER_SYSTEM = worker_contract(IN_WORKTREE)
 
 
 # --- Per-model behavioral guidance for the verified-build worker ------------------
