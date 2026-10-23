@@ -114,6 +114,29 @@ def test_search_code_reports_no_matches(tmp_path, monkeypatch):
     assert FileEditPlugin.search_code("absent-token") == "No matches"
 
 
+def test_an_empty_glob_and_path_mean_everything(tmp_path, monkeypatch):
+    """Regression: models fill optional args with "", and an empty file_glob
+    matched no file at all, so a live planner was told a function it was about
+    to delete did not exist ("No matches") and dropped the step."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "run.py").write_text("def _dropped_paths():\n    pass\n")
+
+    out = FileEditPlugin.search_code("_dropped_paths", path="", file_glob="", max_results=100)
+
+    assert out == "pkg/run.py:1: def _dropped_paths():"
+
+
+def test_search_code_skips_bytecode(tmp_path, monkeypatch):
+    """A .pyc hit is binary noise in the model's context, never source."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "run.py").write_text("token = 1\n")
+    (tmp_path / "__pycache__").mkdir()
+    (tmp_path / "__pycache__" / "run.cpython-313.pyc").write_text("token = 1\n")
+
+    assert FileEditPlugin.search_code("token") == "run.py:1: token = 1"
+
+
 # -- glob_files: recursive glob ---------------------------------------------
 
 def test_glob_files_recurses_and_ignores_junk_dirs(tmp_path, monkeypatch):

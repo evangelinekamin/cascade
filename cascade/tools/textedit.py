@@ -17,9 +17,10 @@ from typing import Callable, Optional
 # Files above this size are skipped by the literal search: generated bundles and
 # vendored blobs would otherwise flood a small model's context for no signal.
 _SEARCH_MAX_FILE_BYTES = 1_000_000
-# The one directory the literal search always skips (git's object store is not
-# source). Kept deliberately narrow so search behaviour matches the swarm's.
-_SEARCH_IGNORE_DIR = ".git"
+# Directories the literal search always skips: git's object store and Python
+# bytecode are never source, and a .pyc "match" is binary noise in a model's
+# context. Kept deliberately narrow so search behaviour matches the swarm's.
+_SEARCH_IGNORE_DIRS = frozenset({".git", "__pycache__"})
 
 
 def _post_edit_check(path: Path) -> str:
@@ -103,6 +104,9 @@ def search_literal(
     """
     if not query:
         return ["Error: query is empty"]
+    # Models fill optional arguments with "", and an empty glob matches no file,
+    # which reads as a confident "No matches" for code that is right there.
+    file_glob = (file_glob or "").strip() or "*"
     glob_path = PurePosixPath(file_glob.replace("\\", "/"))
     if glob_path.is_absolute() or ".." in glob_path.parts:
         return [f"Error: unsafe file_glob: {file_glob}"]
@@ -127,7 +131,7 @@ def search_literal(
                 continue
             relative = resolved.relative_to(base)
             relative_text = relative.as_posix()
-            if _SEARCH_IGNORE_DIR in relative.parts:
+            if _SEARCH_IGNORE_DIRS.intersection(relative.parts):
                 continue
             if not (
                 fnmatch(relative_text, file_glob)
