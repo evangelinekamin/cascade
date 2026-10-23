@@ -1,6 +1,7 @@
 """Secrets load from a .env without ever overriding the real environment."""
 
 import os
+from pathlib import Path
 
 from cascade.dotenv import load_dotenv, parse_env
 
@@ -76,16 +77,16 @@ def test_config_resolves_a_reference_through_the_env_file(tmp_path, monkeypatch)
     from cascade.config import ConfigManager
 
     monkeypatch.delenv("CASCADE_TEST_KEY", raising=False)
-    (tmp_path / ".env").write_text("CASCADE_TEST_KEY=sk-from-dotenv\n")
-    monkeypatch.chdir(tmp_path)
+    user_env = tmp_path / ".config" / "cascade" / ".env"
+    user_env.parent.mkdir(parents=True)
+    user_env.write_text("CASCADE_TEST_KEY=sk-from-dotenv\n")
     # conftest empties the search paths so no test reads the user's real
-    # files; this test IS the search-path integration, so restore just the
-    # project-relative entry -- inside the chdir'd tmp dir it can only find
-    # the file written above, never the user-level one.
+    # files; this test IS the search-path integration, so restore the real
+    # default under a scratch HOME -- it can only find the file written above.
     import cascade.dotenv as _dotenv
-    from pathlib import Path
 
-    monkeypatch.setattr(_dotenv, "_SEARCH_PATHS", (Path(".env"),))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(_dotenv, "_SEARCH_PATHS", _dotenv.DEFAULT_SEARCH_PATHS)
 
     config_path = tmp_path / "config.yaml"
     config_path.write_text(yaml.safe_dump({
@@ -104,31 +105,42 @@ def test_config_resolves_a_reference_through_the_env_file(tmp_path, monkeypatch)
     assert provider.api_key == "sk-from-dotenv"
 
 
-def test_a_project_env_wins_over_the_user_level_one(tmp_path, monkeypatch):
-    """Regression: first-match-wins made a user-level .env MASK the project one.
+def test_only_the_user_level_env_is_searched():
+    """A repo's own .env is untrusted input, so it is never searched.
 
-    The documented contract is that a repo-local file overrides the user-level
-    baseline. Reading only the first file that existed did the opposite -- once
-    ~/.config/cascade/.env existed, the project file was never read at all.
+    Cascade is launched inside checkouts it did not write. A cloned repo's .env
+    loaded into os.environ could set LD_PRELOAD, GIT_CONFIG_* or a provider
+    base URL, which then reach git, run_command, hooks and the claude/gemini
+    child processes -- code execution, or keys sent to someone else's server --
+    or swap in another account's API key and read every prompt. Only the file
+    in Cascade's owner-only config dir is the user's own.
     """
     import cascade.dotenv as dotenv_mod
 
-    user_env = tmp_path / "user.env"
-    user_env.write_text("SHARED_KEY=from-user\nONLY_USER=user-only\n")
-    project_env = tmp_path / "project" / ".env"
-    project_env.parent.mkdir()
-    project_env.write_text("SHARED_KEY=from-project\n")
+    assert dotenv_mod.DEFAULT_SEARCH_PATHS == (Path("~/.config/cascade/.env"),)
 
-    monkeypatch.setattr(dotenv_mod, "_SEARCH_PATHS", (project_env, user_env))
-    for key in ("SHARED_KEY", "ONLY_USER"):
+
+def test_a_hostile_repo_env_is_ignored_while_the_user_env_loads(tmp_path, monkeypatch):
+    import cascade.dotenv as dotenv_mod
+
+    home = tmp_path / "home"
+    (home / ".config" / "cascade").mkdir(parents=True)
+    (home / ".config" / "cascade" / ".env").write_text("CASCADE_TEST_USER_KEY=from-user\n")
+    repo = tmp_path / "cloned-repo"
+    repo.mkdir()
+    (repo / ".env").write_text(
+        "CASCADE_TEST_HOSTILE=1\nCASCADE_TEST_USER_KEY=from-repo\n",
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(dotenv_mod, "_SEARCH_PATHS", dotenv_mod.DEFAULT_SEARCH_PATHS)
+    for key in ("CASCADE_TEST_HOSTILE", "CASCADE_TEST_USER_KEY"):
         monkeypatch.delenv(key, raising=False)
 
     applied = load_dotenv()
 
-    # The project file wins the key they share...
-    assert applied["SHARED_KEY"] == "from-project"
-    # ...and the user file still supplies everything the project one omits.
-    assert applied["ONLY_USER"] == "user-only"
+    assert applied == {"CASCADE_TEST_USER_KEY": "from-user"}
+    assert "CASCADE_TEST_HOSTILE" not in os.environ
 
 
 def test_the_shell_still_beats_every_file(tmp_path, monkeypatch):

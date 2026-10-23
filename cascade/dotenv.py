@@ -5,10 +5,16 @@ until now meant every key had to be exported by hand in each shell -- so in
 practice keys got pasted into config.yaml as literals instead, which is how a
 config file ends up holding live OAuth tokens in plaintext.
 
-A .env keeps the secret in one gitignored file that no tool prints, while the
-config keeps only the ``${VAR}`` reference. Loading is deliberately quiet and
+A .env keeps the secret in one file that no tool prints, while the config keeps
+only the ``${VAR}`` reference. Loading is deliberately quiet and
 non-destructive: a variable already set in the real environment always wins, so
 an export or a CI secret is never silently overridden by a stale file on disk.
+
+Only the user's own file is read: ``~/.config/cascade/.env``, inside Cascade's
+owner-only config dir. A .env in the launch directory belongs to whatever repo
+Cascade was opened in, which is untrusted input -- loaded into ``os.environ``
+it could set LD_PRELOAD, GIT_CONFIG_* or a provider base URL for every child
+process, or swap in someone else's API key and read every prompt.
 
 The parser handles what a .env actually contains and nothing more: KEY=value,
 blank lines, ``#`` comments, an optional ``export`` prefix, and single or double
@@ -21,16 +27,12 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-# Layered, highest precedence first: a repo-local .env wins over the user-level
-# one, which serves every project as a baseline. BOTH are read -- an earlier file
-# supplies a key, a later file only fills what is still missing -- so a project
-# that needs its own key for one lane does not lose the rest of the user's file.
-# (First-match-wins would mask the project file entirely whenever the user file
-# existed, which is the opposite of overriding.)
-_SEARCH_PATHS = (
-    Path(".env"),
-    Path("~/.config/cascade/.env"),
-)
+# Highest precedence first; each later file only fills keys still missing. The
+# default is the user's own file alone (see the module docstring for why a
+# repo-local .env is never searched). _SEARCH_PATHS is what load_dotenv reads,
+# so tests can point it elsewhere without losing the real default.
+DEFAULT_SEARCH_PATHS = (Path("~/.config/cascade/.env"),)
+_SEARCH_PATHS = DEFAULT_SEARCH_PATHS
 
 
 def parse_env(text: str) -> dict[str, str]:
