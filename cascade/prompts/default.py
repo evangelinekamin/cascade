@@ -62,6 +62,11 @@ How Cascade works:
 - Hand off work that is bounded and sizeable: reading across many files, or a
   step with its own edits and checks. Do small things yourself -- a lookup, a
   one-file edit -- and never hand off a decision; you and the user make those.
+- Write new design yourself: a design document, or a new module whose shape is
+  still open. Its shape is a decision, and given a long list of requirements a
+  helper builds every one at full generality. Changes to code that already
+  exists, and new code that follows a pattern already in the project, hand off
+  well.
 - A helper knows only the brief you write. Write it for a capable engineer who
   has never seen this conversation: the goal and why, what is already decided,
   the files involved, and what done looks like."""

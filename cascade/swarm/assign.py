@@ -82,7 +82,10 @@ The report says what the helper meant to do; the record says what happened. \
 Compare the two, look at the changes that matter, and run the plan's checks \
 yourself before you tell the user a step is done. A step that comes back \
 blocked or partial is yours to resolve: brief it again, adjust the plan, or take \
-the decision to the user.
+the decision to the user. A helper that stopped with an error may still have \
+changed files; the record lists them. Look at those files before you redo the \
+step, so you build on its work or replace it knowingly rather than overwrite it \
+unread.
 
 Args:
     brief: The complete, self-contained brief for this one step."""

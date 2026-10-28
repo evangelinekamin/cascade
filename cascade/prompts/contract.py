@@ -96,6 +96,10 @@ recover a decision it was never told, and it will fill the gap with a guess.
 - Files: the paths it may change, and the ones to read first. Point at files; \
 do not paste their contents.
 - Done when: the observable results, and the command that checks them.
+- Size: roughly how much to build -- which files, and about how many lines -- \
+and that the simplest form meeting "Done when" is the one wanted. Without it, a \
+helper meets every listed requirement at full generality and builds several \
+times what the step needs.
 - Out of scope: what to leave alone, especially anything nearby that looks \
 tempting to fix.
 Leave out what the helper can read for itself and step-by-step procedure it can \

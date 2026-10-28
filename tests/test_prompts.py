@@ -132,6 +132,27 @@ class TestDefaultPrompt:
         assert "never hand off a decision" in prompt
         assert "Do small things yourself" in prompt
 
+    def test_new_design_stays_with_the_planner(self):
+        """2026-10-27: handed a new design doc and a new module from a long
+        spec, a helper built 615 and 2,192 lines; the planner redid both."""
+        prompt = build_default_prompt()
+        assert "Write new design yourself" in prompt
+        assert "full generality" in prompt
+
+    def test_a_brief_states_how_big_the_result_should_be(self):
+        from cascade.prompts.contract import BRIEF_GUIDE
+
+        assert "- Size:" in BRIEF_GUIDE
+        assert "simplest form" in BRIEF_GUIDE
+
+    def test_a_failed_helpers_files_are_checked_before_the_step_is_redone(self):
+        """2026-10-27: the planner redid a failed step over the helper's file
+        without reading it, trusting a record that had lost the helper's calls."""
+        from cascade.swarm.assign import build_assign_tool
+
+        description = build_assign_tool(None, lane=lambda: None).description
+        assert "stopped with an error may still have changed files" in description
+
     def test_instruction_precedence_is_stated(self):
         prompt = build_default_prompt()
         assert "the user's messages, then the project's own" in prompt
