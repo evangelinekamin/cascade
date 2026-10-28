@@ -1152,6 +1152,7 @@ def openai_ask_with_tools(
             provider="openai-compatible",
             model=model,
         ),
+        on_tool_event=on_tool_event,
     )
 
     # Build OpenAI tool definitions

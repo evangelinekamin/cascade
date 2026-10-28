@@ -442,6 +442,7 @@ class GeminiProvider(BaseProvider):
                 provider="gemini",
                 model=self.config.model,
             ),
+            on_tool_event=on_tool_event,
         )
 
         # Build Gemini function declarations

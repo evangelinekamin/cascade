@@ -735,6 +735,27 @@ class TestConcurrentToolExecutor:
 
         assert json.loads(executor.execute("edit", {"path": "x.py"})) == {"error": "x.py not found"}
 
+    def test_a_running_tool_can_report_into_its_loops_event_stream(self):
+        """A tool that runs an agent of its own (assign) reports that agent's
+        progress on the stream of the loop that called it, and only while it
+        runs."""
+        from cascade.tools.executor import current_tool_events
+
+        seen = []
+
+        def run_agent() -> str:
+            current_tool_events.get()("helper progress")
+            return "done"
+
+        executor = ConcurrentToolExecutor(
+            {"run_agent": callable_to_tool_def("run_agent", run_agent)},
+            on_tool_event=seen.append,
+        )
+        executor.execute_batch([("run_agent", {})])
+
+        assert seen == ["helper progress"]
+        assert current_tool_events.get() is None
+
     def test_empty_batch_returns_empty_list(self):
         executor = ConcurrentToolExecutor({})
         assert executor.execute_batch([]) == []

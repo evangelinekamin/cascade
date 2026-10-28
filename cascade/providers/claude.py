@@ -510,6 +510,7 @@ class ClaudeProvider(BaseProvider):
                 provider="claude",
                 model=self.config.model,
             ),
+            on_tool_event=on_tool_event,
         )
         tool_defs = [
             {

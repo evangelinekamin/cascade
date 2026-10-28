@@ -12,7 +12,8 @@ serialisation barrier. Results are always returned in request order.
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Optional
+from contextvars import ContextVar
+from typing import Any, Callable, Optional
 
 from .schema import ToolDef, ToolError
 from .permissions import PermissionContext
@@ -20,6 +21,13 @@ from ..hooks import HookEvent, HookContext, HookRunner
 
 
 _DEFAULT_MAX_WORKERS = 8
+
+# The event stream of the tool loop whose call is running, for a tool that
+# runs an agent of its own (assign) and reports that agent's progress on it.
+# Set only while a handler runs, so it never outlives the call.
+current_tool_events: ContextVar[Optional[Callable[[Any], None]]] = ContextVar(
+    "current_tool_events", default=None,
+)
 
 
 class ToolExecutor:
@@ -36,9 +44,11 @@ class ToolExecutor:
         hook_runner: Optional[HookRunner] = None,
         permissions=None,
         permission_context: Optional[PermissionContext] = None,
+        on_tool_event: Optional[Callable[[Any], None]] = None,
     ):
         self._tools = dict(tools)
         self._hook_runner = hook_runner
+        self._on_tool_event = on_tool_event
         # PermissionEngine (tools/permissions.py). Evaluated BEFORE hooks:
         # deny/sacred verdicts must not be bypassable by hook transforms.
         self._permissions = permissions
@@ -186,6 +196,7 @@ class ToolExecutor:
                 json.dumps({"error": validation_error}),
             )
 
+        events = current_tool_events.set(self._on_tool_event)
         try:
             result = tool.handler(**arguments)
             result_str = json.dumps({"result": result})
@@ -195,6 +206,8 @@ class ToolExecutor:
             result_str = json.dumps({"error": f"Invalid arguments for {tool_name}: {e}"})
         except Exception as e:
             result_str = json.dumps({"error": f"Tool {tool_name} failed: {e}"})
+        finally:
+            current_tool_events.reset(events)
         return self._apply_result_hook(tool_name, arguments, result_str)
 
     def _apply_result_hook(
@@ -349,12 +362,14 @@ class ConcurrentToolExecutor(ToolExecutor):
         max_workers: Optional[int] = None,
         permissions=None,
         permission_context: Optional[PermissionContext] = None,
+        on_tool_event: Optional[Callable[[Any], None]] = None,
     ):
         super().__init__(
             tools,
             hook_runner,
             permissions=permissions,
             permission_context=permission_context,
+            on_tool_event=on_tool_event,
         )
         self._max_workers = (
             max(1, int(max_workers))

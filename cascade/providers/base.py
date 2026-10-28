@@ -66,6 +66,10 @@ class ToolEvent:
     tool_input: dict = field(default_factory=dict)
     tool_output: str = ""
     text: str = ""
+    # Who produced the event: "" for the turn's own model, or the model of a
+    # helper whose progress assign forwards onto its caller's stream. The UI
+    # shows a helper's calls in that helper's own view, never as the turn's.
+    agent: str = ""
 
 
 ToolEventCallback = Optional[Callable[[ToolEvent], None]]

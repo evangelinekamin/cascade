@@ -15,9 +15,11 @@ from types import SimpleNamespace
 import pytest
 
 from cascade.prompts.contract import IN_PROJECT, worker_contract
+from cascade.providers.base import ToolEvent
 from cascade.swarm import assign as assign_mod
 from cascade.swarm.assign import PLANNER_ONLY_TOOLS, build_assign_tool
 from cascade.swarm.lifecycle import RunCancelled
+from cascade.tools.executor import current_tool_events
 
 
 def _git(cwd, *args):
@@ -53,8 +55,16 @@ class _Helper:
         self.token = token
         yield
 
-    def ask_with_tools(self, messages, tools, system=None, max_rounds=0, **_kwargs):
+    def ask_with_tools(self, messages, tools, system=None, max_rounds=0, on_tool_event=None, **_kwargs):
         self.calls.append({"messages": messages, "tools": set(tools), "system": system})
+        # Like the real loop: every completed call is an event as it happens,
+        # and the log is only returned if the loop gets as far as returning.
+        for entry in self.log:
+            if on_tool_event is not None:
+                on_tool_event(ToolEvent(
+                    kind="tool_done", tool_name=entry["tool"], round_num=1, max_rounds=max_rounds,
+                    tool_input=entry["input"], tool_output=entry["output"],
+                ))
         if self.act:
             self.act(self.cwd)
         if self.error:
@@ -242,3 +252,54 @@ def test_the_helper_lane_is_capped_per_reply_and_in_context(monkeypatch):
         "context_window": assign_mod.HELPER_CONTEXT_WINDOW,
     }
     assert assign_mod.HELPER_MAX_REPLY_TOKENS <= 32_768
+
+
+def test_a_helper_that_crashes_keeps_its_record_of_calls(repo):
+    """Regression (2026-10-27): a helper made about 40 calls, then its stream
+    died. The record said "0 tool calls, Commands run: none", and the planner
+    told the user the helper had failed before changing anything."""
+    log = [
+        {"tool": "run_command", "input": {"command": "pytest -q"},
+         "output": json.dumps({"result": "Exit code: 1\n1 failed"})},
+        {"tool": "write_file", "input": {"path": "app.py"}, "output": json.dumps({"result": True})},
+    ]
+
+    out = _run(_Helper(log=log, error=RuntimeError("Network connection lost.")))
+
+    assert "stopped with an error: Network connection lost." in out
+    assert "`pytest -q` (exit 1)" in out
+    assert "2 tool calls" in out
+
+
+def test_the_helpers_progress_reaches_the_callers_event_stream(repo):
+    """What lets the screen show a helper at work: its events, tagged with
+    the helper's model, on the stream of the loop that called assign."""
+    seen = []
+    log = [{"tool": "read_file", "input": {"path": "app.py"}, "output": json.dumps({"result": "x = 1"})}]
+
+    token = current_tool_events.set(seen.append)
+    try:
+        _run(_Helper(log=log))
+    finally:
+        current_tool_events.reset(token)
+
+    assert [(e.kind, e.tool_name, e.agent) for e in seen] == [
+        ("tool_done", "read_file", "mimo-v2.6-flash"),
+    ]
+
+
+def test_files_changed_are_recorded_outside_git(tmp_path, monkeypatch):
+    """Regression (2026-10-27): the session's folder was not a git repository,
+    so every record said "Files changed: unknown"."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "keep.txt").write_text("same")
+    (tmp_path / "edit.txt").write_text("before")
+
+    def act(cwd):
+        (tmp_path / "edit.txt").write_text("after, and longer")
+        (tmp_path / "new.py").write_text("x = 1\n")
+
+    record = _run(_Helper(act=act)).split("Recorded by Cascade", 1)[1]
+
+    assert "edit.txt" in record and "new.py" in record
+    assert "keep.txt" not in record

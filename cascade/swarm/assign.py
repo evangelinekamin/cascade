@@ -28,11 +28,14 @@ from __future__ import annotations
 import json
 import os
 import time
-from typing import Callable, Optional
+from dataclasses import replace
+from typing import Callable, Optional, Union
 
 from ..history.checkpoint import changed_between, snapshot
+from ..history.fs_snapshot import Fingerprint, files_changed, fingerprint
 from ..prompts.contract import BRIEF_GUIDE, IN_PROJECT, worker_contract
 from ..runtime import python_invocation_hint
+from ..tools.executor import current_tool_events
 from ..tools.schema import ToolDef, callable_to_tool_def
 from .delegate import _is_cli_proxy
 from .lifecycle import RunCancelled
@@ -135,6 +138,25 @@ def _caller(app):
     return None
 
 
+# What the helper view and the record need of a helper's events. Its prose
+# stays out: the planner reads the report, and the screen shows the calls.
+_FORWARDED_EVENTS = frozenset({"tool_pending", "tool_start", "tool_done", "notice"})
+
+
+def _tree(cwd: str) -> Union[str, Fingerprint, None]:
+    """The tree now: a git snapshot, or outside git a file fingerprint."""
+    return snapshot(cwd) or fingerprint(cwd)
+
+
+def _changed(cwd: str, before, after) -> Optional[list[str]]:
+    """Files that differ between two _tree states, or None when unknowable."""
+    if isinstance(before, str) and isinstance(after, str):
+        return changed_between(cwd, before, after)
+    if isinstance(before, dict) and isinstance(after, dict):
+        return files_changed(before, after)
+    return None
+
+
 def _exit_code(output: object) -> str:
     """'exit N' from a run_command result, or why it never ran.
 
@@ -172,7 +194,7 @@ def _commands(tool_log: list) -> list[str]:
 def _record(helper, tool_log: list, changed: Optional[list], seconds: float) -> str:
     """Cascade's own account of a helper run: what changed, what ran, the bill."""
     if changed is None:
-        files = "unknown (not a git repository)"
+        files = "unknown (the folder is too large to compare without git)"
     else:
         files = ", ".join(changed) if changed else "none"
     commands = _commands(tool_log)
@@ -214,24 +236,41 @@ def build_assign_tool(app, *, lane: Optional[Callable[[], object]] = None) -> To
             name: tool for name, tool in getattr(app, "tool_registry", {}).items()
             if name not in PLANNER_ONLY_TOOLS
         }
-        before = snapshot(cwd)
+        before = _tree(cwd)
         started = time.monotonic()
-        reply, tool_log, failure = "", [], ""
+        # The record is built from the helper's events as they happen, not
+        # from what its loop returns: a helper whose stream dies after forty
+        # calls never returns, and its record must still name them.
+        tool_log: list[dict] = []
+        outer = current_tool_events.get()
+        agent = str(helper.config.model).rsplit("/", 1)[-1]
+
+        def on_event(event) -> None:
+            if event.kind == "tool_done":
+                tool_log.append({
+                    "tool": event.tool_name, "input": event.tool_input,
+                    "output": event.tool_output,
+                })
+            if outer is not None and event.kind in _FORWARDED_EVENTS:
+                outer(replace(event, agent=agent))
+
+        reply, failure = "", ""
         try:
             with helper.working_directory(cwd), helper.cancellation_scope(token):
-                reply, tool_log = helper.ask_with_tools(
+                reply, _ = helper.ask_with_tools(
                     [{"role": "user", "content": brief}],
                     tools,
                     system=helper_system(helper.config.model, set(tools)),
                     max_rounds=HELPER_MAX_ROUNDS,
+                    on_tool_event=on_event,
                 )
         except RunCancelled:
             raise
         except Exception as exc:  # noqa: BLE001 - a failed helper is a result, not a crash
             failure = str(exc) or type(exc).__name__
         finally:
-            after = snapshot(cwd)
-        changed = changed_between(cwd, before, after) if before else None
+            after = _tree(cwd)
+        changed = _changed(cwd, before, after)
         report = (reply or "").strip() or "(The helper ended without a report.)"
         head = (
             f"The helper stopped with an error: {failure}" if failure
