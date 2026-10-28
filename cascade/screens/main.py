@@ -44,6 +44,7 @@ from ..widgets.cascade_panel import CascadeRunPanel
 from ..widgets.run_panel import RUN_ID_WIDTH, RunPanel
 from ..widgets.status_bar import StatusBar
 from ..widgets.stream_message import StreamMessage
+from ..widgets.helper_view import HelperActivity, activity_label
 from ..widgets.tool_call import append_tool_activity
 from ..theme import PALETTE, MODE_CYCLE, MODES, get_default_mode
 from ..commands import CommandHandler
@@ -285,6 +286,8 @@ class MainScreen(Screen):
         self._cmd_handler: CommandHandler | None = None
         # The persistent, bottom-anchored turn indicator (resolved on mount).
         self._thinking: RunPanel | None = None
+        # The view of the helper the current assign call is running, if any.
+        self._helper_view: HelperActivity | None = None
         self._exit_hook_fired = False
         self._activity_timer = None
         self._activity_provider = None
@@ -2538,6 +2541,9 @@ class MainScreen(Screen):
         """Handle tool progress events on the main thread."""
         if self._thinking:
             self._thinking.note_event()
+        if event.agent:
+            self._on_helper_event(event)
+            return
         if event.kind == "text_delta":
             # A prose fragment as it streams. Append it to the one open live
             # widget so a summary that arrives in many pieces renders as a
@@ -2579,12 +2585,22 @@ class MainScreen(Screen):
             # A tool begins: seal any open streamed narration above it so the
             # scrollback reads narration -> tool, not tool interleaved into prose.
             self._close_narration()
+            if event.tool_name == "assign":
+                # Each assign call gets a fresh view, so a cancelled one that
+                # never returned cannot swallow the next helper's calls.
+                self._helper_view = None
             if self._thinking:
                 self._thinking.set_label(f"calling {event.tool_name}...")
         elif event.kind == "tool_done":
             self._close_narration()
             if self._thinking:
                 self._thinking.set_label(f"{event.tool_name} done")
+            view = self._helper_view
+            if event.tool_name == "assign" and view is not None and not view.finished:
+                # The helper's view already stands for this call; it settles
+                # to the outcome instead of a second, generic row below it.
+                view.finish(event.tool_output)
+                return
             # Guarded like the notice branch: the planning worker dispatches
             # here from a thread, so a teardown-time miss would raise back
             # into that worker and end the turn.
@@ -2600,6 +2616,29 @@ class MainScreen(Screen):
                     self._scroll_chat_end(chat, force=True)
             except Exception:
                 pass
+
+    def _on_helper_event(self, event: ToolEvent) -> None:
+        """A helper's progress, forwarded by assign: its own view, and the dock."""
+        view = self._helper_view
+        if view is None or view.finished:
+            view = HelperActivity(event.agent)
+            self._helper_view = view
+            # Guarded like the tool_done branch: this runs on a worker's behalf.
+            try:
+                chat = self.query_one(ChatHistory)
+                follow = self._should_follow_chat(chat)
+                chat.mount(view)
+                if follow:
+                    self._scroll_chat_end(chat, force=True)
+            except Exception:
+                pass
+        if event.kind in {"tool_pending", "tool_start"}:
+            view.started(event)
+        elif event.kind == "tool_done":
+            view.done(event)
+        label = activity_label(event)
+        if self._thinking and label:
+            self._thinking.set_label(label)
 
     def _capture_checkpoint(self) -> None:
         """Pin the pre-turn worktree under Cascade's private ref namespace."""

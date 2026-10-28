@@ -424,7 +424,7 @@ def _display_verb(tool_name: str) -> str:
     lowered = tool_name.lower()
     if "grep" in lowered or "search" in lowered:
         return "grep"
-    if lowered in {"replace_in_file", "edit_file", "apply_patch"}:
+    if lowered in {"str_replace", "replace_in_file", "edit_file", "apply_patch"}:
         return "edit"
     if lowered in {"write_file", "append_file"}:
         return "write"
@@ -454,6 +454,9 @@ def _result_summary(verb: str, tool_input: dict, output: str, failed: bool) -> s
     if verb == "grep":
         count = len([line for line in stripped.splitlines() if line.strip()])
         return f"{count} hit{'s' if count != 1 else ''}"
+    if verb == "write":
+        count = len(str(tool_input.get("content", "")).splitlines())
+        return f"{count} line{'s' if count != 1 else ''}"
     if verb == "edit":
         removed = len(str(tool_input.get("old_string", "")).splitlines())
         added = len(str(tool_input.get("new_string", "")).splitlines())

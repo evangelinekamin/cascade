@@ -19,7 +19,7 @@ from cascade.history import HistoryDB
 from cascade.screens.main import MainScreen
 from cascade.swarm.lifecycle import RunContext
 from cascade.widgets.input_frame import InputFrame, ChatTextArea
-from cascade.widgets.run_panel import RunPanel
+from cascade.widgets.run_panel import SPINNER, RunPanel
 from cascade.widgets.message import (
     QueuePreview,
     QueuedPromptRow,
@@ -56,7 +56,7 @@ def test_run_panel_render_shows_label_and_elapsed_clock():
     out = _console_render(panel.render())
     assert "calling read_file..." in out
     assert "0:03" in out
-    assert "⏵ running" in out
+    assert f"{SPINNER[0]} running" in out
 
 
 def test_queued_prompt_row_render_shows_summary_and_affordance():

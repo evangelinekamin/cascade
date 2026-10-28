@@ -77,6 +77,7 @@ from cascade.widgets.message import (
 from cascade.widgets.odometer import OdometerCounter
 from cascade.widgets.status_bar import StatusBar
 from cascade.widgets.cascade_panel import CascadeRunPanel
+from cascade.widgets.helper_view import HelperActivity
 from cascade.widgets.run_panel import RunPanel
 from cascade.widgets.stream_message import StreamMessage, _ProseBody, _TableBody
 from cascade.widgets.tool_call import (
@@ -161,6 +162,7 @@ WIDGET_FACTORY: dict[str, Callable[[], Widget]] = {
     "CascadeRunPanel": lambda: CascadeRunPanel(),
     "QueuedPromptRow": lambda: QueuedPromptRow(0, "a queued prompt"),
     "ToolActivityLog": lambda: ToolActivityLog(),
+    "HelperActivity": lambda: HelperActivity("mimo-v2.6-flash"),
     "_ToolActivityRow": lambda: _ToolActivityRow("read_file", {"path": "a.py"}, "ok"),
     "ToolCallWidget": lambda: ToolCallWidget("read_file", {"path": "a.py"}, "ok"),
     "WelcomeHeader": lambda: WelcomeHeader(active_provider="gemini", providers={}, version="0.3.0"),

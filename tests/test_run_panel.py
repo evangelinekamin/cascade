@@ -14,7 +14,7 @@ from rich.cells import cell_len
 from textual.geometry import Size
 
 from cascade.theme import PALETTE
-from cascade.widgets.run_panel import RunPanel, since_last_event
+from cascade.widgets.run_panel import SPINNER, RunPanel, since_last_event
 
 
 class _FixedWidth(RunPanel):
@@ -86,7 +86,7 @@ def test_run_panel_shows_real_run_identity():
     assert "z-ai/glm-5.2" in plain
     assert "calling read_file..." in plain
     assert "0:03" in plain
-    assert "⏵ running" in plain
+    assert f"{SPINNER[0]} running" in plain
 
 
 def test_the_activity_row_does_not_double_the_verb():

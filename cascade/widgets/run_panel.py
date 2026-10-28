@@ -38,6 +38,12 @@ def progress_bar(done: int, total: int, width: int = 10, *, queued: bool = False
 # so the figure changes ink rather than waiting to be asked.
 SILENT_SECONDS = 60
 
+# The dock's spinner. It shows that the app is responsive, and nothing more:
+# whether the run is still working is the last-event figure's job, which moves
+# only when a real callback fires.
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+_SPINNER_SECONDS = 0.125
+
 # One width for a run id wherever one is shown: the eight characters /apply
 # takes. A shorter prefix in the dock and a longer one in the notices read as
 # two different ids for the same run.
@@ -100,6 +106,7 @@ class RunPanel(Static):
         # clock alone -- see ``since_last_event``.
         self._last_event_at = self._started_at
         self._timer = None
+        self._frame = 0
 
     @property
     def active(self) -> bool:
@@ -125,7 +132,7 @@ class RunPanel(Static):
         self._last_event_at = self._started_at
         self.add_class("active")
         if self._timer is None:
-            self._timer = self.set_interval(1.0, self.refresh)
+            self._timer = self.set_interval(_SPINNER_SECONDS, self._advance_spinner)
         self.refresh()
 
     def set_run(
@@ -146,6 +153,10 @@ class RunPanel(Static):
             self._escalation = escalation
         self.refresh()
 
+    def _advance_spinner(self) -> None:
+        self._frame = (self._frame + 1) % len(SPINNER)
+        self.refresh()
+
     def note_event(self) -> None:
         """Record that the run just did something observable.
 
@@ -153,7 +164,7 @@ class RunPanel(Static):
         events, cascade phases -- so the liveness figure reports work, not the
         passage of time.
         """
-        # The interval timer already redraws once a second, so a repaint per
+        # The spinner timer already redraws several times a second, so a repaint per
         # streamed chunk buys nothing; only a figure that has visibly moved
         # warrants one.
         previous, self._last_event_at = self._last_event_at, time.monotonic()
@@ -176,7 +187,7 @@ class RunPanel(Static):
     def render(self) -> Text:
         width = max(1, self.size.width or 100)
         elapsed = _elapsed(self._started_at)
-        header_label = Text("⏵ running ", style=f"bold {PALETTE.accent}")
+        header_label = Text(f"{SPINNER[self._frame]} running ", style=f"bold {PALETTE.accent}")
         # The way out belongs beside the clock: an elapsed figure with no
         # named stop key tells the user she is spending money and nothing else.
         rule_width = max(
