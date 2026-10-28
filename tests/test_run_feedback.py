@@ -99,7 +99,7 @@ def _drive_cascade(app, screen, monkeypatch, run_cascade, orchestrator=None):
     })
     monkeypatch.setattr(
         auto_mod, "_lane_provider",
-        lambda app_, provider, model, prefs: lanes.get(model, MagicMock()),
+        lambda app_, provider, model, prefs, caps=None: lanes.get(model, MagicMock()),
     )
     monkeypatch.setattr(run_mod, "run_cascade", run_cascade)
     core = _core()

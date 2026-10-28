@@ -171,7 +171,7 @@ def test_an_empty_brief_is_refused_before_any_helper_runs(repo):
 
 def test_a_cli_proxy_build_lane_never_serves_as_a_helper(monkeypatch):
     proxy = SimpleNamespace(_use_cli_proxy=True, config=SimpleNamespace(model="m"))
-    monkeypatch.setattr("cascade.swarm.service.role_lane", lambda *_a: proxy)
+    monkeypatch.setattr("cascade.swarm.service.role_lane", lambda *_a, **_k: proxy)
     monkeypatch.setattr("cascade.swarm.roles.resolve_roles", lambda _c: {})
 
     assert assign_mod._build_lane(SimpleNamespace(config=None)) is None
@@ -221,3 +221,24 @@ def test_a_helper_runs_on_a_bounded_round_budget(repo):
 
     assert seen["max_rounds"] == assign_mod.HELPER_MAX_ROUNDS
     assert 30 < assign_mod.HELPER_MAX_ROUNDS <= 80
+
+
+def test_the_helper_lane_is_capped_per_reply_and_in_context(monkeypatch):
+    """Regression (2026-10-27): with no reply limit, one MiMo reply ran to the
+    model's 131,072-token default, and the request that carried it hung for 8
+    minutes. The caps make a runaway a truncated reply the loop re-asks."""
+    seen = {}
+
+    def role_lane(_app, _roles, _role, caps=None):
+        seen["caps"] = caps
+        return SimpleNamespace(config=SimpleNamespace(model="m"))
+
+    monkeypatch.setattr("cascade.swarm.service.role_lane", role_lane)
+    monkeypatch.setattr("cascade.swarm.roles.resolve_roles", lambda _c: {})
+
+    assert assign_mod._build_lane(SimpleNamespace(config=None)) is not None
+    assert seen["caps"] == {
+        "max_tokens": assign_mod.HELPER_MAX_REPLY_TOKENS,
+        "context_window": assign_mod.HELPER_CONTEXT_WINDOW,
+    }
+    assert assign_mod.HELPER_MAX_REPLY_TOKENS <= 32_768

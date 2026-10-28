@@ -43,6 +43,16 @@ from .lifecycle import RunCancelled
 # a helper stopped here still ends with its report.
 HELPER_MAX_ROUNDS = 60
 
+# A helper's limits per reply and on its own history. With none, MiMo's reply
+# limit was its whole 131,072-token default: on 2026-10-27 one reply ran to it
+# (a shell command of degenerate repetition), and the next request, carrying
+# 238K tokens, hung for 8 minutes and failed as "Network connection lost". A
+# reply cut off at the cap is refused and re-asked by the tool loop with its
+# arguments blanked, and the loop trims old tool output once the history
+# passes 0.7 of the window -- so one step can neither run away nor bury itself.
+HELPER_MAX_REPLY_TOKENS = 32_768
+HELPER_CONTEXT_WINDOW = 131_072
+
 # Planner-only tools. A helper that could delegate or assign would nest a
 # second layer of agents nobody briefed; the todo list is the planner's plan.
 PLANNER_ONLY_TOOLS = frozenset({"assign", "delegate", "todo"})
@@ -101,7 +111,10 @@ def _build_lane(app):
     from .service import role_lane
 
     try:
-        provider = role_lane(app, resolve_roles(app.config), WORKER)
+        provider = role_lane(app, resolve_roles(app.config), WORKER, caps={
+            "max_tokens": HELPER_MAX_REPLY_TOKENS,
+            "context_window": HELPER_CONTEXT_WINDOW,
+        })
     except Exception:  # noqa: BLE001 - an unresolvable lane is "no helper"
         return None
     if provider is None or _is_cli_proxy(provider):

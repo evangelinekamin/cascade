@@ -369,8 +369,17 @@ def _lane_preferences(config: dict, lane: str) -> dict:
     return config.get("provider_preferences") or {}
 
 
-def _lane_provider(app, provider_name: str, model: str, preferences: dict):
-    """Clone a configured provider for a control/recon lane without mutating chat."""
+def _lane_provider(
+    app, provider_name: str, model: str, preferences: dict,
+    caps: "dict[str, int] | None" = None,
+):
+    """Clone a configured provider for a control/recon lane without mutating chat.
+
+    *caps* holds named config fields at or below a limit; a smaller configured
+    value is an operator choice and wins. They are applied to the config the
+    clone is built from, because OpenRouter restores its window to that value
+    when it folds in endpoint metadata on the first request.
+    """
     original = app.providers.get(provider_name)
     if original is None:
         return None
@@ -383,10 +392,15 @@ def _lane_provider(app, provider_name: str, model: str, preferences: dict):
         # and compacts for a cost that does not exist. Providers that never
         # derive publish no baseline and clone from config unchanged.
         baseline = getattr(original, "configured_baseline", None) or original.config
+        limits = {
+            field: min(getattr(baseline, field) or cap, cap)
+            for field, cap in (caps or {}).items()
+        }
         config = replace(
             baseline,
             model=model,
             provider_preferences=dict(preferences),
+            **limits,
         )
         clone = type(original)(config)
         # Clones must keep the hook + permission gates they were wired with.

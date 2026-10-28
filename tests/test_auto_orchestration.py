@@ -704,3 +704,38 @@ def test_lane_clone_starts_from_the_configured_baseline():
     assert clone.config.context_window is None
     assert clone.config.price_cliff_tokens is None
     assert clone._configured_cliff is None
+
+
+def test_lane_caps_hold_config_at_or_below_a_limit_and_survive_metadata():
+    """A capped lane keeps the cap after the first request folds endpoint
+    metadata in: OpenRouter resets context_window to the value the provider
+    was constructed with, so the cap must be in that value, not set later."""
+    from unittest.mock import patch
+
+    from cascade.providers.openrouter import OpenRouterProvider
+    from cascade.swarm.auto import _lane_provider
+
+    roomy = OpenRouterProvider(ProviderConfig(api_key="k", model="m"))
+    tight = OpenRouterProvider(ProviderConfig(api_key="k", model="m", max_tokens=8_000))
+    caps = {"max_tokens": 32_768, "context_window": 131_072}
+
+    capped = _lane_provider(SimpleNamespace(providers={"openrouter": roomy}), "openrouter", "m", {}, caps=caps)
+    kept = _lane_provider(SimpleNamespace(providers={"openrouter": tight}), "openrouter", "m", {}, caps=caps)
+
+    class _Meta:
+        effective_context = 1_050_000
+        recommended_order = ()
+        endpoints = ()
+        supports_temperature = True
+        price_cliff_tokens = None
+
+    with patch("cascade.providers.openrouter_meta.model_meta", return_value=_Meta()), \
+            patch("cascade.providers.openrouter._META_ENABLED", True):
+        capped._apply_meta()
+
+    assert capped.config.max_tokens == 32_768
+    assert capped.config.context_window == 131_072
+    # A smaller configured value is an operator choice, and wins.
+    assert kept.config.max_tokens == 8_000
+    # The chat provider it was cloned from is untouched.
+    assert roomy.config.max_tokens is None and roomy.config.context_window is None

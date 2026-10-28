@@ -13,7 +13,7 @@ from .roles import ORCHESTRATOR, WORKER, VERIFIER, resolve_roles
 from .continuation import turn_spend
 
 
-def role_lane(app, roles, role_name):
+def role_lane(app, roles, role_name, caps=None):
     from .auto import _lane_provider
 
     role = roles[role_name]
@@ -21,7 +21,7 @@ def role_lane(app, roles, role_name):
     preferences = config.get(f"{role_name}_provider_preferences")
     if preferences is None:
         preferences = config.get("provider_preferences", {})
-    provider = _lane_provider(app, role.provider, role.model, dict(preferences or {}))
+    provider = _lane_provider(app, role.provider, role.model, dict(preferences or {}), caps=caps)
     return provider
 
 

@@ -80,7 +80,7 @@ def _patch_lanes(monkeypatch, rounds_by_model=None):
     monkeypatch.setattr(roles_mod, "resolve_roles", lambda config: _roles())
     monkeypatch.setattr(
         auto_mod, "_lane_provider",
-        lambda app, provider, model, prefs: _FakeLane(
+        lambda app, provider, model, prefs, caps=None: _FakeLane(
             model, usage_by_model.get(model), rounds_by_model.get(model),
         ),
     )

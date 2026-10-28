@@ -180,7 +180,7 @@ def _drive_cascade(app, screen, monkeypatch, planner=None):
     })
     monkeypatch.setattr(
         auto_mod, "_lane_provider",
-        lambda app_, provider, model, prefs: lanes.get(model, MagicMock()),
+        lambda app_, provider, model, prefs, caps=None: lanes.get(model, MagicMock()),
     )
 
     def run_cascade(cli_app, prompt, **kwargs):

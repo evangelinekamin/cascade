@@ -20,9 +20,15 @@ from .base import BasePlugin
 from .registry import register_plugin
 from ..runtime import user_cache_path
 from ..tools.filters import apply_output_filter
+from ..tools.schema import ToolError
 
 _MAX_OUTPUT_CHARS = 4000
 _COMMAND_TIMEOUT = 120.0
+# Well past any real one-liner or inline script (the longest in the
+# 2026-10-27 session that did useful work was under 4,000 characters), and
+# well short of the 128 KiB a single exec argument may be. Past it, a
+# command is a runaway reply, not a command.
+_MAX_COMMAND_CHARS = 16_384
 
 # tee: raw command output spills here so a filtered/truncated result
 # always has a recoverable full copy (rtk's bound-and-spill principle).
@@ -77,6 +83,13 @@ class ExecPlugin(BasePlugin):
         Args:
             command: The shell command to run.
         """
+        if len(command) > _MAX_COMMAND_CHARS:
+            raise ToolError(
+                f"Refused: this command is {len(command):,} characters long, past "
+                f"the {_MAX_COMMAND_CHARS:,} limit. Put a long script in a file "
+                "with write_file and run that file, or split the work into "
+                "smaller commands."
+            )
         try:
             completed = subprocess.run(
                 command,
