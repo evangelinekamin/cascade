@@ -255,7 +255,9 @@ def model_family(model: str | None) -> str:
 VISION_MODEL_TAGS: tuple[str, ...] = (
     "claude",   # every modern Claude (opus/sonnet/fable) is multimodal
     "gpt-5",    # gpt-5.x terra/luna families
+    "gpt-6",    # gpt-6.x sol (OpenRouter input_modalities: image, checked 2026-10-28)
     "gemini",   # gemini 3.x pro/flash
+    "mimo-v2.6",  # Xiaomi MiMo v2.6 (same check; earlier MiMo is not confirmed)
 )
 
 

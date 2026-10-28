@@ -27,6 +27,13 @@ def test_model_supports_vision_allowlist():
     assert not model_supports_vision("")
 
 
+def test_the_current_planner_and_build_lanes_can_see_images():
+    """OpenRouter lists image input for both (checked 2026-10-28); with only
+    "gpt-5" on the list, a pasted image on the Sol planner was refused."""
+    assert model_supports_vision("openai/gpt-6.1-sol")
+    assert model_supports_vision("xiaomi/mimo-v2.6-flash")
+
+
 def test_lane_supports_vision_blocks_cli_proxy_even_for_vision_model():
     assert lane_supports_vision(_prov("claude-opus-5")) is True
     # A subscription CLI proxy flattens the turn to text -> cannot see images.

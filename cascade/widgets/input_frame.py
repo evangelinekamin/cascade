@@ -1,5 +1,7 @@
 """Borderless composer, staged mode switcher, and slash autocomplete."""
 
+from pathlib import Path
+
 from rich.text import Text
 from textual import events
 from textual._context import NoActiveAppError
@@ -11,6 +13,7 @@ from textual.app import ComposeResult
 from textual.widgets import Static, Label, TextArea
 from textual.reactive import reactive
 
+from ..clipboard_image import image_paths_in, read_clipboard_image
 from ..theme import MODE_CYCLE, MODES, PALETTE, get_provider_tint
 from ..commands import get_matching_commands, is_known_command, live_mode_bindings
 from ..ui.grid import fit, lead
@@ -33,7 +36,11 @@ class ChatTextArea(TextArea):
     - Enter submits (posts ``ChatTextArea.Submitted``).
     - shift+enter (modern terminals) or ctrl+j inserts a newline.
     - Pasted text is inserted verbatim and stays fully editable -- no
-      opaque ``[pasted N chars]`` placeholder.
+      opaque ``[pasted N chars]`` placeholder. A paste that is only paths to
+      image files attaches them instead.
+    - alt+v attaches the clipboard's image; ctrl+v does too, and pastes text
+      when there is none. Windows Terminal keeps ctrl+v for its own paste,
+      which is why alt+v exists.
     - Up/Down navigate prompt history only when the cursor is on the
       first/last line; otherwise they move between lines as normal.
     - Height tracks the soft-wrapped content up to ``MAX_ROWS``.
@@ -65,9 +72,17 @@ class ChatTextArea(TextArea):
             super().__init__()
             self.delta = delta
 
+    class ImagePasted(Message):
+        """An image to attach: a saved clipboard image, or a pasted path."""
+
+        def __init__(self, path: Path) -> None:
+            super().__init__()
+            self.path = path
+
     BINDINGS = [
         Binding("shift+enter", "newline", "Newline", show=False),
         Binding("ctrl+j", "newline", "Newline", show=False),
+        Binding("alt+v", "paste_image", "Paste image", show=False),
     ]
 
     def __init__(self, **kwargs) -> None:
@@ -121,6 +136,45 @@ class ChatTextArea(TextArea):
             # newest messages would slide below the fold. The screen owns that
             # re-anchoring; the composer stays unaware of the transcript.
             self.post_message(self.Resized(delta))
+
+    # -- images ---------------------------------------------------------
+
+    def _on_paste(self, event: events.Paste) -> None:
+        # Ordinary text falls through: Textual then runs TextArea's own paste
+        # handler, which inserts it. prevent_default is what skips that.
+        paths = image_paths_in(event.text)
+        if paths:
+            event.prevent_default()
+            for path in paths:
+                self.post_message(self.ImagePasted(path))
+        elif not event.text:
+            # Some terminals send an empty paste when the clipboard holds
+            # only an image: ask the clipboard for it.
+            event.prevent_default()
+            self._read_clipboard(paste_text_if_none=False)
+
+    def action_paste_image(self) -> None:
+        self._read_clipboard(paste_text_if_none=False)
+
+    def action_paste(self) -> None:
+        """ctrl+v: the clipboard's image if it has one, else TextArea's paste."""
+        self._read_clipboard(paste_text_if_none=True)
+
+    def _read_clipboard(self, *, paste_text_if_none: bool) -> None:
+        # powershell.exe takes a second or two on WSL: never on the UI thread.
+        def read() -> None:
+            path = read_clipboard_image()
+            self.app.call_from_thread(self._clipboard_read, path, paste_text_if_none)
+
+        self.run_worker(read, thread=True, group="clipboard-image", exclusive=True)
+
+    def _clipboard_read(self, path: "Path | None", paste_text_if_none: bool) -> None:
+        if path is not None:
+            self.post_message(self.ImagePasted(path))
+        elif paste_text_if_none:
+            super().action_paste()
+        else:
+            self.app.notify("No image on the clipboard.")
 
     # -- history --------------------------------------------------------
 

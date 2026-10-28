@@ -3403,6 +3403,14 @@ class MainScreen(Screen):
         if self._should_follow_chat(chat):
             self.call_after_refresh(chat.scroll_end, animate=False)
 
+    def on_chat_text_area_image_pasted(self, event: ChatTextArea.ImagePasted) -> None:
+        self._attach_image(event.path)
+
+    def _attach_image(self, path: Path) -> None:
+        """Attach through /image, so a paste gets its checks and its notice."""
+        if self._cmd_handler is not None:
+            self._cmd_handler.handle(f"/image {path}")
+
     def on_chat_text_area_resized(self, event: ChatTextArea.Resized) -> None:
         """Keep the transcript pinned to the bottom when the composer grows.
 
