@@ -14,7 +14,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Optional
 
-from ..tools.schema import ToolDef, callable_to_tool_def
+from ..tools.schema import ToolDef, ToolError, callable_to_tool_def
 from ..tools.textedit import _post_edit_check, _replace_in_text, search_literal
 from .lifecycle import CancellationToken, RunCancelled, run_cancellable_shell
 
@@ -214,18 +214,18 @@ class WorkspaceTools:
             target = self._resolve(path)
             content = target.read_text()
         except Exception as exc:
-            return f"Error reading {path}: {exc}"
+            raise ToolError(f"Error reading {path}: {exc}") from exc
         updated, note = _replace_in_text(content, old_string, new_string)
         if updated is None:
-            return f"No change to {path}: {note}"
+            raise ToolError(f"No change to {path}: {note}")
         try:
             target.write_text(updated)
         except Exception as exc:
-            return f"Error writing {path}: {exc}"
+            raise ToolError(f"Error writing {path}: {exc}") from exc
         self._checkpoint()
         issue = _post_edit_check(target)
         if issue:
-            return f"{note} in {path}, but a syntax check failed: {issue}. Fix it."
+            raise ToolError(f"{note} in {path}, but a syntax check failed: {issue}. Fix it.")
         return f"{note} in {path}"
 
     def list_files(self, path: str = ".") -> list[str]:

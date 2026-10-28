@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from typing import Literal
 
 
-from cascade.tools.schema import callable_to_tool_def, _annotation_to_schema
+from cascade.tools.schema import ToolError, callable_to_tool_def, _annotation_to_schema
 from cascade.tools.executor import ToolExecutor, ConcurrentToolExecutor
 from cascade.tools.reflection import (
     reflect,
@@ -689,6 +689,51 @@ class TestConcurrentToolExecutor:
         results = [json.loads(r) for r in executor.execute_batch([("read", {"x": "a"})])]
 
         assert "blocked" in results[0]["error"].lower()
+
+    def test_a_failed_edit_stops_later_edits_to_that_file_in_the_batch(self):
+        """Regression (2026-10-27): a helper sent 37 str_replace calls on one
+        file in a single response; the first failed and the other 36 were
+        applied to a file that no longer matched what the model pictured."""
+        applied = []
+
+        def edit(path: str, old: str) -> str:
+            if old == "missing":
+                raise ToolError(f"No change to {path}: old_string not found in the file")
+            applied.append((path, old))
+            return f"replaced in {path}"
+
+        def read(path: str) -> str:
+            return f"contents of {path}"
+
+        tools = {
+            "edit": callable_to_tool_def("edit", edit),
+            "read": callable_to_tool_def("read", read, read_only=True),
+        }
+        executor = ConcurrentToolExecutor(tools)
+
+        results = [json.loads(r) for r in executor.execute_batch([
+            ("edit", {"path": "a.py", "old": "one"}),
+            ("edit", {"path": "a.py", "old": "missing"}),
+            ("edit", {"path": "a.py", "old": "three"}),
+            ("read", {"path": "a.py"}),
+            ("edit", {"path": "b.py", "old": "four"}),
+        ])]
+
+        assert applied == [("a.py", "one"), ("b.py", "four")]
+        assert results[1]["error"] == "No change to a.py: old_string not found in the file"
+        assert "Skipped" in results[2]["error"] and "a.py" in results[2]["error"]
+        assert "read a.py again" in results[2]["error"].lower()
+        # Reading the file is exactly what the model should do next.
+        assert results[3]["result"] == "contents of a.py"
+        assert results[4]["result"] == "replaced in b.py"
+
+    def test_a_tool_error_reaches_the_model_verbatim(self):
+        def edit(path: str) -> str:
+            raise ToolError(f"{path} not found")
+
+        executor = ConcurrentToolExecutor({"edit": callable_to_tool_def("edit", edit)})
+
+        assert json.loads(executor.execute("edit", {"path": "x.py"})) == {"error": "x.py not found"}
 
     def test_empty_batch_returns_empty_list(self):
         executor = ConcurrentToolExecutor({})

@@ -1,8 +1,11 @@
 """Tests for the chat agent's surgical-edit + search plugin (Wave 2)."""
 
+import pytest
+
 from cascade.plugins.file_edit import FileEditPlugin
 from cascade.tools import build_tool_registry
 from cascade.tools.permissions import PermissionEngine
+from cascade.tools.schema import ToolError
 
 
 # -- str_replace: the surgical editor ---------------------------------------
@@ -21,9 +24,11 @@ def test_str_replace_refuses_ambiguous_match(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "m.py").write_text("x = 1\nx = 1\n")
 
-    result = FileEditPlugin.str_replace("m.py", "x = 1", "x = 2")
+    # A failed edit raises, so the executor reports it as an error rather than
+    # a result -- which is what lets a batch stop editing a file it misjudged.
+    with pytest.raises(ToolError, match="2 places"):
+        FileEditPlugin.str_replace("m.py", "x = 1", "x = 2")
 
-    assert "2 places" in result
     # Nothing is written when the target is ambiguous.
     assert (tmp_path / "m.py").read_text() == "x = 1\nx = 1\n"
 
@@ -45,27 +50,27 @@ def test_str_replace_flags_python_syntax_break(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "m.py").write_text("def ok():\n    return 1\n")
 
-    result = FileEditPlugin.str_replace("m.py", "return 1", "return (")
+    # The edit is applied, but the file no longer parses: that is a failure.
+    with pytest.raises(ToolError, match="syntax check failed.*Fix it"):
+        FileEditPlugin.str_replace("m.py", "return 1", "return (")
 
-    assert "syntax check failed" in result
-    assert "Fix it" in result
+    assert "return (" in (tmp_path / "m.py").read_text()
 
 
 def test_str_replace_reports_missing_file(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
-    result = FileEditPlugin.str_replace("nope.py", "a", "b")
-
-    assert "not found" in result
+    with pytest.raises(ToolError, match="not found"):
+        FileEditPlugin.str_replace("nope.py", "a", "b")
 
 
 def test_str_replace_reports_snippet_not_found(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "m.py").write_text("a = 1\n")
 
-    result = FileEditPlugin.str_replace("m.py", "missing", "x")
+    with pytest.raises(ToolError, match="not found"):
+        FileEditPlugin.str_replace("m.py", "missing", "x")
 
-    assert "not found" in result
     assert (tmp_path / "m.py").read_text() == "a = 1\n"
 
 

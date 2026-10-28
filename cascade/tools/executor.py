@@ -14,7 +14,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 
-from .schema import ToolDef
+from .schema import ToolDef, ToolError
 from .permissions import PermissionContext
 from ..hooks import HookEvent, HookContext, HookRunner
 
@@ -189,6 +189,8 @@ class ToolExecutor:
         try:
             result = tool.handler(**arguments)
             result_str = json.dumps({"result": result})
+        except ToolError as e:
+            result_str = json.dumps({"error": str(e)})
         except TypeError as e:
             result_str = json.dumps({"error": f"Invalid arguments for {tool_name}: {e}"})
         except Exception as e:
@@ -371,6 +373,7 @@ class ConcurrentToolExecutor(ToolExecutor):
         """
         results: list[str] = []
         segment: list[Call] = []
+        failed_files: set[str] = set()
 
         for tool_name, arguments in calls:
             if self._is_concurrency_safe(tool_name):
@@ -380,10 +383,38 @@ class ConcurrentToolExecutor(ToolExecutor):
             # this one exclusively before any later call is considered.
             results.extend(self._run_parallel(segment))
             segment = []
-            results.append(self.execute(tool_name, arguments))
+            results.append(self._execute_unless_stale(tool_name, arguments, failed_files))
 
         results.extend(self._run_parallel(segment))
         return results
+
+    def _execute_unless_stale(
+        self, tool_name: str, arguments: dict[str, Any], failed_files: set[str],
+    ) -> str:
+        """Run one mutating call, unless an earlier call in the batch failed on its file.
+
+        The model wrote every call in a response against the file as it was
+        before the response ran. Once a change to a file fails, that picture
+        is wrong, and later edits to the same file land in the wrong place or
+        compound the break (2026-10-27: a helper's first edits to one file
+        failed, and 36 more ran on it in the same response). Skipping them
+        costs one round; the model re-reads the file and redoes what still
+        applies.
+        """
+        tool = self._tools.get(tool_name)
+        files = _file_paths(arguments) if tool is not None and not tool.is_read_only else ()
+        stale = next((path for path in files if path in failed_files), None)
+        if stale is not None:
+            shown = os.path.relpath(stale)
+            return json.dumps({"error": (
+                f"Skipped: an earlier call in this response failed on {shown}, so this "
+                f"one was written against an out-of-date picture of it. Read {shown} "
+                "again, then redo the changes that still apply."
+            )})
+        result = self.execute(tool_name, arguments)
+        if files and "error" in json.loads(result):
+            failed_files.update(files)
+        return result
 
     def _is_concurrency_safe(self, tool_name: str) -> bool:
         tool = self._tools.get(tool_name)
@@ -448,13 +479,24 @@ _PATH_ARGUMENTS = frozenset({
 })
 
 
-def _resource_paths(arguments: dict[str, Any]) -> tuple[str, ...]:
+# The subset of _PATH_ARGUMENTS that names one file a call changes, rather
+# than a directory it runs in.
+_FILE_ARGUMENTS = frozenset({"path", "file", "file_path"})
+
+
+def _resource_paths(
+    arguments: dict[str, Any], keys: frozenset = _PATH_ARGUMENTS,
+) -> tuple[str, ...]:
     paths = []
     for key, value in arguments.items():
-        if key not in _PATH_ARGUMENTS or not isinstance(value, str) or not value:
+        if key not in keys or not isinstance(value, str) or not value:
             continue
         paths.append(os.path.abspath(os.path.normpath(os.path.expanduser(value))))
     return tuple(paths)
+
+
+def _file_paths(arguments: dict[str, Any]) -> tuple[str, ...]:
+    return _resource_paths(arguments, _FILE_ARGUMENTS)
 
 
 def _paths_overlap(left: str, right: str) -> bool:

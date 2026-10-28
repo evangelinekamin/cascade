@@ -20,6 +20,15 @@ _TYPE_MAP = {
 }
 
 
+class ToolError(Exception):
+    """A handler raises this when the call did not do what was asked.
+
+    The executor reports the message to the model verbatim as an error, so the
+    model and the batch both see a failure -- not a result that happens to
+    describe one.
+    """
+
+
 @dataclass(frozen=True)
 class ToolDef:
     """A tool definition with its JSON Schema and handler.

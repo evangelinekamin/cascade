@@ -22,6 +22,7 @@ from typing import Any
 
 from .base import BasePlugin
 from .registry import register_plugin
+from ..tools.schema import ToolError
 from ..tools.textedit import _post_edit_check, _replace_in_text, search_literal
 
 
@@ -80,9 +81,9 @@ class FileEditPlugin(BasePlugin):
         try:
             raw = target.read_bytes()
         except FileNotFoundError:
-            return f"{path} not found"
+            raise ToolError(f"{path} not found") from None
         except Exception as exc:
-            return f"Error reading {path}: {exc}"
+            raise ToolError(f"Error reading {path}: {exc}") from exc
 
         text = raw.decode("utf-8", errors="replace")
         newline = _dominant_newline(text)
@@ -92,17 +93,17 @@ class FileEditPlugin(BasePlugin):
 
         updated, note = _replace_in_text(normalized, old_norm, new_norm)
         if updated is None:
-            return f"No change to {path}: {note}"
+            raise ToolError(f"No change to {path}: {note}")
 
         payload = updated.replace("\n", newline) if newline == "\r\n" else updated
         try:
             target.write_bytes(payload.encode("utf-8"))
         except Exception as exc:
-            return f"Error writing {path}: {exc}"
+            raise ToolError(f"Error writing {path}: {exc}") from exc
 
         issue = _post_edit_check(target)
         if issue:
-            return f"{note} in {path}, but a syntax check failed: {issue}. Fix it."
+            raise ToolError(f"{note} in {path}, but a syntax check failed: {issue}. Fix it.")
         return f"{note} in {path}"
 
     @staticmethod
