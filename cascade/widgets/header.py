@@ -33,8 +33,10 @@ def _project_snapshot(cwd: str) -> dict[str, str | bool]:
             text=True,
             timeout=1,
         ).stdout.strip()
+        # No index lock: the timeout kills a slow git, and a git killed
+        # while holding the lock leaves the user's next commit failing.
         status = subprocess.run(
-            ["git", "status", "--porcelain"],
+            ["git", "--no-optional-locks", "status", "--porcelain"],
             cwd=cwd,
             capture_output=True,
             text=True,

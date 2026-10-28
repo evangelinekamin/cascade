@@ -678,7 +678,7 @@ class CascadeCore:
             diff_stat = ""
             try:
                 status = subprocess.run(
-                    ["git", "status", "--short"],
+                    ["git", "--no-optional-locks", "status", "--short"],
                     capture_output=True,
                     text=True,
                     timeout=5,

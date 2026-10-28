@@ -35,9 +35,11 @@ def _git_info() -> tuple[str, bool]:
         ).stdout.strip()
         if not branch:
             return "", False
+        # No index lock: the timeout kills a slow git, and a git killed
+        # while holding the lock leaves the user's next commit failing.
         dirty = bool(
             subprocess.run(
-                ["git", "status", "--porcelain"],
+                ["git", "--no-optional-locks", "status", "--porcelain"],
                 capture_output=True,
                 text=True,
                 timeout=2,
