@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from rich.text import Text
+from textual import events
 from textual.widgets import Static
 
 from ..theme import PALETTE
@@ -126,6 +127,14 @@ class DiffBlock(Static):
         return count
 
 
+# A write longer than _WRITE_COLLAPSE_OVER lines shows its first _WRITE_HEAD
+# and a row saying how much more there is; a click shows the rest. Writes of a
+# few hundred lines printed whole buried the turn's prose under them, and
+# hiding a handful of lines behind a click saves nothing, so short ones stay.
+_WRITE_HEAD = 12
+_WRITE_COLLAPSE_OVER = 16
+
+
 class WriteBlock(Static):
     """A written file rendered as numbered ledger rows, like a diff hunk.
 
@@ -147,6 +156,12 @@ class WriteBlock(Static):
         self._file_path = file_path
         self._code = code
         self._language = language
+        self._expanded = False
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        self._expanded = not self._expanded
+        self.refresh(layout=True)
 
     def render(self) -> Text:
         width = max(1, self.size.width or 140)
@@ -163,7 +178,15 @@ class WriteBlock(Static):
         # One Text, appended into, exactly as DiffBlock builds a hunk. Handing
         # a header and a body to a Group printed the body's leading break as a
         # row of its own, so an unspined blank sat under every write header.
-        if lines:
+        collapsed = not self._expanded and len(lines) > _WRITE_COLLAPSE_OVER
+        shown = lines[:_WRITE_HEAD] if collapsed else lines
+        if shown:
             out.append("\n")
-            out.append_text(code_rows(width, lines))
+            out.append_text(code_rows(width, shown))
+        if collapsed:
+            more = Text("┄ ", style=PALETTE.ghost)
+            more.append(f"{len(lines) - len(shown)} more lines", style=PALETTE.muted)
+            more.append(" · click to show", style=PALETTE.faint)
+            out.append("\n")
+            out.append_text(ledger_row(width, prose=more))
         return out
