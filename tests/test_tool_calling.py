@@ -8,6 +8,7 @@ import itertools
 import json
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
 import httpx
@@ -58,11 +59,18 @@ def _make_parallel_tools(probe: _ParallelProbe):
 
 
 def _make_config():
+    # These HTTP-mock tests feed blocking-shaped responses and patch only
+    # ``client.post``, so they exercise the blocking transport. Streaming is now
+    # the default (test_transport_equivalence proves the two transports return
+    # byte-identically), so pin the blocking path here rather than re-serialize
+    # every fixture to SSE -- the guards/hooks/usage under test are transport-
+    # shared code that _stream_round feeds an identically-shaped dict.
     return ProviderConfig(
         api_key="test-key",
         model="test-model",
         temperature=0.7,
         max_tokens=1024,
+        stream_tool_loop=False,
     )
 
 
@@ -466,8 +474,9 @@ class TestToolLoopExhaustion:
     """The tool loop must never hand back a silent empty string on round exhaustion."""
 
     def test_exhaustion_returns_guidance_not_empty(self):
-        """When the model tool-calls until the budget is spent without finishing,
-        surface a clear message (pointing at /solve), not ''."""
+        """When the model tool-calls until the budget is spent without finishing
+        and the wrap-up cannot synthesize a summary, surface a clear pause
+        message -- not '' and not a "/solve" nag."""
         from cascade.providers.openai_provider import OpenAIProvider
 
         prov = OpenAIProvider(_make_config())
@@ -496,9 +505,10 @@ class TestToolLoopExhaustion:
                 _msgs("do a big multi-step task"), tools, max_rounds=2
             )
 
-        assert result.strip()      # not the silent empty that looked like "stopped"
-        assert "/solve" in result  # points at the right tool
-        assert len(log) == 2       # ran the tool each round until the budget was spent
+        assert result.strip()          # not the silent empty that looked like "stopped"
+        assert "/solve" not in result  # the exhaustion nag is gone
+        assert "Paused after" in result  # a neutral pause marker instead
+        assert len(log) == 2           # ran the tool each round until the budget was spent
 
 
 class TestDoomLoopGuard:
@@ -568,9 +578,19 @@ class TestEditRunCycleGuard:
 
         assert "edit-run cycle" in result.lower()
         assert "app.py" in result
-        # Bailed once one file (6 edits) and one command (6 runs) both crossed the
-        # threshold -- at the 12th call, not the full 30-round budget.
-        assert post.call_count == 12
+        # Two-stage, like the doom guard: the first detection (12th call) steers
+        # the model to name two untried approaches and resets the counters; only
+        # a SECOND full cycle hands off. Still far short of the 30-round budget,
+        # and one wasted round is much cheaper than bouncing the user back to
+        # the prompt to re-explain a task the model already has context for.
+        assert post.call_count == 24
+        payloads = [c.kwargs["json"] for c in post.call_args_list if c.kwargs.get("json")]
+        steered = [
+            p for p in payloads
+            if any("two approaches you have NOT tried" in str(m.get("content", ""))
+                   for m in p["messages"])
+        ]
+        assert steered, "the first detection must steer, not hand off"
 
     def test_short_edit_run_burst_then_finish_does_not_bail(self):
         """A handful of edit/run cycles (below the threshold) that then finish must
@@ -645,6 +665,7 @@ class TestOpenRouterToolCalling:
                 api_key="test-key",
                 model="qwen/qwen3.5-9b",
                 fallback_model="minimax/minimax-m2.5",
+                stream_tool_loop=False,  # blocking-shaped fixtures (see _make_config)
             )
         )
         tools = _make_tools()
@@ -785,3 +806,34 @@ class TestRoundUsageAnchor:
         assert prov.last_usage == Usage(input=250, output=15)
         assert prov.last_round_usage == Usage(input=150, output=5)
         assert prov.last_round_usage.total < prov.last_usage.total
+
+
+def test_headless_ask_uses_the_full_turn_round_ceiling():
+    """CascadeCore.ask() (headless / agent path) must allow the same high round
+    ceiling as the TUI, not silently cap at the base default of 5 -- a task that
+    needs more than five tool rounds must not be cut off just because it ran
+    without an interactive screen."""
+    from cascade.cli import CascadeCore
+    from cascade.providers.base import CHAT_TOOL_MAX_ROUNDS
+
+    core = CascadeCore()
+
+    seen = {}
+
+    class _Recorder:
+        name = "rec"
+        config = SimpleNamespace(model="rec-model")
+        last_usage = None
+
+        def ask_with_tools(self, messages, tools, system=None, **kwargs):
+            seen["max_rounds"] = kwargs.get("max_rounds")
+            return "ok", []
+
+    core.providers["rec"] = _Recorder()
+    core.tool_registry = {"echo": object()}  # truthy -> the tool-calling branch
+
+    result = core.ask("hi", provider="rec", stream=False, render=False)
+
+    assert result == "ok"
+    assert seen["max_rounds"] == CHAT_TOOL_MAX_ROUNDS
+    assert seen["max_rounds"] > 5  # well beyond the base default

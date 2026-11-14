@@ -4,18 +4,26 @@ No external dependencies (no CDN, no npm). Inline CSS/JS with
 Deep Stream styling matching the CLI theme.
 """
 
-UPLOAD_HTML = """<!DOCTYPE html>
+from ..theme import PALETTE
+
+
+_UPLOAD_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CASCADE - File Upload</title>
 <style>
+  :root {
+    --bg: __BG__; --surface: __SURFACE__; --edge: __EDGE__;
+    --bright: __BRIGHT__; --text-dim: __TEXT_DIM__; --faint: __FAINT__;
+    --accent: __ACCENT__; --ok: __OK__; --err: __ERR__;
+  }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     font-family: 'Courier New', monospace;
-    background: #0a0e27;
-    color: #e0e0e0;
+    background: var(--bg);
+    color: var(--bright);
     min-height: 100vh;
     display: flex;
     flex-direction: column;
@@ -23,12 +31,12 @@ UPLOAD_HTML = """<!DOCTYPE html>
     padding: 2rem;
   }
   h1 {
-    color: #00f2ff;
+    color: var(--accent);
     font-size: 2rem;
     margin-bottom: 0.5rem;
   }
   .subtitle {
-    color: #7000ff;
+    color: var(--text-dim);
     margin-bottom: 2rem;
     font-size: 0.9rem;
   }
@@ -36,7 +44,7 @@ UPLOAD_HTML = """<!DOCTYPE html>
     width: 100%;
     max-width: 600px;
     min-height: 200px;
-    border: 2px dashed #7000ff;
+    border: 2px dashed var(--text-dim);
     border-radius: 12px;
     display: flex;
     flex-direction: column;
@@ -47,11 +55,11 @@ UPLOAD_HTML = """<!DOCTYPE html>
     cursor: pointer;
   }
   .drop-zone.drag-over {
-    border-color: #00f2ff;
-    background: rgba(0, 242, 255, 0.05);
+    border-color: var(--accent);
+    background: var(--surface);
   }
-  .drop-zone p { color: #888; margin-top: 0.5rem; }
-  .drop-zone .icon { font-size: 3rem; color: #7000ff; }
+  .drop-zone p { color: var(--faint); margin-top: 0.5rem; }
+  .drop-zone .icon { font-size: 3rem; color: var(--text-dim); }
   input[type="file"] { display: none; }
   .file-list {
     width: 100%;
@@ -63,28 +71,28 @@ UPLOAD_HTML = """<!DOCTYPE html>
     justify-content: space-between;
     align-items: center;
     padding: 0.6rem 1rem;
-    background: rgba(112, 0, 255, 0.1);
-    border: 1px solid #7000ff;
+    background: var(--surface);
+    border: 1px solid var(--edge);
     border-radius: 6px;
     margin-bottom: 0.5rem;
     font-size: 0.85rem;
   }
-  .file-item .name { color: #00f2ff; }
+  .file-item .name { color: var(--accent); }
   .file-item .status { font-size: 0.8rem; }
-  .file-item .status.ok { color: #00ff88; }
-  .file-item .status.err { color: #ff0055; }
-  .file-item .status.pending { color: #888; }
+  .file-item .status.ok { color: var(--ok); }
+  .file-item .status.err { color: var(--err); }
+  .file-item .status.pending { color: var(--faint); }
   .context-info {
     width: 100%;
     max-width: 600px;
     margin-top: 2rem;
     padding: 1rem;
-    border: 1px solid #333;
+    border: 1px solid var(--edge);
     border-radius: 8px;
     font-size: 0.8rem;
-    color: #888;
+    color: var(--faint);
   }
-  .context-info h3 { color: #00f2ff; margin-bottom: 0.5rem; }
+  .context-info h3 { color: var(--accent); margin-bottom: 0.5rem; }
 </style>
 </head>
 <body>
@@ -177,3 +185,16 @@ refreshContext();
 </body>
 </html>
 """
+
+UPLOAD_HTML = (
+    _UPLOAD_HTML
+    .replace("__BG__", PALETTE.bg)
+    .replace("__SURFACE__", PALETTE.surface)
+    .replace("__EDGE__", PALETTE.edge)
+    .replace("__BRIGHT__", PALETTE.bright)
+    .replace("__TEXT_DIM__", PALETTE.text_dim)
+    .replace("__FAINT__", PALETTE.faint)
+    .replace("__ACCENT__", PALETTE.accent)
+    .replace("__OK__", PALETTE.ok)
+    .replace("__ERR__", PALETTE.err)
+)

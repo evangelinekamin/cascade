@@ -5,6 +5,25 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from .swarm.events import apply_command, landing_lines
+
+
+def _landing_rows(run: dict[str, Any], *, appliable: bool) -> list[str]:
+    """The run's two landing rows, in the one vocabulary the lanes use.
+
+    An export used to name the same two actions its own way -- "Review the
+    verified changes ... then use `/apply`", "Reproduce review:" -- which is a
+    third and fourth name for what every result row already calls `review:` and
+    `land:`. The baseline comes from the run's metadata when it was recorded;
+    a competition worktree has none, and there a bare diff is the right diff.
+    """
+    metadata = run.get("metadata") or {}
+    return landing_lines(
+        str(run.get("worktree_path") or ""),
+        str(metadata.get("baseline_ref") or ""),
+        apply_command(str(run.get("id") or "")) if appliable else "",
+    )
+
 
 def suggested_next_action(runs: list[dict[str, Any]]) -> str:
     """Return one grounded action, or nothing when the record implies none."""
@@ -12,9 +31,8 @@ def suggested_next_action(runs: list[dict[str, Any]]) -> str:
         return ""
     latest = runs[0]
     status = str(latest.get("status") or "")
-    path = str(latest.get("worktree_path") or "")
-    if status == "succeeded" and path:
-        return f"Review the verified changes with `git -C {path} diff`, then use `/apply`."
+    if status == "succeeded" and latest.get("worktree_path"):
+        return "\n".join(_landing_rows(latest, appliable=True))
     if status in {"failed", "blocked", "partial", "interrupted"}:
         return "Inspect the failed task/error in this receipt before retrying the request."
     return ""
@@ -87,11 +105,10 @@ def format_receipt_markdown(payload: dict[str, Any]) -> str:
                 f"- Cost: {float(run.get('cost') or 0.0):.6f}",
             ]
         )
-        if run.get("worktree_path"):
-            lines.append(f"- Worktree: `{run['worktree_path']}`")
-            lines.append(
-                f"- Reproduce review: `git -C {run['worktree_path']} diff`"
-            )
+        for row in _landing_rows(
+            run, appliable=str(run.get("status") or "") == "succeeded"
+        ):
+            lines.append(f"- {row}")
         metadata = run.get("metadata") or {}
         if metadata.get("route_reason"):
             lines.append(

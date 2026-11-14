@@ -30,6 +30,9 @@ class CompetitionEntry:
     # so /score can compute cache_hit_pct without re-running anything.
     cache_read: int = 0
     prompt_total: int = 0
+    # Round trips the competitor took, when its provider tracked them. 0 means
+    # untracked, never a measured zero -- a competitor that answered took one.
+    turns: int = 0
 
 
 @dataclass(frozen=True)

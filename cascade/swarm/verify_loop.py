@@ -49,23 +49,27 @@ DescribeChanges = Callable[[str], str]
 
 
 _INITIAL_PROMPT = """\
-Task:
+Brief:
 {task}
 
-Make the change directly in the workspace. The project's tests will be run to
-verify your work, so make them pass.
+Make the change directly in the workspace; the project's tests will be run to
+verify it. End with the report your instructions describe.
 """
 
+# A failing run is evidence, not an order to make the suite green by any means:
+# a worker given an explicit way to say "this cannot be met" games the tests far
+# less often than one told only to make them pass.
 _RETRY_PROMPT = """\
-Task:
+Brief:
 {task}
 
-Your previous attempt did not pass the tests. Here is the failing output:
+Your previous attempt did not pass the project's tests. The failing output:
 
 {failure}
 
-Fix the failures. Make the change directly in the workspace; the tests will be
-run again to verify.
+Fix the cause in the code, not in the tests. If the failure shows the brief
+cannot be met as written, report that part as blocked instead of working around
+it. End with the report your instructions describe.
 """
 
 _CHANGES_PREFIX = """\

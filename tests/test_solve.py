@@ -89,6 +89,63 @@ def test_is_infra_failure_false_for_genuine_test_failures():
     assert solve_mod._is_infra_failure("2 passed in 0.1s", 0) is False
 
 
+def test_preflight_gate_proceeds_on_greenfield_empty_suite(monkeypatch):
+    # "no tests collected" on the PREFLIGHT means "nothing to verify yet" -- the
+    # expected state of a create task whose tests the worker has not written.
+    monkeypatch.setattr(
+        solve_mod, "_run_tests_in", lambda *a: ("no tests ran in 0.00s", 5),
+    )
+    assert solve_mod._preflight_gate("python -m pytest -x -q", "/tmp/x", 10) is None
+
+
+def test_preflight_gate_still_aborts_on_a_missing_interpreter(monkeypatch):
+    # A command that genuinely cannot RUN must still abort the gate.
+    monkeypatch.setattr(
+        solve_mod, "_run_tests_in", lambda *a: ("python: command not found", 127),
+    )
+    error = solve_mod._preflight_gate("python -m pytest -x -q", "/tmp/x", 10)
+    assert error is not None
+    assert "did not run" in error.lower()
+
+
+def test_run_solve_greenfield_proceeds_past_empty_preflight(monkeypatch):
+    # Live repro: a "create a file and a pytest" task aborted in 0.2s / 0 tokens
+    # because the empty worktree collected no tests. The worker must run.
+    app = _fake_app("python -m pytest -x -q")
+    fm = MagicMock()
+    fm.prepare.return_value = SimpleNamespace(path="/tmp/wt-green")
+    # The worker creates the test it was asked for, so the snapshot has a change.
+    fm.capture_snapshot.return_value = SimpleNamespace(
+        diff_stat="1 file changed", diff_excerpt="+test", changed_files=("tests/test_new.py",)
+    )
+    monkeypatch.setattr(solve_mod, "WorktreeManager", lambda *a, **k: fm)
+
+    agent_calls: list[int] = []
+    monkeypatch.setattr(
+        solve_mod,
+        "run_agent_in_worktree",
+        lambda *a, **k: agent_calls.append(1) or "created tests/test_new.py",
+    )
+
+    calls = {"n": 0}
+
+    def fake_run_tests(cmd, cwd, timeout, *rest):
+        calls["n"] += 1
+        # Preflight sees the empty greenfield suite; once the worker has written
+        # a test, verification passes.
+        if calls["n"] == 1:
+            return ("no tests ran in 0.00s", 5)
+        return ("1 passed in 0.01s", 0)
+
+    monkeypatch.setattr(solve_mod, "_run_tests_in", fake_run_tests)
+
+    result = run_solve(app, "create a parser module and a pytest for it")
+
+    assert agent_calls, "the worker must run, not abort at the gate"
+    assert result.passed is True
+    assert "did not run" not in (result.error or "").lower()
+
+
 def test_run_solve_aborts_immediately_on_a_broken_gate(monkeypatch):
     # A verify command that cannot execute must abort at once -- no agent
     # iteration, no escalation -- with a clear "did not run" error.
@@ -1113,13 +1170,26 @@ def test_run_solve_without_escalate_to_is_unchanged(monkeypatch):
 
 def test_worker_guidance_for_deepseek_includes_dogfooded_steers():
     guidance = worker_guidance_for("deepseek/deepseek-v4-flash")
-    # targeted-edit steer: prefer replace_in_file over whole-file write_file rewrites
-    assert "replace_in_file" in guidance
+    # targeted-edit steer: prefer a surgical edit over whole-file write_file rewrites.
+    # Named by concept (not a context-specific tool name) so it survives the tool
+    # filter in BOTH the solve worker (replace_in_file) and the chat loop (str_replace).
+    assert "surgical" in guidance
     assert "write_file" in guidance
     # blast-radius steer: leave shared helpers alone unless the task needs them
     assert "shared" in guidance
     # ngspice convergence steer: model a regulator as a behavioral CURRENT source
     assert "CURRENT source" in guidance
+
+
+def test_worker_guidance_surgical_steer_survives_the_chat_tool_filter():
+    # The chat loop has str_replace (a surgical editor) but not the worker's
+    # replace_in_file. The steer is phrased by concept and names only write_file,
+    # so the tool filter keeps it -- chat cheap-models still get "prefer a surgical
+    # edit over a whole-file rewrite" instead of losing the steer entirely.
+    chat_tools = {"str_replace", "write_file", "read_file", "run_command"}
+    guidance = worker_guidance_for("deepseek/deepseek-v4-flash", available_tools=chat_tools)
+    assert "surgical" in guidance
+    assert "write_file" in guidance
 
 
 def test_worker_guidance_for_unknown_model_is_empty():
@@ -1161,12 +1231,16 @@ def test_run_verified_task_appends_deepseek_guidance_to_the_worker_system(monkey
     assert len(systems) == 1
     # the base worker prompt is preserved, with the DeepSeek steering appended
     assert solve_mod._WORKER_SYSTEM in systems[0]
-    assert "replace_in_file" in systems[0]
+    assert "surgical" in systems[0]
     assert "CURRENT source" in systems[0]
 
 
 def test_run_verified_task_omits_guidance_for_a_non_deepseek_model(monkeypatch):
     systems = _capture_worker_systems(monkeypatch)
+    # Pin `python` present so the environment note (a separate, host-dependent
+    # concern) is empty and this test isolates per-model guidance: with no
+    # matching failure modes the worker system is exactly the base prompt.
+    monkeypatch.setattr("cascade.runtime.shutil.which", lambda name: "/usr/bin/python")
 
     run_verified_task(
         _prov(),
@@ -1177,7 +1251,6 @@ def test_run_verified_task_omits_guidance_for_a_non_deepseek_model(monkeypatch):
         frontier_model="f",
     )
 
-    # no matching failure modes -> the worker system is exactly the base prompt
     assert systems == [solve_mod._WORKER_SYSTEM]
 
 

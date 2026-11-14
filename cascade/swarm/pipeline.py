@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Callable, List, Optional
 
 from .lifecycle import CancellationToken, RunCancelled, RunContext, TaskStatus
+from ..context.cost_source import ESTIMATED, REPORTED
 from ..providers.usage import Usage
 from .outcome import RunOutcome
 from .solve import (
@@ -97,6 +98,13 @@ class PipelineResult:
     # provider. (provider, input_tokens, output_tokens) and (provider, cost).
     tokens_by_provider: tuple[tuple[str, int, int], ...] = ()
     cost_by_provider: tuple[tuple[str, float], ...] = ()
+    # The ref the run's diff is against. Steps commit guardrail baselines in
+    # the worktree, so the apply hint must name this ref -- a bare `git diff`
+    # there shows only the final step's leftovers.
+    apply_ref: str = ""
+    # Every step verified green without touching anything. The empty diff alone
+    # cannot say that -- a run whose step 2 reverted step 1 has one too.
+    all_noop: bool = False
     error: str = ""
 
 
@@ -163,7 +171,7 @@ def plan_steps(
     provider_name: str,
     on_progress: ProgressCallback = None,
     on_tokens: TokensCallback = None,
-    on_cost: Optional[Callable[[float], None]] = None,
+    on_cost: Optional[Callable[..., None]] = None,
     cancel_token: Optional[CancellationToken] = None,
     context: str = "",
 ) -> List[PipelineTask]:
@@ -209,7 +217,8 @@ def plan_steps(
             on_tokens(usage.prompt_total, usage.output)
         cost = getattr(director, "last_cost", None)
         if on_cost is not None and isinstance(cost, (int, float)) and cost:
-            on_cost(float(cost))
+            # Reached only when the provider itself reported a cost.
+            on_cost(float(cost), REPORTED)
     except RunCancelled:
         raise
     except Exception:
@@ -246,6 +255,7 @@ def run_pipeline(
     cancel_token: Optional[CancellationToken] = None,
     run_context: Optional[RunContext] = None,
     context: str = "",
+    max_transport_failures: int = 2,
 ) -> PipelineResult:
     """Decompose *objective* and build it step by step, each step test-verified.
 
@@ -276,18 +286,23 @@ def run_pipeline(
     tokens_by_provider: dict[str, list[int]] = {}
     cost_by_provider: dict[str, float] = {}
 
-    def _accumulate_tokens(input_tokens: int, output_tokens: int) -> None:
+    def _accumulate_tokens(
+        input_tokens: int, output_tokens: int,
+        cache_read: int = 0, cache_write: int = 0,
+    ) -> None:
         token_totals[0] += input_tokens
         token_totals[1] += output_tokens
         if run_context is not None:
-            run_context.add_tokens(input_tokens, output_tokens)
+            run_context.add_tokens(
+                input_tokens, output_tokens, cache_read, cache_write,
+            )
         if on_tokens is not None:
             on_tokens(input_tokens, output_tokens)
 
-    def _accumulate_cost(cost: float) -> None:
+    def _accumulate_cost(cost: float, source: str = ESTIMATED) -> None:
         cost_total[0] += cost
         if run_context is not None:
-            run_context.add_cost(cost)
+            run_context.add_cost(cost, source)
 
     def _credit_tokens(label: str, input_tokens: int, output_tokens: int) -> None:
         bucket = tokens_by_provider.setdefault(label, [0, 0])
@@ -316,9 +331,9 @@ def run_pipeline(
         _credit_tokens(director_name, input_tokens, output_tokens)
         _accumulate_tokens(input_tokens, output_tokens)
 
-    def _plan_cost(cost: float) -> None:
+    def _plan_cost(cost: float, source: str = ESTIMATED) -> None:
         _credit_cost(director_name, cost)
-        _accumulate_cost(cost)
+        _accumulate_cost(cost, source)
 
     plan_kwargs = {
         "on_progress": on_progress,
@@ -344,11 +359,29 @@ def run_pipeline(
     if not isinstance(target, (str, tuple, list)):
         target = None
     escalation_provider, escalation_name, escalation_model = _resolve_escalation(
-        app, target
+        # Same rule as /solve: a lift into the lane the steps already run is not
+        # a lift, so it resolves to no escalation and the stall is reported.
+        app, target, current=(provider_name, bulk_model),
     )
     test_cmd = _test_command(app)
     verification_kind = classify_verification(test_cmd)
-    manager = WorktreeManager()
+    # Built here rather than left to raise: a setup failure means the run never
+    # started, and an exception escaping the lane reaches the screen as a raw
+    # `Error: <repr>`. The manager's own message already names the consequence
+    # and the next step, so it is carried through as the blocked reason.
+    try:
+        manager = WorktreeManager()
+    except Exception as exc:
+        return PipelineResult(
+            objective=objective,
+            provider=provider_name,
+            worktree_path="",
+            steps=(),
+            passed=False,
+            outcome=RunOutcome.BLOCKED,
+            verification_kind=verification_kind,
+            error=str(exc),
+        )
     path = ""
     step_results: List[PipelineStep] = []
 
@@ -385,6 +418,7 @@ def run_pipeline(
                 bulk_model=bulk_model,
                 frontier_model=frontier_model,
                 max_iterations=max_iterations,
+                max_transport_failures=max_transport_failures,
                 escalate=escalate,
                 escalate_after=escalate_after,
                 escalation_provider=escalation_provider,
@@ -409,9 +443,12 @@ def run_pipeline(
                 allow_weak=allow_weak_verification,
             )
             changed = manager.diff_patch(path) != before_patch
-            step_passed = verified and changed
-            if result.passed and not changed:
-                no_change = "verification passed, but this required step produced no changes"
+            # A verified step that changed nothing is a no-op, not a failure:
+            # "establish a green baseline" on an already-clean tree is exactly
+            # the work, done. Treating it as a failure killed whole runs 0/1.
+            step_passed = verified
+            if verified and not changed:
+                no_change = "no changes needed"
                 step_error = f"{step_error}; {no_change}" if step_error else no_change
             step_results.append(
                 PipelineStep(
@@ -452,11 +489,15 @@ def run_pipeline(
             completed.append(task)
 
         snapshot = manager.capture_snapshot(path)
+        # A run of nothing but no-ops legitimately leaves an empty diff; a run
+        # that DID change things and nets to zero (step 2 reverting step 1) owes
+        # one, and must not claim nothing was needed.
+        all_noop = bool(step_results) and not any(step.changed for step in step_results)
         final_passed = (
             len(step_results) == len(tasks)
             and bool(step_results)
             and all(step.passed for step in step_results)
-            and bool(snapshot.changed_files)
+            and (bool(snapshot.changed_files) or all_noop)
         )
         error = ""
         if not final_passed:
@@ -487,6 +528,8 @@ def run_pipeline(
             cost=cost_total[0],
             tokens_by_provider=_token_breakdown(),
             cost_by_provider=tuple(cost_by_provider.items()),
+            apply_ref=getattr(snapshot, "baseline_ref", ""),
+            all_noop=all_noop,
             error=error,
         )
     except RunCancelled as exc:
@@ -507,6 +550,7 @@ def run_pipeline(
             diff_stat=snapshot.diff_stat if snapshot else "",
             diff_excerpt=snapshot.diff_excerpt if snapshot else "",
             changed_files=snapshot.changed_files if snapshot else (),
+            apply_ref=getattr(snapshot, "baseline_ref", "") if snapshot else "",
             input_tokens=token_totals[0],
             output_tokens=token_totals[1],
             cost=cost_total[0],

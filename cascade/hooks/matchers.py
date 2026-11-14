@@ -22,8 +22,11 @@ _PORTABLE_TOOL_ALIASES = {
     "write_file": "Write",
     "append_file": "Write",
     "replace_in_file": "Edit",
+    "str_replace": "Edit",
     "list_files": "Glob",
+    "glob_files": "Glob",
     "search_files": "Grep",
+    "search_code": "Grep",
     "web_fetch": "WebFetch",
     "web_search": "WebSearch",
 }

@@ -11,7 +11,7 @@ when setting up those CLI tools.
 
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -21,7 +21,7 @@ class DetectedCredential:
     """A credential discovered from an installed CLI tool."""
     provider: str
     source: str
-    token: str
+    token: str = field(repr=False)
     email: str
     plan: str
 
@@ -52,9 +52,19 @@ def _decode_jwt_payload(token: str) -> dict:
         return {}
 
 
+def claude_credentials_path() -> Path:
+    """Where Claude Code keeps its login."""
+    return Path.home() / ".claude" / ".credentials.json"
+
+
+def gemini_credentials_path() -> Path:
+    """Where the Gemini CLI keeps its login."""
+    return Path.home() / ".gemini" / "oauth_creds.json"
+
+
 def detect_claude() -> Optional[DetectedCredential]:
     """Detect Claude Code OAuth credentials."""
-    data = _read_json(Path.home() / ".claude" / ".credentials.json")
+    data = _read_json(claude_credentials_path())
     if data is None:
         return None
     oauth = data.get("claudeAiOauth", {})
@@ -73,7 +83,7 @@ def detect_claude() -> Optional[DetectedCredential]:
 
 def detect_gemini() -> Optional[DetectedCredential]:
     """Detect Gemini CLI OAuth credentials."""
-    data = _read_json(Path.home() / ".gemini" / "oauth_creds.json")
+    data = _read_json(gemini_credentials_path())
     if data is None:
         return None
     token = data.get("access_token", "")
@@ -103,10 +113,8 @@ def detect_gemini() -> Optional[DetectedCredential]:
 
 def detect_codex() -> Optional[DetectedCredential]:
     """Detect OpenAI Codex CLI credentials."""
-    data = _read_json(Path.home() / ".codex" / "auth.json")
-    if data is None:
-        return None
-    tokens = data.get("tokens", {})
+    from .codex_auth import detected_tokens
+    tokens = detected_tokens()
     access_token = tokens.get("access_token", "")
     if not access_token:
         return None

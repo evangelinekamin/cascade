@@ -42,9 +42,15 @@ web = [
     # Improves web_fetch/web_search extraction; a stdlib fallback runs when absent.
     "trafilatura>=1.8",
 ]
+semantic = [
+    # Only the semantic index needs it: one matmul over the chunk matrix. The
+    # module imports it lazily so the base install stays as light as it is.
+    "numpy>=1.24",
+]
 dev = [
     "pytest>=7.0",
     "pytest-cov",
+    "pytest-asyncio>=0.24",
     "ruff",
 ]
 

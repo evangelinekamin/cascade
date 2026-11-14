@@ -202,31 +202,6 @@ def test_run_pipeline_stops_after_first_failed_step(monkeypatch):
     assert "s1" in result.error
 
 
-def test_run_pipeline_rejects_a_noop_step(monkeypatch):
-    app = _pipeline_app()
-    monkeypatch.setattr(
-        pipe, "plan_steps", lambda *a, **k: [PipelineTask("s1", "noop", "do it")]
-    )
-    fm = MagicMock()
-    fm.prepare.return_value = SimpleNamespace(path="/tmp/wt")
-    fm.diff_patch.side_effect = ["same", "same"]
-    fm.capture_snapshot.return_value = SimpleNamespace(
-        diff_stat="", diff_excerpt="", changed_files=()
-    )
-    monkeypatch.setattr(pipe, "WorktreeManager", lambda *a, **k: fm)
-    monkeypatch.setattr(
-        pipe,
-        "run_verified_task",
-        lambda *a, **k: (SimpleNamespace(passed=True, iterations=1, error=""), ["m"], ["p"]),
-    )
-
-    result = run_pipeline(app, "x")
-
-    assert result.passed is False
-    assert result.steps[0].changed is False
-    assert "no changes" in result.error
-
-
 def test_run_pipeline_rejects_green_sentinel_verification(monkeypatch):
     app = _pipeline_app()
     app.config.data = {"workflows": {"verify": {"test": "true"}}}
@@ -316,3 +291,143 @@ def test_pipeline_counts_planner_and_worker_tokens(monkeypatch):
     result = run_pipeline(app, "x")
 
     assert (result.input_tokens, result.output_tokens) == (27, 7)
+
+
+def test_apply_hint_names_the_baseline_ref():
+    # Guardrail baselines get committed inside the worktree, so a bare
+    # `git diff` there hides earlier steps' work; the hint must name the ref
+    # (a real run: the hint showed 211 of 4241 landed lines).
+    from cascade.swarm.auto import RouteDecision, WorkflowKind, _format_pipeline
+    from cascade.swarm.outcome import RunOutcome
+
+    result = PipelineResult(
+        objective="o", provider="p", worktree_path="/tmp/wt",
+        steps=(), passed=True, outcome=RunOutcome.SUCCEEDED,
+        apply_ref="abc1234",
+    )
+    decision = RouteDecision(WorkflowKind.PIPELINE, "r", 0.9)
+    assert "git -C /tmp/wt diff abc1234" in _format_pipeline(decision, result)
+
+
+def test_run_pipeline_passes_a_verified_noop_step(monkeypatch):
+    """A required step that verifies green without a diff is a no-op, not a
+    failure: "establish a green baseline" on an already-clean tree is the work,
+    done. A run of nothing but no-ops still reports plainly what happened."""
+    app = _pipeline_app()
+    monkeypatch.setattr(
+        pipe, "plan_steps", lambda *a, **k: [PipelineTask("s1", "green baseline", "do it")]
+    )
+    fm = MagicMock()
+    fm.prepare.return_value = SimpleNamespace(path="/tmp/wt")
+    fm.diff_patch.side_effect = ["same", "same"]
+    fm.capture_snapshot.return_value = SimpleNamespace(
+        diff_stat="", diff_excerpt="", changed_files=()
+    )
+    monkeypatch.setattr(pipe, "WorktreeManager", lambda *a, **k: fm)
+    monkeypatch.setattr(
+        pipe,
+        "run_verified_task",
+        lambda *a, **k: (SimpleNamespace(passed=True, iterations=1, error=""), ["m"], ["p"]),
+    )
+
+    result = run_pipeline(app, "x")
+
+    assert result.steps[0].passed is True
+    assert result.steps[0].changed is False
+    assert result.steps[0].error == "no changes needed"
+    assert result.passed is True
+    assert result.outcome == "succeeded"
+    assert result.error == ""
+
+
+def test_run_pipeline_runs_later_steps_after_a_noop_step(monkeypatch):
+    """A no-op step must not stop the chain: the steps that follow still run."""
+    app = _pipeline_app()
+    monkeypatch.setattr(
+        pipe,
+        "plan_steps",
+        lambda *a, **k: [
+            PipelineTask("s1", "baseline", "one"),
+            PipelineTask("s2", "real work", "two"),
+        ],
+    )
+    fm = MagicMock()
+    fm.prepare.return_value = SimpleNamespace(path="/tmp/wt")
+    fm.diff_patch.side_effect = ["base", "base", "base", "patch"]
+    fm.capture_snapshot.return_value = SimpleNamespace(
+        diff_stat="1 file changed", diff_excerpt="+x", changed_files=("a.py",)
+    )
+    monkeypatch.setattr(pipe, "WorktreeManager", lambda *a, **k: fm)
+    monkeypatch.setattr(
+        pipe,
+        "run_verified_task",
+        lambda *a, **k: (SimpleNamespace(passed=True, iterations=1, error=""), ["m"], ["p"]),
+    )
+
+    result = run_pipeline(app, "x")
+
+    assert [step.id for step in result.steps] == ["s1", "s2"]
+    assert result.steps[0].changed is False and result.steps[1].changed is True
+    assert result.passed is True
+
+
+def test_run_pipeline_net_zero_revert_is_not_a_silent_success(monkeypatch):
+    """Step 2 undoing step 1 leaves an empty diff for a run that DID change
+    things. Dropping the run-level diff requirement outright made that report
+    SUCCEEDED with "no changes were needed" -- a false statement about the run.
+    The carve-out belongs only to a run whose every step was itself a no-op."""
+    app = _pipeline_app()
+    monkeypatch.setattr(
+        pipe,
+        "plan_steps",
+        lambda *a, **k: [
+            PipelineTask("s1", "write it", "one"),
+            PipelineTask("s2", "revert it", "two"),
+        ],
+    )
+    fm = MagicMock()
+    fm.prepare.return_value = SimpleNamespace(path="/tmp/wt")
+    # before/after per step: each step changed the tree; the net is zero.
+    fm.diff_patch.side_effect = ["base", "patch", "patch", "base"]
+    fm.capture_snapshot.return_value = SimpleNamespace(
+        diff_stat="", diff_excerpt="", changed_files=()
+    )
+    monkeypatch.setattr(pipe, "WorktreeManager", lambda *a, **k: fm)
+    monkeypatch.setattr(
+        pipe,
+        "run_verified_task",
+        lambda *a, **k: (SimpleNamespace(passed=True, iterations=1, error=""), ["m"], ["p"]),
+    )
+
+    result = run_pipeline(app, "x")
+
+    assert all(step.changed for step in result.steps)
+    assert result.all_noop is False
+    assert result.passed is False
+    assert result.error == "pipeline produced no repository changes"
+
+
+def test_an_all_noop_pipeline_run_is_flagged_as_one(monkeypatch):
+    """The flag, not the empty diff, is what earns the "nothing was needed"
+    line: only the run itself knows whether its steps changed anything."""
+    app = _pipeline_app()
+    monkeypatch.setattr(
+        pipe, "plan_steps", lambda *a, **k: [PipelineTask("s1", "baseline", "do it")]
+    )
+    fm = MagicMock()
+    fm.prepare.return_value = SimpleNamespace(path="/tmp/wt")
+    fm.diff_patch.side_effect = ["same", "same"]
+    fm.capture_snapshot.return_value = SimpleNamespace(
+        diff_stat="", diff_excerpt="", changed_files=()
+    )
+    monkeypatch.setattr(pipe, "WorktreeManager", lambda *a, **k: fm)
+    monkeypatch.setattr(
+        pipe,
+        "run_verified_task",
+        lambda *a, **k: (SimpleNamespace(passed=True, iterations=1, error=""), ["m"], ["p"]),
+    )
+
+    result = run_pipeline(app, "x")
+
+    assert result.all_noop is True
+    assert result.passed is True

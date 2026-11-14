@@ -41,7 +41,7 @@ async def test_restore_page_remounts_trimmed_messages_in_order():
         await pilot.pause()
 
         assert _bodies(chat) == [f"m{i}" for i in range(7, 12)]
-        assert chat._overflow == [("you", f"m{i}") for i in range(7)]
+        assert chat._overflow == [("you", f"m{i}", "", "") for i in range(7)]
         assert chat._overflow_indicator is not None
 
         # Restore a page (all 7 fit under the default page size).
@@ -68,21 +68,21 @@ async def test_restore_page_pages_newest_first_and_keeps_banner():
         await chat.trim_overflow()
         await pilot.pause()
         # overflow = m0..m6 (7 msgs), shown = m7..m11
-        assert chat._overflow == [("you", f"m{i}") for i in range(7)]
+        assert chat._overflow == [("you", f"m{i}", "", "") for i in range(7)]
 
         # First restore pulls the NEWEST-trimmed page (m4,m5,m6) adjacent to
         # what's shown, so the reconstructed window stays contiguous.
         await chat.restore_page()
         await pilot.pause()
         assert _bodies(chat) == [f"m{i}" for i in range(4, 12)]
-        assert chat._overflow == [("you", f"m{i}") for i in range(4)]
+        assert chat._overflow == [("you", f"m{i}", "", "") for i in range(4)]
         assert chat._overflow_indicator is not None  # banner persists
 
         # Second restore pulls the next page back (m1,m2,m3).
         await chat.restore_page()
         await pilot.pause()
         assert _bodies(chat) == [f"m{i}" for i in range(1, 12)]
-        assert chat._overflow == [("you", "m0")]
+        assert chat._overflow == [("you", "m0", "", "")]
 
 
 @pytest.mark.asyncio

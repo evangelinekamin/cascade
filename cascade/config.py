@@ -5,14 +5,35 @@ from pathlib import Path
 from typing import Optional, Dict, Any, Collection
 import yaml
 
+from .models import (
+    DEFAULT_MODELS,
+    ESCALATION_TARGETS,
+    FALLBACK_MODELS,
+    FAST_MODELS,
+    LATENCY_FALLBACKS,
+    RECON_MODEL,
+    ROUTER_MODEL,
+)
+from .dotenv import load_dotenv
 from .providers.base import ProviderConfig
 from .theme import MODE_CYCLE, MODES
+
+
+def _open_owner_only(path: Path):
+    """Open *path* for writing as a file only its owner can read (0600).
+
+    The config holds API keys. A file that already exists looser (a copy, an
+    older install) is tightened as well, so no save leaves keys readable.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, "w")
 
 
 _DEFAULT_MODE_CONFIG = {
     mode_name: {
         "provider": mode_cfg["provider"],
-        "model": "",
+        "model": mode_cfg["model"],
     }
     for mode_name, mode_cfg in MODES.items()
 }
@@ -27,11 +48,30 @@ _CLI_CREDENTIAL_SENTINELS = {
     "gemini": "@gemini-cli",
 }
 
+# Lanes that can carry their own upstream-routing block, as
+# ``<lane>_provider_preferences`` in the orchestration config. They want
+# genuinely different things: a router or verifier round emits a few dozen
+# tokens, so time-to-first-token dominates and a latency sort wins; a recon or
+# worker round emits hundreds, so throughput does. Round latency is
+# ``ttft + tokens / tps``, which puts the crossover near 60 output tokens per
+# round on typical hosts -- and because a tool loop pays ttft EVERY round, a
+# slow-to-start host taxes the whole turn.
+#
+# The exception is cache stickiness: prompt caches are per-host, so a lane whose
+# prompt grows across rounds (worker, orchestrator) is usually better pinned to
+# one host -- via ``order``/``only`` -- than re-sorted per request, since a host
+# change re-pays full input price on a mostly-cached prompt.
+ROUTING_LANES = ("router", "recon", "escalation", "orchestrator", "worker", "verifier")
+
 
 class ConfigManager:
     """Manage Cascade configuration from YAML."""
 
     def __init__(self, config_path: Optional[str] = None):
+        # Before anything resolves a ${VAR}: a .env lets the config hold only the
+        # reference while the secret stays in one gitignored file. A real export
+        # still wins, so this can never override a shell or CI credential.
+        load_dotenv()
         self.config_path = Path(config_path or "~/.config/cascade/config.yaml").expanduser()
         self.data = self._load_config()
 
@@ -62,45 +102,87 @@ class ConfigManager:
                 "gemini": {
                     "enabled": False,
                     "api_key": "${GEMINI_API_KEY}",
-                    "model": "gemini-3.1-pro-preview",
-                    "fast_model": "gemini-3-flash-preview",
+                    "model": DEFAULT_MODELS["gemini"],
+                    "fast_model": FAST_MODELS["gemini"],
                     "temperature": 0.7,
                 },
                 "claude": {
                     "enabled": False,
                     "api_key": "${CLAUDE_API_KEY}",
-                    "model": "claude-opus-4-8",
-                    "fast_model": "claude-sonnet-5",
+                    "model": DEFAULT_MODELS["claude"],
+                    "fast_model": FAST_MODELS["claude"],
                     "temperature": 0.7,
                 },
                 "openrouter": {
                     "enabled": False,
                     "api_key": "${OPENROUTER_API_KEY}",
-                    "model": "qwen/qwen3.5-9b",
-                    "fallback_model": "minimax/minimax-m2.5",
+                    "model": DEFAULT_MODELS["openrouter"],
+                    # A failed run hands off to the stronger glm provider
+                    # rather than staying on the bulk model.
+                    "escalate_to": ESCALATION_TARGETS["openrouter"],
+                    "fallback_model": FALLBACK_MODELS["openrouter"],
                     # Speed-over-quality one-shot tier (/ultrafast, /fast): fast,
                     # cheap, and -- unlike the old mercury-2 default (9% cache-hit)
                     # -- it caches well (~93%), so it stays cheap under Cascade's
                     # cache-heavy traffic instead of cold-prefilling every turn.
-                    "fast_model": "stepfun/step-3.7-flash",
+                    "fast_model": FAST_MODELS["openrouter"],
                     "temperature": 0.7,
-                    # Pin good-quant fast upstream hosts. Throughput-sorted
-                    # routing silently truncates completions, so prefer known
-                    # solid-quant providers and still allow fallbacks.
-                    # require_parameters keeps OpenRouter off hosts that don't
-                    # honor tool_choice/tools -- a common silent cause of a model
-                    # that "can't" tool-call on some endpoints but works on others.
+                    # No static host order: it is computed per request from
+                    # OpenRouter's endpoint metadata (cache-read price
+                    # dominant, then quantization and throughput), because one
+                    # order is only ever right for one model and this lane runs
+                    # several. require_parameters keeps OpenRouter off hosts
+                    # that don't honor tool_choice/tools -- a common silent
+                    # cause of a model that "can't" tool-call on some endpoints
+                    # but works on others.
                     "provider_preferences": {
-                        "order": ["Baidu", "Fireworks", "Alibaba"],
                         "allow_fallbacks": True,
                         "require_parameters": True,
                     },
+                    # Some models price in TIERS: gpt-5.6-luna charges double
+                    # for prompt tokens, cache reads and cache writes once the
+                    # prompt passes 272,000 tokens. Cache reads are the bulk of
+                    # agent traffic, so drifting past that step doubles the
+                    # dominant cost term for no capacity reason. On (default),
+                    # compaction prefers to fire just below the cliff --
+                    # crossing it is still allowed, it just costs more. The
+                    # cliff itself is read from OpenRouter's endpoint metadata,
+                    # never hardcoded; set price_cliff_tokens to pin one.
+                    # Turn this off to trade money for context that is only
+                    # ever compacted when the window itself demands it.
+                    "respect_price_cliff": True,
                 },
                 "openai": {
                     "enabled": False,
                     "api_key": "${OPENAI_API_KEY}",
-                    "model": "gpt-5.6-terra",
+                    "model": DEFAULT_MODELS["openai"],
                     "temperature": 0.7,
+                },
+                "kimi": {
+                    "enabled": False,
+                    "api_key": "${KIMI_API_KEY}",
+                    "base_url": "https://api.moonshot.ai/v1",
+                    "model": DEFAULT_MODELS["kimi"],
+                    "temperature": 0.7,
+                },
+                "vercel": {
+                    # Vercel AI Gateway: one key fronting Anthropic, OpenAI,
+                    # Google, Bedrock and Vertex at list rate with no markup --
+                    # including Bedrock without an AWS account of your own.
+                    # Model ids are the gateway's OWN creator/model slugs, which
+                    # differ from OpenRouter's (anthropic/claude-opus-5 here vs
+                    # z-ai/glm-5.2 there), so set one explicitly; there is no
+                    # default, and a wrong-catalogue guess fails at request time.
+                    "enabled": False,
+                    "api_key": "${AI_GATEWAY_API_KEY}",
+                    "base_url": "https://ai-gateway.vercel.sh/v1",
+                    "model": "anthropic/claude-opus-5",
+                    "temperature": 0.7,
+                    # The gateway ranks live providers itself. "cost" takes the
+                    # cheapest; "ttft" the lowest latency; "tps" the highest
+                    # throughput. `only`/`order` accept provider slugs
+                    # (e.g. ["bedrock", "anthropic"]) to pin or prioritize.
+                    "provider_preferences": {"sort": "cost"},
                 },
                 "local": {
                     # Keyless OpenAI-compatible model on THIS machine (fast tier).
@@ -108,7 +190,7 @@ class ConfigManager:
                     "enabled": False,
                     "requires_key": False,
                     "base_url": "http://127.0.0.1:8080/v1",
-                    "model": "qwen36",
+                    "model": DEFAULT_MODELS["local"],
                     "temperature": 0.7,
                     # Self-hosted small window -- keeps the agentic loop from
                     # overflowing a 32K-context local model.
@@ -120,22 +202,33 @@ class ConfigManager:
                     "enabled": False,
                     "requires_key": False,
                     "base_url": "http://512s2.netbird.cloud:52415/v1",
-                    "model": "pipenetwork/GLM-5.2-MLX-8bit",
+                    "model": DEFAULT_MODELS["glm"],
                     "temperature": 0.7,
                     "context_window": 32768,
                 },
+                "deepseek": {
+                    # Self-hosted DeepSeek on a mesh endpoint. When it has
+                    # produced nothing within the deadline (offline, cold model
+                    # swap, unroutable address), the request reruns on
+                    # openrouter's hosted twin.
+                    "enabled": False,
+                    "requires_key": False,
+                    "base_url": "http://127.0.0.1:8210/v1",
+                    "model": DEFAULT_MODELS["deepseek"],
+                    "temperature": 0.7,
+                    "context_window": 1048576,
+                    "first_token_deadline": 20,
+                    "fallback_provider": LATENCY_FALLBACKS["deepseek"],
+                    "escalate_to": ESCALATION_TARGETS["deepseek"],
+                },
             },
             "defaults": {
-                "provider": "gemini",
+                "provider": "kimi",
                 "theme": "deep-stream",
             },
             "modes": _DEFAULT_MODE_CONFIG,
             "prompts": {
-                # include_design_language is intentionally omitted: absent means
-                # "auto", which scopes design.md to design mode. Set it to true
-                # or false to force the design language on or off in every mode.
                 "use_default_system_prompt": True,
-                "design_md_path": "",
             },
             "memory": {
                 # How much cross-provider context to carry between model switches.
@@ -161,15 +254,26 @@ class ConfigManager:
                 "ask": [],
                 "reviewer": {
                     "enabled": True,
-                    # Empty values reuse the orchestration/default direct API.
-                    "provider": "",
-                    "model": "",
-                    "timeout": 10.0,
+                    # Pin the reviewer to a fast, always-reachable model.
+                    # Leaving this empty resolved through the default provider,
+                    # and when THAT was unreachable the reviewer silently went
+                    # with it -- collapsing the auto posture's middle tier into
+                    # "deny everything ambiguous". The safety tier must not
+                    # depend on whichever model the user happens to be running.
+                    "provider": "openrouter",
+                    "model": ROUTER_MODEL,
+                    # A full LLM round-trip; 6s was too tight and, since a
+                    # reviewer timeout fails closed, transient slowness silently
+                    # denied safe actions (a plain `git log` was blocked live).
+                    "timeout": 25.0,
                 },
             },
             "tools": {
                 "reflection": True,
                 "file_ops": True,
+                # Surgical edit + code-search/glob for direct-API chat models, so a
+                # one-line change is a str_replace, not a whole-file rewrite.
+                "file_edit": True,
                 # Shell + web for direct-API chat models. On by default now
                 # that the permission engine gates every call (auto posture:
                 # transparent commands auto-approve, the rest are reviewed;
@@ -191,22 +295,49 @@ class ConfigManager:
                 # read-only reconnaissance, focused solve, sequential pipeline,
                 # or safe fanout. Slash commands remain useful as debug controls.
                 "enabled": True,
-                "modes": ["design", "plan", "build", "test"],
+                "modes": ["plan", "build", "test"],
                 "router_provider": "openrouter",
-                "router_model": "openai/gpt-oss-120b",
+                "router_model": ROUTER_MODEL,
+                # Per-lane upstream routing. Unset lanes inherit
+                # provider_preferences below, so name a lane only to differ.
+                # A router round emits a few dozen tokens: time-to-first-token
+                # IS its latency, and a tool loop pays that again every round --
+                # so sort for latency here, and for throughput on lanes that
+                # emit hundreds of tokens per round (recon, worker).
+                #
+                # The sort vocabulary belongs to the gateway, not to Cascade:
+                # OpenRouter takes price/throughput/latency, the Vercel gateway
+                # takes cost/tps/ttft. Set the one your lane's provider speaks;
+                # the Vercel lane drops a value it does not recognise rather
+                # than failing the request.
+                "router_provider_preferences": {
+                    "sort": "latency",
+                    "allow_fallbacks": True,
+                    "require_parameters": True,
+                },
                 "recon_provider": "openrouter",
-                "recon_model": "openai/gpt-oss-120b",
+                "recon_model": RECON_MODEL,
+                "recon_provider_preferences": {
+                    "sort": "throughput",
+                    "allow_fallbacks": True,
+                    "require_parameters": True,
+                },
+                # Empty = fall back to the test mode binding. Set it to
+                # decouple "what takes over when the worker fails" from
+                # "what model do I want in test mode".
+                "escalation_provider": "",
+                "escalation_model": "",
                 "fast_provider": "openrouter",
-                "fast_model": "stepfun/step-3.7-flash",
+                "fast_model": FAST_MODELS["openrouter"],
                 "fast_provider_preferences": {
                     "allow_fallbacks": True,
                     "require_parameters": True,
                 },
                 "provider_preferences": {
-                    # Cerebras is selected through OpenRouter, not configured as
-                    # a separate Cascade provider. Other hosts may take over when
-                    # it is unavailable, but only if they support required params.
-                    "order": ["cerebras"],
+                    # No `order` here on purpose: it would be dead config.
+                    # _prefs_for resolves the host order per request from live
+                    # endpoint metadata, ranked on cache-read price, quantization
+                    # and throughput, so anything pinned here is overwritten.
                     "allow_fallbacks": True,
                     "require_parameters": True,
                 },
@@ -217,9 +348,14 @@ class ConfigManager:
                     "path": "",
                 },
             },
+            # User-supplied MCP servers, plugged in as tools. Empty by default:
+            # inert until the user adds one. Each entry is
+            # name -> {command, args, env, enabled, timeout}; every tool the
+            # server advertises becomes an mcp__<name>__<tool> tool.
+            "mcp_servers": {},
         }
         
-        with open(self.config_path, "w") as f:
+        with _open_owner_only(self.config_path) as f:
             yaml.dump(default_config, f, default_flow_style=False)
 
     def apply_credential(self, provider_name: str, token: str, overwrite: bool = False) -> None:
@@ -237,23 +373,17 @@ class ConfigManager:
             if not overwrite:
                 return
 
-        # Default models per provider
-        default_models = {
-            "gemini": "gemini-3.1-pro-preview",
-            "claude": "claude-opus-4-8",
-            "openai": "gpt-5.6-terra",
-            "openrouter": "qwen/qwen3.5-9b",
-        }
-
         entry["enabled"] = True
         # Never persist the OAuth secret: store a sentinel that get_provider_config
         # resolves read-through. Providers without a source CLI (e.g. openrouter's
         # pasted API key) keep storing their value.
         entry["api_key"] = _CLI_CREDENTIAL_SENTINELS.get(provider_name, token)
-        entry.setdefault("model", default_models.get(provider_name, ""))
+        entry.setdefault("model", DEFAULT_MODELS.get(provider_name, ""))
         if provider_name == "openrouter":
-            entry.setdefault("fallback_model", "minimax/minimax-m2.5")
-            entry.setdefault("fast_model", "stepfun/step-3.7-flash")
+            entry.setdefault("fallback_model", FALLBACK_MODELS["openrouter"])
+            entry.setdefault("fast_model", FAST_MODELS["openrouter"])
+        if provider_name == "kimi":
+            entry.setdefault("base_url", "https://api.moonshot.ai/v1")
         entry.setdefault("temperature", 0.7)
 
     def get_provider_config(self, provider_name: str) -> Optional[ProviderConfig]:
@@ -276,7 +406,19 @@ class ConfigManager:
             max_tokens=provider_data.get("max_tokens"),
             fallback_model=provider_data.get("fallback_model"),
             context_window=provider_data.get("context_window"),
+            price_cliff_tokens=provider_data.get("price_cliff_tokens"),
+            respect_price_cliff=provider_data.get("respect_price_cliff", True),
             provider_preferences=provider_data.get("provider_preferences"),
+            fallback_provider=provider_data.get("fallback_provider"),
+            first_token_deadline=provider_data.get("first_token_deadline"),
+            stream_tool_loop=provider_data.get("stream_tool_loop", True),
+            auth_mode=provider_data.get("auth_mode", "auto"),
+            auth_file=provider_data.get("auth_file"),
+            reasoning_effort=provider_data.get("reasoning_effort", "low"),
+            acp_command=provider_data.get("acp_command"),
+            acp_home=provider_data.get("acp_home"),
+            acp_timeout=provider_data.get("acp_timeout", 300.0),
+            acp_models=provider_data.get("acp_models"),
         )
 
     def _resolve_api_key(self, value: str) -> str:
@@ -319,18 +461,38 @@ class ConfigManager:
 
     def get_default_provider(self) -> str:
         """Get the default provider name."""
-        return self.data.get("defaults", {}).get("provider", "gemini")
+        return self.data.get("defaults", {}).get("provider", "kimi")
 
     def get_mode_config(self, mode_name: str) -> Dict[str, str]:
-        """Return provider/model config for a mode with defaults applied."""
+        """Return provider/model config for a mode with builtin bindings applied.
+
+        The builtin binding is a provider/model PAIR. A user override of the
+        provider alone invalidates the builtin model with it -- otherwise the
+        old provider's model id would be sent to the new provider (e.g.
+        openrouter's "deepseek/..." id to a self-hosted endpoint). With no
+        explicit mode model, the new provider's own configured model applies.
+        """
+        # Cascade mode is DEFINED as "the plan binding" -- the orchestrator is
+        # the participant the user addresses in a run. Deriving it live (unless
+        # the user writes an explicit `cascade:` block) keeps it in lockstep
+        # with plan; the static MODES copy is frozen at import from repo
+        # defaults, and reading it stamped the default plan model onto the
+        # active provider whenever /cascade was toggled on.
+        if mode_name == "cascade" and not isinstance(
+            self.data.get("modes", {}).get("cascade"), dict
+        ):
+            return self.get_mode_config("plan")
         base = dict(_DEFAULT_MODE_CONFIG.get(mode_name, {}))
         raw = self.data.get("modes", {}).get(mode_name, {})
         if isinstance(raw, dict):
             provider = raw.get("provider")
             model = raw.get("model")
             if isinstance(provider, str) and provider.strip():
-                base["provider"] = provider.strip().lower()
-            if isinstance(model, str):
+                overridden = provider.strip().lower()
+                if overridden != base.get("provider"):
+                    base["model"] = ""
+                base["provider"] = overridden
+            if isinstance(model, str) and model.strip():
                 base["model"] = model.strip()
         return base
 
@@ -338,7 +500,7 @@ class ConfigManager:
         """Return the configured provider for a mode."""
         return self.get_mode_config(mode_name).get(
             "provider",
-            MODES.get(mode_name, {}).get("provider", "gemini"),
+            MODES.get(mode_name, {}).get("provider", "kimi"),
         )
 
     def get_mode_model_override(self, mode_name: str) -> str:
@@ -377,17 +539,34 @@ class ConfigManager:
             return bulk_model
         return self.get_model_for(provider_name, mode_name, fast=False)
 
-    def get_escalation_target(self, provider_name: str) -> Optional[str]:
-        """Return the provider to hand off to when *provider_name* stalls in /solve.
+    def get_escalation_lane(self, provider_name: str) -> Optional[tuple[str, str]]:
+        """Return the ``(provider, model)`` lane that takes over when *provider_name* stalls.
 
-        Reads ``providers.<name>.escalate_to`` -- a provider name (e.g. "claude")
-        that a stalled cheap-bulk /solve escalates to, so a stronger provider
-        finishes the hard part. None means stay within the same provider (bulk
-        model -> frontier model), the prior behavior.
+        This is the single source of truth for escalation. ``orchestration.
+        escalation_provider`` / ``escalation_model`` win over the per-provider
+        ``providers.<name>.escalate_to`` because the orchestration block is a lane
+        the user picked *for orchestration* -- an explicit choice about which model
+        should finish hard work -- while ``escalate_to`` is only a per-provider
+        default shipped with Cascade. Honouring the default over the choice is how
+        a run ends up on a model the user never selected.
+
+        An empty model means "use that provider's own frontier model". Returns None
+        when nothing is configured, i.e. stay within the same provider (bulk model
+        -> frontier model).
         """
+        orchestration = self.get_orchestration_config()
+        model = str(orchestration.get("escalation_model", "") or "").strip()
+        provider = str(orchestration.get("escalation_provider", "") or "").strip()
+        if model or provider:
+            # A bare model is an OpenRouter slug by convention (see swarm.roles).
+            return (provider or "openrouter", model)
         provider_data = self.data.get("providers", {}).get(provider_name, {})
         target = str(provider_data.get("escalate_to", "") or "").strip()
-        return target or None
+        return (target, "") if target else None
+
+    def get_escalation_target(self, provider_name: str) -> Optional[tuple[str, str]]:
+        """Alias kept for existing call sites; see :meth:`get_escalation_lane`."""
+        return self.get_escalation_lane(provider_name)
 
     def get_default_mode_for_provider(self, provider_name: str) -> str:
         """Return the first configured mode that maps to the given provider."""
@@ -397,7 +576,7 @@ class ConfigManager:
         for mode_name, mode_cfg in MODES.items():
             if mode_cfg.get("provider") == provider_name:
                 return mode_name
-        return "design"
+        return "build"
 
     def get_available_modes(self, configured_providers: Collection[str] | None = None) -> tuple[str, ...]:
         """Return modes whose configured provider exists in this session."""
@@ -418,13 +597,11 @@ class ConfigManager:
     def get_prompt_config(self) -> Dict[str, Any]:
         """Get prompt system configuration.
 
-        include_design_language is deliberately left out of the defaults so its
-        absence is distinguishable from an explicit true/false: callers read a
-        missing key as "auto" (design.md scoped to design mode).
+        Unknown keys carried by an older user config are merged through
+        untouched rather than rejected, so a stale file still loads.
         """
         defaults = {
             "use_default_system_prompt": True,
-            "design_md_path": "",
         }
         config = self.data.get("prompts", {})
         return {**defaults, **config} if config else defaults
@@ -481,7 +658,7 @@ class ConfigManager:
                 "enabled": True,
                 "provider": "",
                 "model": "",
-                "timeout": 10.0,
+                "timeout": 25.0,
             },
         }
         config = self.data.get("permissions", {})
@@ -501,7 +678,7 @@ class ConfigManager:
         reviewer["provider"] = str(reviewer.get("provider") or "")
         reviewer["model"] = str(reviewer.get("model") or "")
         try:
-            timeout = float(reviewer.get("timeout", 10.0))
+            timeout = float(reviewer.get("timeout", 25.0))
         except (TypeError, ValueError):
             timeout = 10.0
         reviewer["timeout"] = min(max(timeout, 0.1), 60.0)
@@ -513,6 +690,7 @@ class ConfigManager:
         defaults = {
             "reflection": True,
             "file_ops": True,
+            "file_edit": True,
             # On by default; the permission engine gates every call. An
             # explicit tools.<name> in the user config still overrides.
             "exec": True,
@@ -539,19 +717,35 @@ class ConfigManager:
         defaults: Dict[str, Any] = {
             "enabled": True,
             "local_router": True,
-            "modes": ["design", "plan", "build", "test"],
+            "modes": ["plan", "build", "test"],
             "router_provider": "openrouter",
-            "router_model": "openai/gpt-oss-120b",
+            "router_model": ROUTER_MODEL,
+            # See ROUTING_LANES: latency for the short lanes, throughput for the
+            # long ones. Unset lanes inherit provider_preferences.
+            "router_provider_preferences": {
+                "sort": "latency",
+                "allow_fallbacks": True,
+                "require_parameters": True,
+            },
             "recon_provider": "openrouter",
-            "recon_model": "openai/gpt-oss-120b",
+            "recon_model": RECON_MODEL,
+            "recon_provider_preferences": {
+                "sort": "throughput",
+                "allow_fallbacks": True,
+                "require_parameters": True,
+            },
+            "escalation_provider": "",
+            "escalation_model": "",
             "fast_provider": "openrouter",
-            "fast_model": "stepfun/step-3.7-flash",
+            "fast_model": FAST_MODELS["openrouter"],
             "fast_provider_preferences": {
                 "allow_fallbacks": True,
                 "require_parameters": True,
             },
+            # No `order` here: this is the fallback for every lane without its
+            # own preferences, so a host pin would follow models it was never
+            # chosen for and defeat the per-model host ranking.
             "provider_preferences": {
-                "order": ["cerebras"],
                 "allow_fallbacks": True,
                 "require_parameters": True,
             },
@@ -583,6 +777,11 @@ class ConfigManager:
             value = str(merged.get(key, defaults[key]) or "").strip()
             merged[key] = value or defaults[key]
 
+        # Empty is meaningful here -- it selects the test-mode fallback -- so
+        # these are normalised but never defaulted away.
+        for key in ("escalation_provider", "escalation_model"):
+            merged[key] = str(merged.get(key, "") or "").strip()
+
         preferences = merged.get("provider_preferences")
         if not isinstance(preferences, dict):
             preferences = defaults["provider_preferences"]
@@ -591,6 +790,27 @@ class ConfigManager:
         if not isinstance(fast_preferences, dict):
             fast_preferences = defaults["fast_provider_preferences"]
         merged["fast_provider_preferences"] = dict(fast_preferences)
+
+        # Per-lane routing, resolved most-specific-first: this lane's own block,
+        # else an explicit global one, else Cascade's built-in lane default.
+        # A configured global outranks the built-in lane default on purpose --
+        # setting provider_preferences and having a lane quietly ignore it is
+        # exactly the surprise that costs an afternoon.
+        raw_orchestration = raw if isinstance(raw, dict) else {}
+        user_global = isinstance(raw_orchestration.get("provider_preferences"), dict)
+        for lane in ROUTING_LANES:
+            key = f"{lane}_provider_preferences"
+            lane_block = raw_orchestration.get(key)
+            if isinstance(lane_block, dict):
+                merged[key] = dict(lane_block)
+            elif user_global:
+                merged[key] = dict(merged["provider_preferences"])
+            else:
+                built_in = merged.get(key)
+                merged[key] = dict(
+                    built_in if isinstance(built_in, dict)
+                    else merged["provider_preferences"]
+                )
 
         try:
             rounds = int(merged.get("recon_max_rounds", 16))
@@ -607,7 +827,23 @@ class ConfigManager:
         config = self.data.get("integrations", {})
         return {**defaults, **config} if config else defaults
 
+    def get_mcp_servers_config(self) -> Dict[str, Any]:
+        """Return the configured MCP servers as a name -> spec mapping.
+
+        Empty by default so the client stays inert until the user adds a
+        server. Field-level defensive parsing lives in the MCP registry (the
+        consumer); this only guarantees a dict of dict-specs is returned.
+        """
+        raw = self.data.get("mcp_servers", {})
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(name): spec
+            for name, spec in raw.items()
+            if isinstance(spec, dict)
+        }
+
     def save(self) -> None:
         """Save configuration to file."""
-        with open(self.config_path, "w") as f:
+        with _open_owner_only(self.config_path) as f:
             yaml.dump(self.data, f, default_flow_style=False)

@@ -3,7 +3,10 @@
 import tempfile
 from unittest.mock import MagicMock
 
+import pytest
+
 from cascade.swarm.workspace import WorkspaceTools, run_agent_in_worktree
+from cascade.tools.schema import ToolError
 
 
 def test_workspace_tools_read_write_within_root():
@@ -70,15 +73,16 @@ def test_replace_in_file_reports_not_found():
     with tempfile.TemporaryDirectory() as root:
         tools = WorkspaceTools(root)
         tools.write_file("m.py", "a = 1\n")
-        assert "not found" in tools.replace_in_file("m.py", "nonexistent", "x")
+        with pytest.raises(ToolError, match="not found"):
+            tools.replace_in_file("m.py", "nonexistent", "x")
 
 
 def test_replace_in_file_refuses_ambiguous_match():
     with tempfile.TemporaryDirectory() as root:
         tools = WorkspaceTools(root)
         tools.write_file("m.py", "x = 1\nx = 1\n")
-        result = tools.replace_in_file("m.py", "x = 1", "x = 2")
-        assert "2 places" in result
+        with pytest.raises(ToolError, match="2 places"):
+            tools.replace_in_file("m.py", "x = 1", "x = 2")
         # nothing changed when the target is ambiguous
         assert tools.read_file("m.py") == "x = 1\nx = 1\n"
 

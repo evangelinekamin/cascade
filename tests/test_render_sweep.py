@@ -31,8 +31,8 @@ from __future__ import annotations
 
 import importlib
 import inspect
-import os
 import pkgutil
+from io import StringIO
 from typing import Callable
 
 import pytest
@@ -57,31 +57,36 @@ from cascade.widgets.diff_block import DiffBlock, WriteBlock
 from cascade.widgets.header import ProviderGhostTable, WelcomeHeader
 from cascade.widgets.input_frame import (
     ChatTextArea,
+    ComposerRule,
     FramedInput,
     InputFrame,
-    ModeIndicator,
+    ModeSwitcher,
 )
 from cascade.widgets.message import (
     ChatHistory,
     GutterLabel,
     GutterSeparator,
     MessageBody,
+    MessageMargin,
     MessageWidget,
     OverflowIndicator,
     QueuePreview,
     QueuedPromptRow,
     ThinkingIndicator,
-    TurnIndicator,
 )
 from cascade.widgets.odometer import OdometerCounter
 from cascade.widgets.status_bar import StatusBar
-from cascade.widgets.stream_message import StreamMessage, _ProseBody
+from cascade.widgets.cascade_panel import CascadeRunPanel
+from cascade.widgets.helper_view import HelperActivity
+from cascade.widgets.run_panel import RunPanel
+from cascade.widgets.stream_message import StreamMessage, _ProseBody, _TableBody
 from cascade.widgets.tool_call import (
     ToolActivityLog,
     ToolCallWidget,
     _ToolActivityRow,
     _ToolBody,
     _ToolGutter,
+    _ToolOverflow,
 )
 
 # -- screens (cascade/screens/) ------------------------------------------------
@@ -133,34 +138,42 @@ WIDGET_FACTORY: dict[str, Callable[[], Widget]] = {
     "ChatHistory": lambda: ChatHistory(max_widgets=10),
     "ChatTextArea": lambda: ChatTextArea(),
     "CodeBlock": lambda: CodeBlock("def f():\n    return 1\n", language="python", provider="openai"),
+    "ComposerRule": lambda: ComposerRule(),
     "CommandSuggestion": lambda: CommandSuggestion(_CMD, selected=True),
     "DiffBlock": lambda: DiffBlock(
         "src/main.py", [(1, " ", "ctx"), (2, "-", "old line"), (3, "+", "new line")], lines_changed=2,
     ),
-    "FramedInput": lambda: FramedInput("openai", context_label="ctx 5%"),
+    "FramedInput": lambda: FramedInput("openai"),
     "GutterLabel": lambda: GutterLabel("openai"),
     "GutterSeparator": lambda: GutterSeparator("claude"),
-    "InputFrame": lambda: InputFrame(active_provider="gemini", mode="design", context_label="ctx 12.4k . 7%"),
+    "InputFrame": lambda: InputFrame(active_provider="gemini", mode="build"),
     "MessageBody": lambda: MessageBody("a paragraph with `code` and **bold**"),
+    "MessageMargin": lambda: MessageMargin(model="gpt-5.6-terra", tokens=1200, wall_time="2.1s"),
     "MessageWidget": lambda: MessageWidget("claude", "hello **world** with `code`", tokens=12),
-    "ModeIndicator": lambda: ModeIndicator("build"),
-    "OdometerCounter": lambda: OdometerCounter(123456),
+    "ModeSwitcher": lambda: ModeSwitcher("build", providers={"openai": object()}),
+    "OdometerCounter": lambda: OdometerCounter(target_value=123456),
     "OverflowIndicator": lambda: OverflowIndicator(Text("3 earlier messages")),
     "ProviderGhostTable": lambda: ProviderGhostTable(providers={}, active_provider="claude"),
     "StatusBar": lambda: StatusBar(cwd="~/proj", branch="main", provider_tokens={"gemini": 1200, "claude": 800}),
     "StreamMessage": lambda: StreamMessage("openai"),
     "ThinkingIndicator": lambda: ThinkingIndicator(provider="gemini", label="thinking..."),
-    "TurnIndicator": lambda: TurnIndicator(provider="gemini", label="thinking..."),
     "QueuePreview": lambda: QueuePreview(),
+    "RunPanel": lambda: RunPanel(provider="openai", label="editing"),
+    "CascadeRunPanel": lambda: CascadeRunPanel(),
     "QueuedPromptRow": lambda: QueuedPromptRow(0, "a queued prompt"),
     "ToolActivityLog": lambda: ToolActivityLog(),
+    "HelperActivity": lambda: HelperActivity("mimo-v2.6-flash"),
     "_ToolActivityRow": lambda: _ToolActivityRow("read_file", {"path": "a.py"}, "ok"),
     "ToolCallWidget": lambda: ToolCallWidget("read_file", {"path": "a.py"}, "ok"),
     "WelcomeHeader": lambda: WelcomeHeader(active_provider="gemini", providers={}, version="0.3.0"),
     "WriteBlock": lambda: WriteBlock("package.json", '{"name": "x"}\n' * 20, language="json"),
     "_ProseBody": lambda: _ProseBody("prose line one\nprose line two"),
+    "_TableBody": lambda: _TableBody(
+        ["| model | tokens |", "| --- | --- |", "| kimi-k3 | 1200 |"],
+    ),
     "_ToolBody": lambda: _ToolBody("read_file", {"path": "a.py"}, "file contents here"),
     "_ToolGutter": lambda: _ToolGutter(),
+    "_ToolOverflow": lambda: _ToolOverflow(3),
 }
 
 SCREEN_FACTORY: dict[str, Callable[[], Screen]] = {
@@ -169,7 +182,7 @@ SCREEN_FACTORY: dict[str, Callable[[], Screen]] = {
         "/solve log",
         ["+ added", "- removed", "@@ hunk @@", "diff --git a b", "[editing] file.py", "plain line"],
     ),
-    "MainScreen": lambda: MainScreen(active_provider="gemini", mode="design"),
+    "MainScreen": lambda: MainScreen(active_provider="gemini", mode="build"),
     "SessionPickerScreen": lambda: SessionPickerScreen([
         {"id": "night-river", "title": "Fix the parser", "provider": "claude",
          "model": "claude-opus-4-8", "message_count": 12,
@@ -218,31 +231,53 @@ def _is_rich_renderable(widget: Widget) -> bool:
 # the exception is swallowed and a degraded Text is returned. Asserting the
 # type turns that silent degradation back into a failure.
 RENDER_TYPE = {
-    "CodeBlock": Panel,
-    "DiffBlock": Panel,
-    "WriteBlock": Panel,
+    "CodeBlock": Text,
+    "DiffBlock": Text,
+    "WriteBlock": Text,
+}
+
+# What each of those renders must actually SAY. The type alone stopped being a
+# guard the day the fence left its Panel for the ledger: ``Text`` is both the
+# new contract and the shape a degraded render collapses to, so a block that
+# silently produced nothing would satisfy the type and no more. These are the
+# prose-column marks each block owes -- its header, and a line of its body.
+RENDER_CONTAINS = {
+    "CodeBlock": ("python", "def f():"),
+    "DiffBlock": ("edit", "src/main.py", "new line"),
+    "WriteBlock": ("write", "package.json", '"name"'),
 }
 
 
 def _force_rich_render(widget: Widget) -> None:
-    """Resolve the widget's ``render()`` through Rich to the null device.
+    """Resolve the widget's ``render()`` through Rich and read the result back.
 
     Paint alone catches most style faults, but this is the direct reproduction
     of the ``Panel(background=...)`` / ``border_style "40%"`` crashes: Rich
     validates a Panel at construction and resolves its border on print. Where a
-    widget promises a specific renderable, assert it, so a self-swallowed render
-    fault (which degrades to Text) cannot slip through.
+    widget promises a specific renderable, assert it and the marks it owes, so
+    an empty or degraded render cannot slip through behind the right type.
+
+    Printed at the full grid width, never the terminal's: a block asked for its
+    rows before layout has sized it falls back to 140 cells, and a narrower
+    console would wrap those rows and split the very marks asserted below.
     """
     rendered = widget.render()
-    expected = RENDER_TYPE.get(type(widget).__name__)
+    name = type(widget).__name__
+    expected = RENDER_TYPE.get(name)
     if expected is not None:
         assert isinstance(rendered, expected), (
-            f"{type(widget).__name__}.render() returned {type(rendered).__name__}, "
+            f"{name}.render() returned {type(rendered).__name__}, "
             f"expected {expected.__name__} -- its Rich path likely raised and was "
             "swallowed by its own except (the Panel(background=)/bad-style class)."
         )
-    with open(os.devnull, "w") as devnull:
-        Console(file=devnull, width=80).print(rendered)
+    buffer = StringIO()
+    Console(file=buffer, width=140).print(rendered)
+    painted = buffer.getvalue()
+    for mark in RENDER_CONTAINS.get(name, ()):
+        assert mark in painted, (
+            f"{name}.render() painted nothing carrying {mark!r} -- the widget "
+            "returned its promised type but not its content."
+        )
 
 
 # ---------------------------------------------------------------------------

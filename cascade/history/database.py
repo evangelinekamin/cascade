@@ -15,12 +15,43 @@ from typing import Optional
 
 from .wordid import generate_word_id
 from ..episodes import Episode
+from ..transcript import PART_TEXT
 
 
 _DEFAULT_DB_PATH = "~/.config/cascade/history.db"
 
 # Bumped when _migrate() gains a new step. Guarded by PRAGMA user_version.
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 6
+
+
+def _part_columns(message_id: str, seq: int, part: dict) -> tuple:
+    """The stored column tuple for one transcript part."""
+    return (
+        message_id,
+        seq,
+        str(part.get("kind", "")),
+        str(part.get("text", "") or part.get("tool", "")),
+        json.dumps(
+            {"input": part.get("input", {}), "output": part.get("output", "")},
+            default=str,
+        ),
+    )
+
+
+def _part_from_row(kind: str, body: str, payload: str) -> dict:
+    """Rebuild a transcript part from its stored columns."""
+    if kind == PART_TEXT:
+        return {"kind": PART_TEXT, "text": body}
+    try:
+        data = json.loads(payload or "{}")
+    except (TypeError, ValueError):
+        data = {}
+    return {
+        "kind": kind,
+        "tool": body,
+        "input": data.get("input", {}),
+        "output": data.get("output", ""),
+    }
 
 
 class HistoryDB:
@@ -116,6 +147,51 @@ class HistoryDB:
             self._conn.execute(
                 "ALTER TABLE sessions ADD COLUMN cwd TEXT NOT NULL DEFAULT ''"
             )
+            self._conn.execute("PRAGMA user_version = 3")
+            self._conn.commit()
+            version = 3
+        if version < 4:
+            self._conn.executescript("""
+                CREATE TABLE IF NOT EXISTS project_launches (
+                    project_root TEXT PRIMARY KEY,
+                    launch_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at   TEXT NOT NULL
+                );
+            """)
+            self._conn.execute("PRAGMA user_version = 4")
+            self._conn.commit()
+            version = 4
+        if version < 5:
+            # A tool-calling turn is an ordered sequence of narration and tool
+            # calls, not a single string. Storing only messages.content kept
+            # the last round's sentence and discarded every step that produced
+            # it, so a resumed session showed the user's prompts and nothing
+            # the assistant actually did. Parts are additive: messages.content
+            # stays the turn's prose, and the ordered detail lives here.
+            self._conn.executescript("""
+                CREATE TABLE IF NOT EXISTS message_parts (
+                    message_id TEXT NOT NULL
+                               REFERENCES messages(id) ON DELETE CASCADE,
+                    seq        INTEGER NOT NULL,
+                    kind       TEXT NOT NULL,
+                    body       TEXT NOT NULL DEFAULT '',
+                    payload    TEXT NOT NULL DEFAULT '{}',
+                    PRIMARY KEY (message_id, seq)
+                );
+            """)
+            self._conn.execute("PRAGMA user_version = 5")
+            self._conn.commit()
+            version = 5
+        if version < 6:
+            # A turn is now written as it happens, so a row can exist while its
+            # turn is still running. Without a status, a process killed mid-turn
+            # left a half-written row indistinguishable from a finished one --
+            # and the alternative (writing only at the end) loses the turn
+            # entirely. 'done' as the default backfills every existing row,
+            # which is correct: they were all written on completion.
+            self._conn.execute(
+                "ALTER TABLE messages ADD COLUMN status TEXT NOT NULL DEFAULT 'done'"
+            )
             self._conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
             self._conn.commit()
 
@@ -132,6 +208,26 @@ class HistoryDB:
         return f"{generate_word_id()}-{uuid.uuid4().hex[:4]}"
 
     # -- sessions --
+
+    def increment_project_launch(self, project_root: str) -> int:
+        """Atomically increment and return this project's launch count."""
+        now = datetime.now(timezone.utc).isoformat()
+        self._conn.execute(
+            """
+            INSERT INTO project_launches (project_root, launch_count, updated_at)
+            VALUES (?, 1, ?)
+            ON CONFLICT(project_root) DO UPDATE SET
+                launch_count = launch_count + 1,
+                updated_at = excluded.updated_at
+            """,
+            (str(Path(project_root).resolve()), now),
+        )
+        row = self._conn.execute(
+            "SELECT launch_count FROM project_launches WHERE project_root = ?",
+            (str(Path(project_root).resolve()),),
+        ).fetchone()
+        self._conn.commit()
+        return int(row[0])
 
     def create_session(
         self,
@@ -269,6 +365,7 @@ class HistoryDB:
         content: str,
         token_count: int = 0,
         metadata: Optional[dict] = None,
+        status: str = "done",
     ) -> dict:
         """Add a message to a session. Returns the message dict."""
         now = datetime.now(timezone.utc).isoformat()
@@ -281,10 +378,11 @@ class HistoryDB:
             "timestamp": now,
             "token_count": token_count,
             "metadata": json.dumps(metadata or {}),
+            "status": status,
         }
         self._conn.execute(
-            "INSERT INTO messages (id, session_id, role, content, timestamp, token_count, metadata) "
-            "VALUES (:id, :session_id, :role, :content, :timestamp, :token_count, :metadata)",
+            "INSERT INTO messages (id, session_id, role, content, timestamp, token_count, metadata, status) "
+            "VALUES (:id, :session_id, :role, :content, :timestamp, :token_count, :metadata, :status)",
             row,
         )
         # Touch the session's updated_at
@@ -295,12 +393,104 @@ class HistoryDB:
         return {**row, "metadata": metadata or {}}
 
     def get_session_messages(self, session_id: str) -> list[dict]:
-        """Get all messages for a session in chronological order."""
+        """Get all messages for a session in chronological order.
+
+        Each message carries its ordered ``parts`` (empty for a plain turn and
+        for every message recorded before the parts table existed).
+        """
         rows = self._conn.execute(
             "SELECT * FROM messages WHERE session_id = ? ORDER BY timestamp ASC",
             (session_id,),
         ).fetchall()
-        return [self._row_to_message(r) for r in rows]
+        messages = [self._row_to_message(r) for r in rows]
+        if not messages:
+            return messages
+        # One query for the whole session: a turn can hold hundreds of parts
+        # and a session hundreds of turns, so per-message reads would make
+        # resume O(turns) round-trips for no benefit.
+        parts: dict[str, list[dict]] = {}
+        placeholders = ",".join("?" * len(messages))
+        part_rows = self._conn.execute(
+            f"SELECT message_id, kind, body, payload FROM message_parts "
+            f"WHERE message_id IN ({placeholders}) ORDER BY message_id, seq ASC",
+            [m["id"] for m in messages],
+        ).fetchall()
+        for row in part_rows:
+            parts.setdefault(row["message_id"], []).append(
+                _part_from_row(row["kind"], row["body"], row["payload"])
+            )
+        for message in messages:
+            message["parts"] = parts.get(message["id"], [])
+        return messages
+
+    def append_message_part(self, message_id: str, seq: int, part: dict) -> None:
+        """Append ONE part, committed immediately.
+
+        The point of a per-part write is that the work survives a kill, so this
+        commits rather than batching. INSERT OR REPLACE keeps a retried seq
+        idempotent instead of raising on the primary key.
+        """
+        if not part.get("kind"):
+            return
+        self._conn.execute(
+            "INSERT OR REPLACE INTO message_parts "
+            "(message_id, seq, kind, body, payload) VALUES (?, ?, ?, ?, ?)",
+            _part_columns(message_id, seq, part),
+        )
+        self._conn.commit()
+
+    def complete_message(
+        self, message_id: str, content: str, token_count: int = 0,
+    ) -> None:
+        """Finish a running turn: store its prose and mark it done."""
+        self._conn.execute(
+            "UPDATE messages SET content = ?, token_count = ?, status = 'done' "
+            "WHERE id = ?",
+            (content, token_count, message_id),
+        )
+        self._conn.commit()
+
+    def abandon_running_messages(self, session_id: str) -> int:
+        """Mark any turn left 'running' by a dead process as interrupted.
+
+        Called on resume. The row and its parts stay -- that is the work the
+        incremental writes exist to save -- but the status stops claiming the
+        turn finished.
+        """
+        cursor = self._conn.execute(
+            "UPDATE messages SET status = 'interrupted' "
+            "WHERE session_id = ? AND status = 'running'",
+            (session_id,),
+        )
+        self._conn.commit()
+        return cursor.rowcount
+
+    def add_message_parts(self, message_id: str, parts: list[dict]) -> None:
+        """Store a turn's ordered parts. Replaces any parts already stored."""
+        self._conn.execute(
+            "DELETE FROM message_parts WHERE message_id = ?", (message_id,)
+        )
+        self._conn.executemany(
+            "INSERT INTO message_parts (message_id, seq, kind, body, payload) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [
+                _part_columns(message_id, seq, part)
+                for seq, part in enumerate(parts)
+                if part.get("kind")
+            ],
+        )
+        self._conn.commit()
+
+    def get_message_parts(self, message_id: str) -> list[dict]:
+        """A single turn's ordered parts."""
+        rows = self._conn.execute(
+            "SELECT kind, body, payload FROM message_parts "
+            "WHERE message_id = ? ORDER BY seq ASC",
+            (message_id,),
+        ).fetchall()
+        return [
+            _part_from_row(r["kind"], r["body"], r["payload"]) for r in rows
+        ]
 
     # -- context carry-over (episodes + compaction summary) --
 

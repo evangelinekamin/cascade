@@ -135,14 +135,23 @@ class BranchingSession:
         content: str,
         provider: str = "",
         token_count: int = 0,
+        status: str = "done",
+        metadata: Optional[dict] = None,
     ) -> str:
-        """Add a message as a child of the current leaf. Returns message id."""
+        """Add a message as a child of the current leaf. Returns message id.
+
+        Extra ``metadata`` (e.g. attached image references) is merged onto the
+        branching bookkeeping; parent_id/provider always win to keep the tree
+        consistent.
+        """
+        row_metadata = {**(metadata or {}), "parent_id": self._leaf_id, "provider": provider}
         msg = self._db.add_message(
             session_id=self._session_id,
             role=role,
             content=content,
             token_count=token_count,
-            metadata={"parent_id": self._leaf_id, "provider": provider},
+            metadata=row_metadata,
+            status=status,
         )
         self._leaf_id = msg["id"]
         if self._current_branch_id and self._current_branch_id in self._branches:

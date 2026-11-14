@@ -17,8 +17,10 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Callable, Optional
 
-from .fanout import run_fanout
+from .events import apply_command, landing_lines
+from .fanout import NOT_A_DECOMPOSITION, run_fanout
 from .lifecycle import CancellationToken, RunCancelled, RunContext, TaskStatus
+from ..context.cost_source import REPORTED
 from ..providers.usage import Usage
 from .outcome import RunOutcome
 from .pipeline import run_pipeline
@@ -33,6 +35,7 @@ class WorkflowKind(str, Enum):
     SOLVE = "solve"
     PIPELINE = "pipeline"
     FANOUT = "fanout"
+    CASCADE = "cascade"
 
 
 @dataclass(frozen=True)
@@ -66,6 +69,10 @@ class AutoResult:
     cost_by_provider: tuple[tuple[str, float], ...] = ()
     worktree_path: str = ""
     changed_files: tuple[str, ...] = ()
+    # The re-appliable patch the underlying run produced, carried up so a routed
+    # workflow can feed /apply exactly as the explicit /solve command does.
+    # Only solve builds one; pipeline and fanout leave it empty.
+    patch: str = ""
     diff_stat: str = ""
     iterations: int = 0
     verification_kind: str = ""
@@ -102,11 +109,27 @@ smallest workflow that can complete the whole request safely:
 - solve: one focused code change that can be verified in one worktree.
 - pipeline: multiple dependent code changes that must build on one another.
 - fanout: multiple genuinely independent code changes with disjoint file ownership.
+- cascade: a multi-part objective -- several fixes or features, a list of asks, or
+  work spanning a subsystem or the project end to end -- planned first, then fanned
+  out in waves and verified until the whole objective is met.
 
+Choose cascade when the request carries more than one substantial deliverable: it
+plans, fans out, verifies and lands on its own, so it is the right home for a big
+ask rather than a single worker's. Choose pipeline only for an explicitly
+sequential chain ("do X, then Y").
 Choose pipeline when the deliverables depend on earlier investigation or edits.
 Choose fanout when two or more substantial deliverables have credible disjoint
 file ownership and can be verified independently. Prefer solve when coordination
 would add no value. Never infer a code edit from explanation or review alone.
+
+solve, pipeline, fanout and cascade build in an isolated worktree, and a worker
+there sees only the prompt it was handed. They therefore require concrete,
+nameable deliverables -- you must be able to say what file or behaviour changes.
+When the objective still has to be DISCOVERED ("figure out what to do next",
+"make it good enough to use", conversational filler around a vague ask), that is
+chat -- which can investigate and then act with tools in the user's own tree --
+or recon when only reading is wanted. Never hand a request the user has not yet
+turned into work to an isolated lane.
 
 Also choose worker_tier:
 - fast: a tiny, localized, low-blast-radius solve that tests can verify; this may use
@@ -114,7 +137,7 @@ Also choose worker_tier:
 - bulk: normal verified implementation work.
 - frontier: unusually difficult or ambiguous implementation work.
 Use bulk unless fast or frontier is clearly justified. The tier is ignored for chat,
-recon, pipeline, and fanout.
+recon, pipeline, fanout, and cascade.
 """
 
 _ROUTE_SCHEMA = {
@@ -123,7 +146,11 @@ _ROUTE_SCHEMA = {
         "workflow": {
             "type": "string",
             "enum": [kind.value for kind in WorkflowKind],
-            "description": "The smallest safe workflow for the request",
+            "description": (
+                "The smallest safe workflow for the request. The isolated-worktree "
+                "lanes (solve, pipeline, fanout, cascade) require concrete, nameable "
+                "deliverables; an objective that must first be discovered is chat or recon."
+            ),
         },
         "reason": {
             "type": "string",
@@ -144,20 +171,115 @@ _ROUTE_SCHEMA = {
     "additionalProperties": False,
 }
 
-_FAST_EDIT_RE = re.compile(
-    r"\b(typo|one[- ]line|tiny|small localized|formatting only)\b",
+# The change verbs shared by the edit rules below.
+_EDIT_VERBS = (
+    r"fix|add|remove|delete|rename|implement|create|update|change|refactor|"
+    r"replace|wire|build|make|extract|move|split|revert|bump|upgrade|migrate|"
+    r"write|patch|correct|repair|introduce|enable|disable|convert|rewrite"
+)
+
+# An edit verb opening the prompt OR any of its lines/list items. A multi-part
+# objective is usually written as a list, so the imperative that proves it is a
+# change request rarely sits at character zero.
+_EDIT_IMPERATIVE_RE = re.compile(
+    rf"(?:^|\n)\s*(?:[-*]|\d+[.)])?\s*(?:please )?(?:{_EDIT_VERBS})\b",
     re.IGNORECASE,
 )
-_COMPLEX_EDIT_RE = re.compile(
+# A second imperative joined onto the first -- "fix the parser and add a test".
+# _EDIT_IMPERATIVE_RE only sees line-initial verbs, so without this the plainest
+# way a user writes "several fixes" counted as one.
+_CONJOINED_EDIT_RE = re.compile(
+    rf"\b(?:and|also|plus|as well as|then|after that|followed by)\s+"
+    rf"(?:please )?(?:{_EDIT_VERBS})\b",
+    re.IGNORECASE,
+)
+# An explicitly sequential chain -- "do X, then Y" -- is what pipeline exists
+# for: one worktree, each step building on the last. Checked BEFORE the
+# multi-part rule, because a two-step chain also reads as two deliverables.
+_SEQUENTIAL_RE = re.compile(
+    r"\b(?:and then|then|after that|afterwards|followed by|once that(?:'s| is) done)\b",
+    re.IGNORECASE,
+)
+# Breadth markers: a scope no single worker owns. Deliberately NOT bare
+# "every"/"each"/"across"/"multiple" -- those describe the scope of ONE
+# mechanical edit ("rename every occurrence of foo") at least as often as they
+# describe several, and mis-routing that to a worktree fan-out is exactly what
+# this router's precision-first doctrine exists to prevent.
+_MULTIPART_RE = re.compile(
     r"(?:"
-    r"\b(?:across|throughout|end[- ]to[- ]end|multiple|several|all of|"
-    r"work through|full pass|whole project|each provider|every provider|"
+    r"\b(?:end[- ]to[- ]end|work through|full pass|whole project|"
+    r"each provider|every provider|across the providers|"
     r"independent|in parallel|fan out|subagents?)\b"
     r"|(?:^|\n)\s*(?:[-*]|\d+[.)])\s+"
-    r"|\b(?:and then|followed by|after that)\b"
     r")",
     re.IGNORECASE,
 )
+
+
+# An ask whose OBJECTIVE is not yet known: the user is asking what to do, not
+# naming work to do. A worktree worker sees only the prompt it was handed, so it
+# cannot answer this -- it can only restate it, which is exactly what happened
+# when "feel free to figure out what we need to do next and just finish it" was
+# planned into one subtask and run in a worktree until the provider died. Chat
+# can investigate first and then act with tools in the user's own tree.
+_DISCOVERY_RE = re.compile(
+    r"\b(?:"
+    r"figure out (?:what|where|why|how)|work out (?:what|where|why)|"
+    r"decide what|"
+    r"what (?:we|you|i) (?:need|needs|should|ought) to (?:do|work on|build|fix|tackle)|"
+    r"what(?:'s| is) next|what to do next|next steps?|what needs doing|"
+    r"good enough to (?:actually )?use|"
+    r"whatever (?:you think|needs doing)|anything you think"
+    r")\b",
+    re.IGNORECASE,
+)
+# A written-out list is concrete deliverables even when the prose around it is
+# vague, so it keeps the multi-part rules rather than the discovery one.
+_LIST_ITEM_RE = re.compile(r"(?:^|\n)\s*(?:[-*]|\d+[.)])\s+\S")
+
+
+def _is_discovery_ask(text: str) -> bool:
+    """Whether *text* asks what to do rather than naming work to do."""
+    if _LIST_ITEM_RE.search(text):
+        return False
+    return bool(_DISCOVERY_RE.search(text))
+
+
+def _edit_imperative_count(text: str) -> int:
+    """How many separate change requests *text* names.
+
+    Line-initial imperatives (a list) plus conjoined ones (one sentence), so
+    the same two deliverables count the same however the user laid them out.
+    """
+    return len(_EDIT_IMPERATIVE_RE.findall(text)) + len(
+        _CONJOINED_EDIT_RE.findall(text)
+    )
+
+
+def _is_multipart_edit(text: str) -> bool:
+    """Whether *text* unambiguously asks for several substantial changes.
+
+    An explicit breadth marker (a list, "end to end", "every provider") or two
+    line-initial imperatives decide it locally. Two verbs joined in one
+    sentence -- "fix the parser and add a test" -- do NOT: that is at least as
+    often one small edit as it is several, and a cascade run costs recon, a
+    planning turn and a worktree per task. Precision-first means that shape
+    abstains to the model router rather than paying that price on a guess.
+    """
+    if _MULTIPART_RE.search(text):
+        return True
+    return len(_EDIT_IMPERATIVE_RE.findall(text)) >= 2
+
+
+def _is_conjoined_edit(text: str) -> bool:
+    """A second edit verb joined onto the first in one sentence.
+
+    Neither a plain chat edit nor a clear multi-part objective: the local
+    router abstains on it and lets the model router weigh the two.
+    """
+    return bool(_CONJOINED_EDIT_RE.search(text))
+
+
 # Precision-first LOCAL router -- a handful of ALLOWLIST rules that fire only on
 # unambiguous imperatives and abstain (return None) on everything else, deferring
 # to the model router. This deliberately favors precision over recall (the
@@ -234,16 +356,51 @@ def should_auto_orchestrate(app, mode: str) -> bool:
     return _is_git_worktree()
 
 
-def _lane_provider(app, provider_name: str, model: str, preferences: dict):
-    """Clone a configured provider for a control/recon lane without mutating chat."""
+def _lane_preferences(config: dict, lane: str) -> dict:
+    """The routing block for *lane*, falling back to the global one.
+
+    Reads defensively rather than by key: a config assembled by hand (a test, a
+    caller that did not go through get_orchestration_config) still routes on the
+    global block instead of raising.
+    """
+    lane_block = config.get(f"{lane}_provider_preferences")
+    if isinstance(lane_block, dict) and lane_block:
+        return lane_block
+    return config.get("provider_preferences") or {}
+
+
+def _lane_provider(
+    app, provider_name: str, model: str, preferences: dict,
+    caps: "dict[str, int] | None" = None,
+):
+    """Clone a configured provider for a control/recon lane without mutating chat.
+
+    *caps* holds named config fields at or below a limit; a smaller configured
+    value is an operator choice and wins. They are applied to the config the
+    clone is built from, because OpenRouter restores its window to that value
+    when it folds in endpoint metadata on the first request.
+    """
     original = app.providers.get(provider_name)
     if original is None:
         return None
     try:
+        # Clone from the operator-configured baseline, never the live config:
+        # OpenRouter's _apply_meta folds per-model derived facts (context
+        # window, price cliff) into the chat provider's config in place, and a
+        # lane running a different model must not inherit them -- luna's 272k
+        # cliff copied onto a flat-priced mimo lane reads as an operator pin
+        # and compacts for a cost that does not exist. Providers that never
+        # derive publish no baseline and clone from config unchanged.
+        baseline = getattr(original, "configured_baseline", None) or original.config
+        limits = {
+            field: min(getattr(baseline, field) or cap, cap)
+            for field, cap in (caps or {}).items()
+        }
         config = replace(
-            original.config,
+            baseline,
             model=model,
             provider_preferences=dict(preferences),
+            **limits,
         )
         clone = type(original)(config)
         # Clones must keep the hook + permission gates they were wired with.
@@ -298,7 +455,7 @@ def _routing_history_hint(app) -> str:
     except Exception:
         return ""
     parts = []
-    for workflow in ("solve", "pipeline", "fanout"):
+    for workflow in ("solve", "pipeline", "fanout", "cascade"):
         bucket = summary.get(workflow)
         if not bucket or bucket.get("runs", 0) < 3:
             continue
@@ -312,38 +469,65 @@ def _local_route(prompt: str, mode: str) -> Optional[RouteDecision]:
     """A zero-cost first tier: a confident decision only on an unambiguous
     imperative, else ``None`` to defer to the model router.
 
-    Three allowlist rules -- an edit imperative governing a concrete object ->
-    solve, a repo-scoped read imperative -> recon, a whole-prompt greeting ->
-    chat. Everything else (questions, referential or conversational phrasing, any
-    multi-part or ambiguous ask) abstains. Precision over recall by design: it
-    must never confidently mis-route, so recall is intentionally low until the
-    embedding tier lands. ``mode`` suppresses solve routing in the think-first
-    modes, where an edit-shaped ask is more likely ideation than a command.
+    Allowlist rules -- a whole-prompt greeting -> chat, a repo-scoped read
+    imperative -> recon, an explicitly sequential edit chain -> pipeline, a
+    multi-part edit objective -> cascade, and a simple edit imperative on a
+    concrete object -> chat (the chat tool-loop edits and verifies directly and
+    cheaply). Everything ambiguous (questions, referential or conversational
+    phrasing, any multi-part ask) abstain to the model router, which may escalate
+    to solve, fanout, or pipeline. Precision over recall by design: it must never
+    confidently mis-route, so recall is intentionally low until the embedding tier
+    lands.
     """
     text = prompt.strip()
     if not text or text.endswith("?"):
         return None
 
-    def _decide(workflow: WorkflowKind, reason: str, tier: str = "bulk") -> RouteDecision:
+    def _decide(workflow: WorkflowKind, reason: str) -> RouteDecision:
         return RouteDecision(
             workflow=workflow,
             reason=f"local rule: {reason}",
             confidence=0.9,
-            worker_tier=tier,
             router_provider="local",
         )
 
     if _GREETING_RE.fullmatch(text):
         return _decide(WorkflowKind.CHAT, "a bare greeting")
+    # Checked before every edit rule: an open-ended ask often carries edit verbs
+    # ("just finish it", "make it good enough"), and matching those first is how
+    # it reached a worktree lane.
+    if _is_discovery_ask(text):
+        return _decide(
+            WorkflowKind.CHAT,
+            "the objective has to be discovered first -- chat investigates and "
+            "acts in this tree",
+        )
     if _RECON_ALLOW_RE.match(text):
         return _decide(WorkflowKind.RECON, "imperative repository inspection")
-    if (
-        mode not in ("plan", "design")
-        and _SOLVE_ALLOW_RE.match(text)
-        and not _COMPLEX_EDIT_RE.search(text)
-    ):
-        tier = "fast" if _FAST_EDIT_RE.search(text) else "bulk"
-        return _decide(WorkflowKind.SOLVE, "imperative edit command", tier)
+    if _EDIT_IMPERATIVE_RE.search(text):
+        # A sequential chain is one worktree's work; a multi-part objective is a
+        # plan-and-fan-out run. Both used to abstain to the model router, which
+        # reliably answered "pipeline" and handed a whole objective to a single
+        # worker -- the run that died 0/1 on a baseline step.
+        # "then run the tests" is not a second deliverable -- it is how the one
+        # edit gets checked, which the chat loop already does in-tree. A chain
+        # needs two things to chain.
+        if _SEQUENTIAL_RE.search(text) and _edit_imperative_count(text) >= 2:
+            return _decide(
+                WorkflowKind.PIPELINE, "an explicitly sequential chain of edits",
+            )
+        if _is_multipart_edit(text):
+            return _decide(
+                WorkflowKind.CASCADE,
+                "a multi-part objective -- plan, fan out, verify, land",
+            )
+    if _SOLVE_ALLOW_RE.match(text) and not _is_multipart_edit(text):
+        if _is_conjoined_edit(text):
+            return None
+        return _decide(
+            WorkflowKind.CHAT,
+            "a simple edit imperative -- the chat tools handle it directly",
+        )
     return None
 
 
@@ -369,7 +553,7 @@ def select_workflow(
         app,
         provider_name,
         model,
-        config["provider_preferences"],
+        _lane_preferences(config, "router"),
     )
     if router is None:
         return _safe_fallback("routing model unavailable; handled as chat")
@@ -434,13 +618,65 @@ def select_workflow(
         return _safe_fallback("routing model failed; handled as chat")
 
 
-def _route_header(decision: RouteDecision, actual: WorkflowKind | None = None) -> str:
+# The workflows that build in a throwaway git worktree rather than editing the
+# user's tree. It is the first thing a user wants to know about a route: it
+# says whether anything of theirs is at stake while the run goes.
+_ISOLATED_WORKFLOWS = (
+    WorkflowKind.SOLVE,
+    WorkflowKind.PIPELINE,
+    WorkflowKind.FANOUT,
+    WorkflowKind.CASCADE,
+)
+
+
+def route_decision_line(
+    decision: RouteDecision,
+    *,
+    lane: str = "",
+    actual: "WorkflowKind | None" = None,
+    stop_hint: str = "",
+) -> str:
+    """The route as a fact about the run, said the one way it is said.
+
+    A decision that only ever appears above the finished result is a preamble;
+    the user needed it at the start, when it explains what is about to happen
+    to their tree and who is about to do it (Norman p.37). So it is posted live
+    AND heads the result -- which is only one wording if both come from here.
+    The screen had its own second implementation, and the two drifted.
+
+    ``lane`` lets a caller that knows better name where the work runs (a
+    cascade plans read-only before its worktrees exist); ``actual`` records a
+    route the run diverged from; ``stop_hint`` is the key that cancels, and is
+    offered only while there is still a run to cancel.
+    """
     route = decision.workflow.value
     if actual is not None and actual != decision.workflow:
         route = f"{route} -> {actual.value}"
-    model = f" via {decision.router_model}" if decision.router_model else ""
-    tier = f" ({decision.worker_tier} worker)" if decision.workflow == WorkflowKind.SOLVE else ""
-    return f"Auto route: {route}{tier}{model}\nReason: {decision.reason}"
+    parts = [f"route: {route}"]
+    isolated = decision.workflow in _ISOLATED_WORKFLOWS
+    # A cascade's plan picks each worker's model per task, so a single run-wide
+    # tier word would name a strength nothing in the run actually uses.
+    if isolated and decision.worker_tier and decision.workflow is not WorkflowKind.CASCADE:
+        parts.append(f"{decision.worker_tier} worker")
+    parts.append(lane or ("isolated worktree" if isolated else "this tree"))
+    if decision.router_model:
+        parts.append(f"routed by {decision.router_model}")
+    reason = " ".join((decision.reason or "").split())
+    if reason:
+        parts.append(reason)
+    if stop_hint:
+        parts.append(stop_hint)
+    return " · ".join(parts)
+
+
+def announced_actual(decision: RouteDecision) -> "WorkflowKind | None":
+    """Routes execute their named workflow through the shared service."""
+    return None
+
+
+def _route_header(decision: RouteDecision, actual: WorkflowKind | None = None) -> str:
+    """The result's own route row -- the same row, not a second wording."""
+    return route_decision_line(decision, actual=actual)
 
 
 def _format_solve(decision: RouteDecision, result) -> str:
@@ -459,9 +695,34 @@ def _format_solve(decision: RouteDecision, result) -> str:
         lines.append(result.diff_stat.strip())
     elif result.changed_files:
         lines.append("Files: " + ", ".join(result.changed_files[:8]))
-    if result.worktree_path:
-        lines.append(f"Review + apply: git -C {result.worktree_path} diff")
+    # Only a verified solve leaves a patch /apply can land; an unverified one
+    # leaves a worktree to read and nothing to commit.
+    appliable = bool(getattr(result, "patch", "")) and result.outcome is RunOutcome.SUCCEEDED
+    lines.extend(landing_lines(
+        result.worktree_path,
+        getattr(result, "apply_ref", "") or "",
+        apply_command() if appliable else "",
+    ))
     return "\n".join(lines)
+
+
+def no_change_note(result) -> str:
+    """The line a green run whose every unit was a no-op owes the user.
+
+    Without it the result is "SUCCEEDED" over an empty diff, which reads as a
+    silent failure rather than as the work already being done. The run's own
+    ``all_noop`` flag is what earns the line: an empty diff alone cannot tell
+    "nothing needed doing" apart from "step 2 undid step 1".
+
+    Public because every caller of run_pipeline/run_fanout owes it -- /fanout
+    and /pipeline build their own result text and would otherwise print an
+    unexplained empty success.
+    """
+    if getattr(result, "outcome", None) is not RunOutcome.SUCCEEDED:
+        return ""
+    if not getattr(result, "all_noop", False):
+        return ""
+    return "No changes were needed: every step verified green as it stood."
 
 
 def _format_pipeline(decision: RouteDecision, result, rerouted: bool = False) -> str:
@@ -484,14 +745,22 @@ def _format_pipeline(decision: RouteDecision, result, rerouted: bool = False) ->
             lines.append(f"    {step.error}")
     if result.diff_stat:
         lines.append(result.diff_stat.strip())
-    if result.worktree_path:
-        lines.append(f"Review + apply: git -C {result.worktree_path} diff")
+    note = no_change_note(result)
+    if note:
+        lines.append(note)
+    # A pipeline builds no re-appliable patch, so there is no land row to
+    # offer: the worktree is the artifact.
+    lines.extend(landing_lines(
+        result.worktree_path, getattr(result, "apply_ref", "") or "",
+    ))
     return "\n".join(lines)
 
 
-def _format_fanout(decision: RouteDecision, result) -> str:
+def _format_fanout(
+    decision: RouteDecision, result, actual: "WorkflowKind | None" = None
+) -> str:
     lines = [
-        _route_header(decision),
+        _route_header(decision, actual),
         f"Fanout {result.outcome.value.upper()}: "
         f"{sum(1 for sub in result.subs if sub.integrated)}/{len(result.subs)} subtasks merged",
     ]
@@ -507,8 +776,14 @@ def _format_fanout(decision: RouteDecision, result) -> str:
             lines.append(f"    {sub.error}")
     if result.diff_stat:
         lines.append(result.diff_stat.strip())
-    if result.worktree_path:
-        lines.append(f"Review + apply: git -C {result.worktree_path} diff")
+    note = no_change_note(result)
+    if note:
+        lines.append(note)
+    # As with a pipeline, the merged worktree is the artifact and there is no
+    # re-appliable patch to land from here.
+    lines.extend(landing_lines(
+        result.worktree_path, getattr(result, "apply_ref", "") or "",
+    ))
     return "\n".join(lines)
 
 
@@ -594,6 +869,29 @@ def execute_auto(
 ) -> AutoResult:
     """Run an automatic lane with one consistent orchestration hook envelope."""
     from ..hooks import HookContext, HookEvent
+
+    # Worktree-backed workflows branch from and diff against HEAD, so a repo
+    # with no commits fails deep inside git AFTER the planning turn has been
+    # paid for (night-flare burned 156k tokens, then died on "ambiguous
+    # argument 'HEAD'"). Check before any model call and answer with the fix.
+    if decision.workflow in _ISOLATED_WORKFLOWS:
+        from .worktree import unborn_head_reason
+
+        reason = unborn_head_reason()
+        if reason:
+            text = (
+                _route_header(decision)
+                + f"\n{decision.workflow.value.capitalize()} BLOCKED: {reason}"
+            )
+            if run_context is not None:
+                run_context.task_status(
+                    decision.workflow.value, prompt, TaskStatus.BLOCKED,
+                    error=reason,
+                )
+            return AutoResult(
+                decision, RunOutcome.BLOCKED, text, active_provider,
+                decision.input_tokens, decision.output_tokens, decision.cost,
+            )
 
     runner = getattr(app, "hook_runner", None)
     if runner is None:
@@ -707,6 +1005,68 @@ def execute_auto(
     return result
 
 
+def _chat_instead(
+    app,
+    prompt: str,
+    decision: RouteDecision,
+    blocked,
+    *,
+    mode: str,
+    active_provider: str,
+    on_progress: ProgressCallback,
+    route_tokens: "tuple[int, int, float]",
+) -> AutoResult:
+    """Hand a request back to the ordinary chat turn, saying why in one line.
+
+    The user is owed the reason before the answer: they watched a run start in a
+    worktree, and silence about why it stopped reads as the tool losing their
+    request. The reason is one line and free of jargon on purpose.
+    """
+    from ..prompts.default import get_mode_directive
+
+    route_in, route_out, route_cost = route_tokens
+    reason = blocked.error or f"{NOT_A_DECOMPOSITION}: the plan restated the request"
+    if on_progress:
+        on_progress("rerouting", reason)
+    header = "\n".join(
+        [
+            _route_header(decision, WorkflowKind.CHAT),
+            f"Not run as a fan-out -- {reason}. Answering in this tree instead.",
+        ]
+    )
+    planning_in = getattr(blocked, "input_tokens", 0) or 0
+    planning_out = getattr(blocked, "output_tokens", 0) or 0
+    planning_cost = sum(c for _, c in (getattr(blocked, "cost_by_provider", ()) or ()))
+    try:
+        answer = app.ask(
+            prompt,
+            provider=active_provider,
+            system=get_mode_directive(mode) if mode else None,
+            render=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - the fallback itself must not crash
+        return AutoResult(
+            decision,
+            RunOutcome.FAILED,
+            f"{header}\nChat FAILED on {active_provider}: {exc}",
+            active_provider,
+            route_in + planning_in,
+            route_out + planning_out,
+            route_cost + planning_cost,
+        )
+    usage = getattr(app.providers.get(active_provider), "last_usage", None) or Usage()
+    body = (answer or "").strip()
+    return AutoResult(
+        decision,
+        RunOutcome.SUCCEEDED if body else RunOutcome.FAILED,
+        f"{header}\n\n{body}" if body else f"{header}\nChat produced no response.",
+        active_provider,
+        route_in + planning_in + usage.prompt_total,
+        route_out + planning_out + usage.output,
+        route_cost + planning_cost + (usage.cost or 0.0),
+    )
+
+
 def _execute_auto_impl(
     app,
     prompt: str,
@@ -749,22 +1109,24 @@ def _execute_auto_impl(
             app,
             provider_name,
             config["recon_model"],
-            config["provider_preferences"],
+            _lane_preferences(config, "recon"),
         )
         verify_mode = mode == "test"
         disposable_provider = provider is not None
         if provider is None:
             # A direct-API active provider can still be constrained to read-only
-            # tools. A CLI proxy normally cannot -- its native tool set is not
-            # controlled by WorkspaceTools -- EXCEPT in test mode, where the
-            # _force_repo_write override below hands it a writable sandbox to
-            # actually run the project's checks, so it may serve as recon there.
+            # tools. A CLI proxy or an ACP agent normally cannot -- its native
+            # tool set is not controlled by WorkspaceTools -- EXCEPT in test
+            # mode, where it works in the throwaway worktree below (and the
+            # _force_repo_write override hands a CLI proxy a writable sandbox)
+            # to actually run the project's checks, so it may serve as recon there.
             candidate = app.providers.get(active_provider)
-            candidate_is_cli_proxy = candidate is not None and (
+            candidate_is_native_agent = candidate is not None and (
                 getattr(candidate, "_use_cli_proxy", False)
                 or getattr(candidate, "_use_oauth_cli", False)
+                or getattr(candidate, "_use_acp", False)
             )
-            if candidate is not None and (verify_mode or not candidate_is_cli_proxy):
+            if candidate is not None and (verify_mode or not candidate_is_native_agent):
                 provider = candidate
                 provider_name = active_provider
                 disposable_provider = False
@@ -858,7 +1220,8 @@ def _execute_auto_impl(
             usage = provider.last_usage or Usage()
             execution_cost = usage.cost or 0.0
             if run_context is not None:
-                run_context.add_cost(execution_cost)
+                # Non-zero only when the provider reported a cost of its own.
+                run_context.add_cost(execution_cost, REPORTED)
             outcome = RunOutcome.SUCCEEDED if response.strip() else RunOutcome.FAILED
             body = response.strip() or "Recon produced no response."
             text = _route_header(decision) + f"\nRecon {outcome.value.upper()} on {provider_name}\n\n{body}"
@@ -959,6 +1322,7 @@ def _execute_auto_impl(
             cost_bd,
             worktree_path=result.worktree_path,
             changed_files=tuple(getattr(result, "changed_files", ()) or ()),
+            patch=getattr(result, "patch", "") or "",
             diff_stat=getattr(result, "diff_stat", ""),
             iterations=getattr(result, "iterations", 0),
             verification_kind=getattr(result, "verification_kind", ""),
@@ -999,7 +1363,48 @@ def _execute_auto_impl(
             ),
         )
 
-    if decision.workflow == WorkflowKind.FANOUT:
+    if decision.workflow is WorkflowKind.CASCADE:
+        from .service import run_objective, land_result
+        from .events import transcript_lines
+        from .roles import ORCHESTRATOR
+
+        def event_sink(event):
+            _checkpoint()
+            if on_progress:
+                on_progress("cascade", getattr(event, "action", "") or
+                            getattr(event, "phase", "") or type(event).__name__)
+
+        result, reply, planning, roles = run_objective(
+            app, prompt, context=context, on_event=event_sink,
+            on_tool_event=on_tool_event, cancel_token=token, run_context=run_context,
+        )
+        provider_name = roles[ORCHESTRATOR].provider
+        if result is None:
+            return AutoResult(decision, RunOutcome.SUCCEEDED, reply, provider_name,
+                              route_in + planning.input_tokens,
+                              route_out + planning.output_tokens, route_cost + planning.cost)
+        text = "\n".join([_route_header(decision), *transcript_lines(list(result.events))])
+        if result.error and result.error not in text:
+            text += f"\n{result.error}"
+        if result.outcome in (RunOutcome.SUCCEEDED, RunOutcome.PARTIAL):
+            landed, note = land_result(result, os.getcwd())
+            if landed:
+                text = "\n".join(line for line in text.splitlines()
+                                 if not line.strip().startswith("land: "))
+            if note:
+                text += "\n" + note
+        spend = result.spend
+        return AutoResult(
+            decision, result.outcome, text, provider_name,
+            route_in + planning.input_tokens + (spend.input_tokens if spend else 0),
+            route_out + planning.output_tokens + (spend.output_tokens if spend else 0),
+            route_cost + planning.cost + (spend.cost if spend else 0),
+            worktree_path=result.worktree_path, changed_files=result.changed_files,
+            diff_stat=result.diff_stat, iterations=result.rounds,
+            models_used=tuple(m for task in result.outcomes for m in task.models_used),
+        )
+
+    if decision.workflow is WorkflowKind.FANOUT:
         result = run_fanout(
             app,
             prompt,
@@ -1008,7 +1413,25 @@ def _execute_auto_impl(
             cancel_token=token,
             run_context=run_context,
             context=context,
+            require_decomposition=True,
         )
+        # A plan that decomposed nothing is not a smaller fan-out, so a pipeline
+        # would repeat the same mistake in one worktree instead of four. The one
+        # lane that can make progress on a request nobody has turned into work
+        # yet is the ordinary in-tree chat turn.
+        if result.outcome == RunOutcome.BLOCKED and result.error.startswith(
+            NOT_A_DECOMPOSITION
+        ):
+            return _chat_instead(
+                app,
+                prompt,
+                decision,
+                result,
+                mode=mode,
+                active_provider=active_provider,
+                on_progress=on_progress,
+                route_tokens=(route_in, route_out, route_cost),
+            )
         # Unsafe/ambiguous parallel plans fail closed in fanout. Sequential work is
         # the safe automatic fallback and preserves progress toward the objective.
         if result.outcome == RunOutcome.BLOCKED and result.error.startswith("invalid parallel plan"):

@@ -1,6 +1,6 @@
 """Block-aware markdown: tables, blockquotes, link URLs (reviewer-flagged)."""
 
-from cascade.widgets.message import render_content, _split_table_row
+from cascade.widgets.message import QUOTE_BAR, render_content, _split_table_row
 
 
 class TestTables:
@@ -37,8 +37,10 @@ class TestTables:
 
 class TestBlockquote:
     def test_blockquote_gets_bar(self):
+        # The bar is deliberately NOT the transcript spine's glyph: see
+        # tests/test_markdown_structure.py for why the two must differ in form.
         out = render_content("> a quoted note").plain
-        assert "│" in out
+        assert QUOTE_BAR in out
         assert "a quoted note" in out
 
 

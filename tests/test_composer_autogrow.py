@@ -17,6 +17,7 @@ import cascade
 from cascade.app import CascadeTUI
 from cascade.history import HistoryDB
 from cascade.widgets.input_frame import InputFrame, ChatTextArea, FramedInput
+from cascade.theme import theme_variables
 
 _TCSS = str(Path(cascade.__file__).parent / "cascade.tcss")
 
@@ -27,6 +28,9 @@ class _Harness(App):
     def __init__(self) -> None:
         super().__init__()
         self.submitted: list[str] = []
+
+    def get_css_variables(self):
+        return {**super().get_css_variables(), **theme_variables()}
 
     def compose(self) -> ComposeResult:
         yield InputFrame(active_provider="claude", mode="plan")
@@ -156,7 +160,7 @@ async def test_rewraps_and_regrows_on_terminal_resize():
         narrow = ta.size.height
 
         assert narrow > wide
-        assert narrow == ta.wrapped_document.height
+        assert narrow == min(ChatTextArea.MAX_ROWS, ta.wrapped_document.height)
 
 
 @pytest.mark.asyncio

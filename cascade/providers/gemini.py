@@ -2,7 +2,8 @@
 
 Supports two auth paths:
 - Gemini API key (direct HTTP requests)
-- Gemini CLI OAuth token (``ya29.*``), proxied through ``gemini -p``
+- Google subscription through the official Antigravity ACP server
+- Legacy Gemini CLI OAuth (enterprise installations) through ``gemini -p``
 """
 
 from typing import Optional, Iterator, TYPE_CHECKING
@@ -12,6 +13,7 @@ import shutil
 import httpx
 from .base import BaseProvider, ProviderConfig, Message, ToolEvent, ToolEventCallback
 from ._cli_proxy import CLIProxyConfig, GeminiEventHandler, stream_cli_proxy
+from ._image_parts import parts_for_gemini
 from ._openai_tools import (
     _CHARS_PER_TOKEN,
     _CONTEXT_BUDGET_FRACTION,
@@ -126,9 +128,12 @@ class GeminiProvider(BaseProvider):
         super().__init__(config)
         self.base_url = config.base_url or "https://generativelanguage.googleapis.com/v1beta/models"
         self.client = httpx.Client(timeout=60.0)
-        # OAuth tokens (from Gemini CLI) start with "ya29." and use Bearer auth
-        # API keys use ?key= query param
-        self._use_bearer = config.api_key.startswith("ya29.")
+        # OAuth tokens (from Gemini CLI) start with "ya29." and use Bearer auth;
+        # API keys use the x-goog-api-key header (never ?key=, see _auth_params)
+        self._use_acp = config.auth_mode == "antigravity-acp"
+        self.last_portable_context = ""
+        self.last_acp_models = list(config.acp_models or [])
+        self._use_bearer = config.api_key.startswith("ya29.") and not self._use_acp
         self._use_oauth_cli = self._use_bearer
         self._gemini_bin = shutil.which("gemini")
         self._use_cli_proxy = self._use_oauth_cli and bool(self._gemini_bin)
@@ -183,17 +188,25 @@ class GeminiProvider(BaseProvider):
 
     def get_fallback_model(self) -> Optional[str]:
         """Fall back from Gemini Pro to Flash on rate limits."""
+        if self._use_acp:
+            return None
         if "pro" in self.config.model:
             return self.config.model.replace("pro", "flash")
         return None
 
     def _auth_params(self) -> tuple[dict, dict]:
-        """Return (headers, params) for authentication."""
+        """Return (headers, params) for authentication.
+
+        The key always rides in a header. Google also accepts ``?key=``, but a
+        URL is part of every httpx error string, which Cascade shows on screen
+        and keeps in the transcript, the history db and the run ledger.
+        """
         headers = {"Content-Type": "application/json"}
         if self._use_bearer:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
-            return headers, {}
-        return headers, {"key": self.config.api_key}
+        else:
+            headers["x-goog-api-key"] = self.config.api_key
+        return headers, {}
 
     def _messages_to_contents(
         self, messages: list[Message], system: Optional[str] = None,
@@ -204,8 +217,13 @@ class GeminiProvider(BaseProvider):
             contents.append({"role": "user", "parts": [{"text": system}]})
             contents.append({"role": "model", "parts": [{"text": "Understood."}]})
         for msg in messages:
+            wire = msg.get("wire_turn") or {}
+            if wire.get("format") == "gemini" and wire.get("model") == self.config.model:
+                from copy import deepcopy
+                contents.extend(deepcopy(wire["messages"]))
+                continue
             gemini_role = "model" if msg["role"] == "assistant" else "user"
-            contents.append({"role": gemini_role, "parts": [{"text": msg["content"]}]})
+            contents.append({"role": gemini_role, "parts": parts_for_gemini(msg)})
         return contents
 
     def _stream_via_cli(
@@ -283,6 +301,9 @@ class GeminiProvider(BaseProvider):
         self._last_usage = None
         self._last_round_usage = None
         self.reset_activity_state()
+        if self._use_acp:
+            yield from self._stream_acp(messages, system)
+            return
         if self._use_cli_proxy:
             yield from self._filter_activity(self._stream_via_cli(messages, system))
             return
@@ -337,6 +358,55 @@ class GeminiProvider(BaseProvider):
         except httpx.RequestError as exc:
             raise RuntimeError(str(exc)) from exc
 
+    def _stream_acp(self, messages, system):
+        # The tool-enabled path runs directly on the caller thread. Plain stream
+        # callers need an iterator, so bridge only that path with a bounded queue.
+        import queue
+        import threading
+        from ..swarm.lifecycle import CancellationToken
+        from ._antigravity_acp import AntigravityTurn
+        output = queue.Queue(maxsize=128)
+        stopped = threading.Event()
+        token = self.cancellation_token() or CancellationToken()
+        cwd = self.get_working_directory()
+        def emit(item):
+            while not stopped.is_set():
+                try:
+                    output.put(item, timeout=.1)
+                    return
+                except queue.Full:
+                    pass
+        def worker():
+            try:
+                with self.cancellation_scope(token), self.working_directory(cwd):
+                    AntigravityTurn(self, messages, {}, system, 1,
+                        lambda e: emit(('text', e.text)) if e.kind == 'text_delta' else None).run()
+            except BaseException as exc:
+                emit(('error', exc))
+            finally:
+                emit(('done', None))
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        finished = False
+        try:
+            while True:
+                self.raise_if_cancelled()
+                try:
+                    kind, value = output.get(timeout=.1)
+                except queue.Empty:
+                    continue
+                if kind == 'done':
+                    finished = True
+                    return
+                if kind == 'error':
+                    raise value
+                yield value
+        finally:
+            stopped.set()
+            if not finished:
+                token.cancel()
+            thread.join(timeout=5)
+
     def ask_with_tools(
         self,
         messages: list[Message],
@@ -346,11 +416,16 @@ class GeminiProvider(BaseProvider):
         on_tool_event: ToolEventCallback = None,
         on_pending_message=None,  # accepted for parity; dispatch-on-completion.
     ) -> tuple[str, list[dict]]:
-        """Gemini-native tool calling using function_declarations."""
+        """Gemini-native tool calling or Antigravity's ACP agent with MCP tools."""
+        if self._use_acp:
+            from ._antigravity_acp import AntigravityTurn
+            self.reset_activity_state()
+            return AntigravityTurn(self, messages, tools, system, max_rounds, on_tool_event).run()
         if self._use_cli_proxy:
             return self.ask(messages, system), []
         self._last_usage = None
         self._last_round_usage = None
+        self._last_rounds = None
 
         from ..tools.executor import ConcurrentToolExecutor
         from ..tools.permissions import (
@@ -367,6 +442,7 @@ class GeminiProvider(BaseProvider):
                 provider="gemini",
                 model=self.config.model,
             ),
+            on_tool_event=on_tool_event,
         )
 
         # Build Gemini function declarations
@@ -380,6 +456,8 @@ class GeminiProvider(BaseProvider):
             function_declarations.append(decl)
 
         contents = self._messages_to_contents(messages, system)
+        turn_start = len(contents)
+        self.record_wire_turn([])
 
         tool_log = []
         headers, params = self._auth_params()
@@ -399,6 +477,7 @@ class GeminiProvider(BaseProvider):
 
         text_parts = []
         for round_num in range(max_rounds):
+            self._last_rounds = round_num + 1
             self.raise_if_cancelled()
             _before = contents
             contents = _compact_gemini_tool_results(
@@ -457,6 +536,7 @@ class GeminiProvider(BaseProvider):
                     function_calls.append(part["functionCall"])
 
             if not function_calls:
+                self.record_wire_turn(contents[turn_start:] + [{"role": "model", "parts": parts}], "gemini")
                 return "".join(text_parts), tool_log
 
             # Append the model response

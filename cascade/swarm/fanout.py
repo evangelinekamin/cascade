@@ -29,6 +29,9 @@ from threading import Lock
 from typing import Callable, List, Optional
 
 from .lifecycle import CancellationToken, RunCancelled, RunContext, TaskStatus
+from .planner import degenerate_plan_reason
+from ..context.pricing import ESTIMATED, REPORTED, UNKNOWN, priced_cost
+from ..models import is_subscription_lane
 from ..providers.usage import Usage
 from .outcome import RunOutcome
 from .solve import (
@@ -115,6 +118,10 @@ class FanoutResult:
     # provider. (provider, input_tokens, output_tokens) and (provider, cost).
     tokens_by_provider: tuple[tuple[str, int, int], ...] = ()
     cost_by_provider: tuple[tuple[str, float], ...] = ()
+    # Every required subtask verified green without touching anything. The empty
+    # diff alone cannot say that, and an optional subtask that genuinely failed
+    # must not be papered over by it.
+    all_noop: bool = False
     error: str = ""
 
 
@@ -171,10 +178,37 @@ def _paths_overlap(left: str, right: str) -> bool:
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
 
-def _validate_subtasks(tasks: List[FanoutTask]) -> "tuple[List[FanoutTask], str]":
-    """Validate director output before creating worktrees or starting workers."""
+# A blocked-plan reason carrying this prefix means the plan was never a plan.
+# It is distinct from "invalid parallel plan" (which reroutes to a sequential
+# pipeline) because the answer here is the opposite: stop spawning worktrees and
+# hand the request back to the ordinary in-tree lane.
+NOT_A_DECOMPOSITION = "not a decomposition"
+
+
+def _validate_subtasks(
+    tasks: List[FanoutTask],
+    objective: str = "",
+    *,
+    require_decomposition: bool = False,
+) -> "tuple[List[FanoutTask], str]":
+    """Validate director output before creating worktrees or starting workers.
+
+    With an *objective* the guard also asks whether the director decomposed
+    anything at all: a "subtask" that merely restates the user's message is the
+    request itself, and running it in a worktree is how a conversational ask
+    ("figure out what we need to do next... lmk") became a failing 0/1 fan-out.
+    """
     if not tasks:
         return [], "director produced no subtasks"
+
+    if objective:
+        degenerate = degenerate_plan_reason(
+            objective,
+            [task.prompt for task in tasks],
+            require_split=require_decomposition,
+        )
+        if degenerate:
+            return [], f"{NOT_A_DECOMPOSITION}: {degenerate}"
 
     normalized: List[FanoutTask] = []
     seen_ids: set[str] = set()
@@ -227,9 +261,10 @@ def plan_subtasks(
     director_model: str,
     on_progress: ProgressCallback = None,
     on_tokens: TokensCallback = None,
-    on_cost: Optional[Callable[[float], None]] = None,
+    on_cost: Optional[Callable[..., None]] = None,
     cancel_token: Optional[CancellationToken] = None,
     context: str = "",
+    director_name: str = "",
 ) -> List[FanoutTask]:
     """Ask the *director* (a frontier model) to split the objective into subtasks.
 
@@ -270,8 +305,20 @@ def plan_subtasks(
         if on_tokens is not None and isinstance(usage, Usage):
             on_tokens(usage.prompt_total, usage.output)
         cost = getattr(director, "last_cost", None)
-        if on_cost is not None and isinstance(cost, (int, float)) and cost:
-            on_cost(float(cost))
+        source = REPORTED
+        if not isinstance(cost, (int, float)):
+            # The director is usually the frontier/escalation model (e.g. Opus),
+            # which reports no per-request cost -- price its planning turn from
+            # the rate table so it is not billed at $0. A real cost still wins.
+            cost, source = (
+                priced_cost(
+                    director_name, director_model, usage,
+                    subscription=is_subscription_lane(director),
+                )
+                if isinstance(usage, Usage) else (None, UNKNOWN)
+            )
+        if on_cost is not None and cost:
+            on_cost(float(cost), source)
     except RunCancelled:
         raise
     except Exception:
@@ -293,7 +340,10 @@ def _clone_provider(provider):
     if provider is None:
         return None
     try:
-        clone = type(provider)(replace(provider.config))
+        # From the configured baseline, not the live config: live carries
+        # meta-derived window/cliff for whatever model chat happens to run.
+        baseline = getattr(provider, "configured_baseline", None) or provider.config
+        clone = type(provider)(replace(baseline))
     except Exception:
         clone = deepcopy(provider)
         if clone is provider:
@@ -319,6 +369,8 @@ def run_fanout(
     cancel_token: Optional[CancellationToken] = None,
     run_context: Optional[RunContext] = None,
     context: str = "",
+    max_transport_failures: int = 2,
+    require_decomposition: bool = False,
 ) -> FanoutResult:
     """Decompose *objective* into independent subtasks, build each verified in its
     own worktree, merge the passing diffs, and re-verify the whole.
@@ -344,8 +396,20 @@ def run_fanout(
     frontier_model = app.config.get_model_for(provider_name, fast=False)
     bulk_model = app.config.get_bulk_model(provider_name) if escalate else frontier_model
     escalation_provider, escalation_name, escalation_model = _resolve_escalation(
-        app, app.config.get_escalation_target(provider_name)
+        app, app.config.get_escalation_lane(provider_name)
     )
+    if escalation_provider is not None and (escalation_name, escalation_model) == (
+        provider_name, bulk_model,
+    ):
+        # The configured lane is the model the workers already run: escalating
+        # would re-run what just failed. Say so rather than pretending to lift.
+        if on_progress:
+            on_progress(
+                "escalation",
+                f"not escalating: the escalation lane is {escalation_name}/"
+                f"{escalation_model}, the same lane the workers run",
+            )
+        escalation_provider, escalation_name, escalation_model = None, "", None
     # Frontier directs bulk: decompose on the stronger escalation model (e.g. Opus)
     # when one is configured, else the primary provider's own frontier model.
     if escalation_provider is not None:
@@ -362,20 +426,25 @@ def run_fanout(
     cost_by_provider: dict[str, float] = {}
     token_lock = Lock()
 
-    def _accumulate_tokens(input_tokens: int, output_tokens: int) -> None:
+    def _accumulate_tokens(
+        input_tokens: int, output_tokens: int,
+        cache_read: int = 0, cache_write: int = 0,
+    ) -> None:
         with token_lock:
             token_totals[0] += input_tokens
             token_totals[1] += output_tokens
         if run_context is not None:
-            run_context.add_tokens(input_tokens, output_tokens)
+            run_context.add_tokens(
+                input_tokens, output_tokens, cache_read, cache_write,
+            )
         if on_tokens is not None:
             on_tokens(input_tokens, output_tokens)
 
-    def _accumulate_cost(cost: float) -> None:
+    def _accumulate_cost(cost: float, source: str = ESTIMATED) -> None:
         with token_lock:
             cost_total[0] += cost
         if run_context is not None:
-            run_context.add_cost(cost)
+            run_context.add_cost(cost, source)
 
     def _credit_tokens(label: str, input_tokens: int, output_tokens: int) -> None:
         with token_lock:
@@ -408,9 +477,9 @@ def run_fanout(
         _credit_tokens(director_name, input_tokens, output_tokens)
         _accumulate_tokens(input_tokens, output_tokens)
 
-    def _plan_cost(cost: float) -> None:
+    def _plan_cost(cost: float, source: str = ESTIMATED) -> None:
         _credit_cost(director_name, cost)
-        _accumulate_cost(cost)
+        _accumulate_cost(cost, source)
 
     plan_kwargs = {
         "on_progress": on_progress,
@@ -423,10 +492,14 @@ def run_fanout(
         plan_kwargs["on_cost"] = _plan_cost
     if "context" in plan_params:
         plan_kwargs["context"] = context
+    if "director_name" in plan_params:
+        plan_kwargs["director_name"] = director_name
     tasks = plan_subtasks(
         app, objective, director, director_model, **plan_kwargs,
     )
-    tasks, plan_error = _validate_subtasks(tasks)
+    tasks, plan_error = _validate_subtasks(
+        tasks, objective, require_decomposition=require_decomposition,
+    )
     if plan_error:
         return FanoutResult(
             objective=objective,
@@ -439,7 +512,11 @@ def run_fanout(
             output_tokens=token_totals[1],
             tokens_by_provider=_token_breakdown(),
             cost_by_provider=tuple(cost_by_provider.items()),
-            error=f"invalid parallel plan: {plan_error}",
+            error=(
+                plan_error
+                if plan_error.startswith(NOT_A_DECOMPOSITION)
+                else f"invalid parallel plan: {plan_error}"
+            ),
         )
     if run_context is not None:
         for task in tasks:
@@ -450,7 +527,23 @@ def run_fanout(
             )
     test_cmd = _test_command(app)
     verification_kind = classify_verification(test_cmd)
-    manager = WorktreeManager()
+    # Built here rather than left to raise: a setup failure means the run never
+    # started, and an exception escaping the lane reaches the screen as a raw
+    # `Error: <repr>`. The manager's own message already names the consequence
+    # and the next step, so it is carried through as the blocked reason.
+    try:
+        manager = WorktreeManager()
+    except Exception as exc:
+        return FanoutResult(
+            objective=objective,
+            provider=provider_name,
+            worktree_path="",
+            subs=(),
+            passed=False,
+            outcome=RunOutcome.BLOCKED,
+            verification_kind=verification_kind,
+            error=str(exc),
+        )
     integration = None
     subs: List[FanoutSub] = []
 
@@ -531,6 +624,7 @@ def run_fanout(
                     bulk_model=bulk_model,
                     frontier_model=frontier_model,
                     max_iterations=max_iterations,
+                    max_transport_failures=max_transport_failures,
                     escalate=escalate,
                     escalate_after=escalate_after,
                     escalation_provider=_clone_provider(escalation_provider),
@@ -558,11 +652,12 @@ def run_fanout(
                     verification_kind,
                     allow_weak=allow_weak_verification,
                 )
-                passed = verified and bool(changed_files) and not violations
-                if result.passed and not changed_files:
-                    no_change = (
-                        "verification passed, but the required subtask produced no changes"
-                    )
+                # A verified subtask that changed nothing is a no-op, not a
+                # failure -- the work it names was already done. It still counts
+                # as complete, and says so.
+                passed = verified and not violations
+                if verified and not changed_files and not violations:
+                    no_change = "no changes needed"
                     error = f"{error}; {no_change}" if error else no_change
                 elif violations:
                     violation = (
@@ -619,7 +714,10 @@ def run_fanout(
             if token is not None:
                 token.checkpoint()
             integrated = False
-            if sub_passed:
+            if sub_passed and not changed_files:
+                # Nothing to merge: a no-op subtask is complete on arrival.
+                integrated = True
+            elif sub_passed:
                 integrated = manager.apply_patch(integration.path, manager.diff_patch(path))
                 if on_progress:
                     on_progress(
@@ -652,7 +750,9 @@ def run_fanout(
                     required=task.required,
                     changed_files=changed_files,
                     ownership_violations=violations,
-                    error=error if not integrated else "",
+                    # An integrated subtask has no error left to report -- except
+                    # the no-op note, the only thing that explains an empty diff.
+                    error=error if (not integrated or not changed_files) else "",
                 )
             )
 
@@ -672,11 +772,21 @@ def run_fanout(
         required_complete = all(
             not sub.required or (sub.passed and sub.integrated) for sub in subs
         )
+        # A run whose required subtasks were all no-ops legitimately leaves an
+        # empty integration diff; only a run that DID produce work owes one.
+        # Required-only, because an optional subtask that failed with no changes
+        # must not earn the run a "nothing was needed" line.
+        all_noop = (
+            merged_any
+            and not any(sub.changed_files for sub in subs)
+            and all(sub.passed and sub.integrated for sub in subs if sub.required)
+            and all(sub.passed for sub in subs)
+        )
         passed = (
             returncode == 0
             and required_complete
             and merged_any
-            and bool(snapshot.changed_files)
+            and (bool(snapshot.changed_files) or all_noop)
         )
         if passed:
             outcome = RunOutcome.SUCCEEDED
@@ -687,7 +797,7 @@ def run_fanout(
         errors = []
         if returncode != 0:
             errors.append("integrated verification failed")
-        if not snapshot.changed_files:
+        if not snapshot.changed_files and not all_noop:
             errors.append("fanout produced no repository changes")
         incomplete = [
             sub.id for sub in subs if sub.required and not (sub.passed and sub.integrated)
@@ -713,6 +823,7 @@ def run_fanout(
             cost=cost_total[0],
             tokens_by_provider=_token_breakdown(),
             cost_by_provider=tuple(cost_by_provider.items()),
+            all_noop=all_noop,
             error="; ".join(errors),
         )
     except RunCancelled as exc:

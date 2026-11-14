@@ -104,11 +104,9 @@ def test_ask_with_tools_delegates_to_shared_openai_loop(monkeypatch):
 
 def test_local_and_glm_have_distinct_themes():
     """Both names render with their own accent, not the neutral fallback."""
-    from cascade.theme import get_provider_theme, _NEUTRAL
+    from cascade.theme import PALETTE, get_provider_tint
 
-    local = get_provider_theme("local")
-    glm = get_provider_theme("glm")
-    assert local is not _NEUTRAL and glm is not _NEUTRAL
-    assert local.abbreviation == "loc"
-    assert glm.abbreviation == "glm"
-    assert local.accent != glm.accent
+    local = get_provider_tint("local")
+    glm = get_provider_tint("glm")
+    assert local != PALETTE.ghost and glm != PALETTE.ghost
+    assert local != glm

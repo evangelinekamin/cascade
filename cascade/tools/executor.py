@@ -12,14 +12,22 @@ serialisation barrier. Results are always returned in request order.
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Optional
+from contextvars import ContextVar
+from typing import Any, Callable, Optional
 
-from .schema import ToolDef
+from .schema import ToolDef, ToolError
 from .permissions import PermissionContext
 from ..hooks import HookEvent, HookContext, HookRunner
 
 
 _DEFAULT_MAX_WORKERS = 8
+
+# The event stream of the tool loop whose call is running, for a tool that
+# runs an agent of its own (assign) and reports that agent's progress on it.
+# Set only while a handler runs, so it never outlives the call.
+current_tool_events: ContextVar[Optional[Callable[[Any], None]]] = ContextVar(
+    "current_tool_events", default=None,
+)
 
 
 class ToolExecutor:
@@ -36,9 +44,11 @@ class ToolExecutor:
         hook_runner: Optional[HookRunner] = None,
         permissions=None,
         permission_context: Optional[PermissionContext] = None,
+        on_tool_event: Optional[Callable[[Any], None]] = None,
     ):
         self._tools = dict(tools)
         self._hook_runner = hook_runner
+        self._on_tool_event = on_tool_event
         # PermissionEngine (tools/permissions.py). Evaluated BEFORE hooks:
         # deny/sacred verdicts must not be bypassable by hook transforms.
         self._permissions = permissions
@@ -100,12 +110,19 @@ class ToolExecutor:
 
                 raise PermissionAbort(verdict.reason)
             if verdict.decision != "allow":
+                # Tell the model what IS permitted, not just that it was
+                # refused -- otherwise it retries variants of the same blocked
+                # shape until the denial limit aborts the turn.
+                from .permissions import remedy_for_rule
+
+                message = f"Tool '{tool_name}' not permitted: {verdict.reason}"
+                remedy = remedy_for_rule(verdict.rule)
+                if remedy:
+                    message = f"{message}. {remedy}"
                 return self._apply_result_hook(
                     tool_name,
                     arguments,
-                    json.dumps({
-                        "error": f"Tool '{tool_name}' not permitted: {verdict.reason}",
-                    }),
+                    json.dumps({"error": message}),
                 )
 
         # Fire tool_call hook (can block or transform arguments)
@@ -179,13 +196,18 @@ class ToolExecutor:
                 json.dumps({"error": validation_error}),
             )
 
+        events = current_tool_events.set(self._on_tool_event)
         try:
             result = tool.handler(**arguments)
             result_str = json.dumps({"result": result})
+        except ToolError as e:
+            result_str = json.dumps({"error": str(e)})
         except TypeError as e:
             result_str = json.dumps({"error": f"Invalid arguments for {tool_name}: {e}"})
         except Exception as e:
             result_str = json.dumps({"error": f"Tool {tool_name} failed: {e}"})
+        finally:
+            current_tool_events.reset(events)
         return self._apply_result_hook(tool_name, arguments, result_str)
 
     def _apply_result_hook(
@@ -340,12 +362,14 @@ class ConcurrentToolExecutor(ToolExecutor):
         max_workers: Optional[int] = None,
         permissions=None,
         permission_context: Optional[PermissionContext] = None,
+        on_tool_event: Optional[Callable[[Any], None]] = None,
     ):
         super().__init__(
             tools,
             hook_runner,
             permissions=permissions,
             permission_context=permission_context,
+            on_tool_event=on_tool_event,
         )
         self._max_workers = (
             max(1, int(max_workers))
@@ -364,6 +388,7 @@ class ConcurrentToolExecutor(ToolExecutor):
         """
         results: list[str] = []
         segment: list[Call] = []
+        failed_files: set[str] = set()
 
         for tool_name, arguments in calls:
             if self._is_concurrency_safe(tool_name):
@@ -373,10 +398,38 @@ class ConcurrentToolExecutor(ToolExecutor):
             # this one exclusively before any later call is considered.
             results.extend(self._run_parallel(segment))
             segment = []
-            results.append(self.execute(tool_name, arguments))
+            results.append(self._execute_unless_stale(tool_name, arguments, failed_files))
 
         results.extend(self._run_parallel(segment))
         return results
+
+    def _execute_unless_stale(
+        self, tool_name: str, arguments: dict[str, Any], failed_files: set[str],
+    ) -> str:
+        """Run one mutating call, unless an earlier call in the batch failed on its file.
+
+        The model wrote every call in a response against the file as it was
+        before the response ran. Once a change to a file fails, that picture
+        is wrong, and later edits to the same file land in the wrong place or
+        compound the break (2026-10-27: a helper's first edits to one file
+        failed, and 36 more ran on it in the same response). Skipping them
+        costs one round; the model re-reads the file and redoes what still
+        applies.
+        """
+        tool = self._tools.get(tool_name)
+        files = _file_paths(arguments) if tool is not None and not tool.is_read_only else ()
+        stale = next((path for path in files if path in failed_files), None)
+        if stale is not None:
+            shown = os.path.relpath(stale)
+            return json.dumps({"error": (
+                f"Skipped: an earlier call in this response failed on {shown}, so this "
+                f"one was written against an out-of-date picture of it. Read {shown} "
+                "again, then redo the changes that still apply."
+            )})
+        result = self.execute(tool_name, arguments)
+        if files and "error" in json.loads(result):
+            failed_files.update(files)
+        return result
 
     def _is_concurrency_safe(self, tool_name: str) -> bool:
         tool = self._tools.get(tool_name)
@@ -441,13 +494,24 @@ _PATH_ARGUMENTS = frozenset({
 })
 
 
-def _resource_paths(arguments: dict[str, Any]) -> tuple[str, ...]:
+# The subset of _PATH_ARGUMENTS that names one file a call changes, rather
+# than a directory it runs in.
+_FILE_ARGUMENTS = frozenset({"path", "file", "file_path"})
+
+
+def _resource_paths(
+    arguments: dict[str, Any], keys: frozenset = _PATH_ARGUMENTS,
+) -> tuple[str, ...]:
     paths = []
     for key, value in arguments.items():
-        if key not in _PATH_ARGUMENTS or not isinstance(value, str) or not value:
+        if key not in keys or not isinstance(value, str) or not value:
             continue
         paths.append(os.path.abspath(os.path.normpath(os.path.expanduser(value))))
     return tuple(paths)
+
+
+def _file_paths(arguments: dict[str, Any]) -> tuple[str, ...]:
+    return _resource_paths(arguments, _FILE_ARGUMENTS)
 
 
 def _paths_overlap(left: str, right: str) -> bool:

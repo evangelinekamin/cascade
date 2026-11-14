@@ -9,13 +9,13 @@ file tools rooted at the worktree.
 
 from __future__ import annotations
 
+import subprocess
 from contextlib import nullcontext
-from fnmatch import fnmatch
 from pathlib import Path
-from pathlib import PurePosixPath
 from typing import Optional
 
-from ..tools.schema import ToolDef, callable_to_tool_def
+from ..tools.schema import ToolDef, ToolError, callable_to_tool_def
+from ..tools.textedit import _post_edit_check, _replace_in_text, search_literal
 from .lifecycle import CancellationToken, RunCancelled, run_cancellable_shell
 
 
@@ -32,65 +32,6 @@ def _truncate_tail(text: str, cap: int = _OUTPUT_CAP) -> str:
     return f"{_TRUNCATION_MARKER}\n{text[-cap:]}"
 
 
-def _post_edit_check(path: Path) -> str:
-    """Fast, dependency-free validity check for a just-written file.
-
-    Returns "" when the file looks valid, else a one-line finding. Today this is a
-    Python syntax parse only (milliseconds, in-process, no subprocess) -- the cheap
-    first tier of "verify before moving on" that catches a broken edit immediately
-    instead of letting it surface at the far more expensive full-suite gate. Other
-    languages pass through silently.
-    """
-    if path.suffix != ".py":
-        return ""
-    try:
-        import ast
-
-        ast.parse(path.read_text(), filename=str(path))
-        return ""
-    except SyntaxError as exc:
-        where = f" (line {exc.lineno})" if exc.lineno else ""
-        return f"{exc.msg}{where}"
-    except Exception:
-        return ""
-
-
-def _replace_in_text(content: str, old: str, new: str) -> "tuple[Optional[str], str]":
-    """Replace *old* with *new* in *content* via a ladder of match strategies.
-
-    Returns ``(new_content, note)``; ``new_content`` is None when *old* cannot be
-    located uniquely. Cheap models rarely reproduce whitespace/indentation exactly,
-    so an exact-match-only edit tool wastes /solve iterations -- this first tries an
-    exact unique match, then falls back to a per-line whitespace-tolerant match.
-    """
-    if not old:
-        return None, "old_string is empty"
-
-    exact = content.count(old)
-    if exact == 1:
-        return content.replace(old, new, 1), "replaced (exact match)"
-    if exact > 1:
-        return None, f"old_string matches {exact} places -- add surrounding context to disambiguate"
-
-    # Whitespace-tolerant: compare lines with leading/trailing whitespace stripped,
-    # so the model need not reproduce indentation exactly.
-    target = [ln.strip() for ln in old.split("\n")]
-    lines = content.split("\n")
-    stripped = [ln.strip() for ln in lines]
-    span = len(target)
-    hits = [
-        i for i in range(len(stripped) - span + 1)
-        if stripped[i:i + span] == target
-    ]
-    if len(hits) == 1:
-        i = hits[0]
-        merged = lines[:i] + new.split("\n") + lines[i + span:]
-        return "\n".join(merged), "replaced (whitespace-tolerant match)"
-    if len(hits) > 1:
-        return None, f"old_string matches {len(hits)} places (whitespace-tolerant) -- add more context"
-    return None, "old_string not found in the file"
-
-
 class WorkspaceTools:
     """Restricted file tools rooted at a single worktree path."""
 
@@ -99,10 +40,19 @@ class WorkspaceTools:
         root: str,
         command_timeout: float = 120.0,
         cancel_token: Optional[CancellationToken] = None,
+        source_root: str = "",
     ):
         self._root = Path(root).resolve()
         self._command_timeout = command_timeout
         self._cancel_token = cancel_token
+        # The project the worktree was cut from, readable but never writable.
+        # A worktree only carries what git tracks, so a repository's ignored
+        # inputs -- captured data, fixtures, credential files, anything large
+        # enough to be kept out of version control -- are missing from it. A
+        # task that needs to read those was being told the files did not exist,
+        # which is false: they are right there in the project it is working on.
+        # Writes stay confined, because that is what the isolation is for.
+        self._source_root = Path(source_root).resolve() if source_root else None
 
     def _checkpoint(self) -> None:
         if self._cancel_token is not None:
@@ -176,20 +126,41 @@ class WorkspaceTools:
         )
         return tools
 
+    @staticmethod
+    def _within(resolved: Path, root: Path) -> bool:
+        return resolved == root or root in resolved.parents
+
     def _resolve(self, path: str) -> Path:
         candidate = Path(path).expanduser()
         if not candidate.is_absolute():
             candidate = self._root / candidate
         resolved = candidate.resolve()
-        if resolved != self._root and self._root not in resolved.parents:
+        if not self._within(resolved, self._root):
             raise ValueError(f"Path escapes workspace: {path}")
         return resolved
 
+    def _resolve_read(self, path: str) -> Path:
+        """Resolve a path to read: the worktree, or the project it came from.
+
+        Reading the source project is not an escape -- it is the repository the
+        task is working on, and the worktree is a copy of it that git-ignored
+        files never made it into.
+        """
+        try:
+            return self._resolve(path)
+        except ValueError:
+            if self._source_root is None:
+                raise
+            candidate = Path(path).expanduser().resolve()
+            if not self._within(candidate, self._source_root):
+                raise
+            return candidate
+
     def read_file(self, path: str) -> str:
-        """Read file contents from the worktree."""
+        """Read file contents from the worktree, or from the source project."""
         self._checkpoint()
         try:
-            content = self._resolve(path).read_text()
+            content = self._resolve_read(path).read_text()
         except Exception as exc:
             return f"Error reading file: {exc}"
         self._checkpoint()
@@ -243,25 +214,25 @@ class WorkspaceTools:
             target = self._resolve(path)
             content = target.read_text()
         except Exception as exc:
-            return f"Error reading {path}: {exc}"
+            raise ToolError(f"Error reading {path}: {exc}") from exc
         updated, note = _replace_in_text(content, old_string, new_string)
         if updated is None:
-            return f"No change to {path}: {note}"
+            raise ToolError(f"No change to {path}: {note}")
         try:
             target.write_text(updated)
         except Exception as exc:
-            return f"Error writing {path}: {exc}"
+            raise ToolError(f"Error writing {path}: {exc}") from exc
         self._checkpoint()
         issue = _post_edit_check(target)
         if issue:
-            return f"{note} in {path}, but a syntax check failed: {issue}. Fix it."
+            raise ToolError(f"{note} in {path}, but a syntax check failed: {issue}. Fix it.")
         return f"{note} in {path}"
 
     def list_files(self, path: str = ".") -> list[str]:
-        """List immediate children under a worktree path."""
+        """List immediate children under a worktree path, or the source project."""
         self._checkpoint()
         try:
-            target = self._resolve(path)
+            target = self._resolve_read(path)
             result = sorted(str(item) for item in target.iterdir())
         except Exception as exc:
             return [f"Error: {exc}"]
@@ -283,59 +254,25 @@ class WorkspaceTools:
         model context from generated/vendor trees and accidental huge files.
         """
         self._checkpoint()
-        if not query:
-            return ["Error: query is empty"]
-        glob_path = PurePosixPath(file_glob.replace("\\", "/"))
-        if glob_path.is_absolute() or ".." in glob_path.parts:
-            return [f"Error: unsafe file_glob: {file_glob}"]
         try:
             target = self._resolve(path)
-            limit = max(1, min(int(max_results), 200))
         except Exception as exc:
             return [f"Error: {exc}"]
-
-        needle = query.casefold()
-        matches: list[str] = []
         try:
-            candidates = target.rglob("*")
-            for candidate in candidates:
-                self._checkpoint()
-                if len(matches) >= limit:
-                    break
-                if not candidate.is_file():
-                    continue
-                try:
-                    resolved = candidate.resolve()
-                    if resolved != self._root and self._root not in resolved.parents:
-                        continue
-                    relative = resolved.relative_to(self._root)
-                    relative_text = relative.as_posix()
-                    if ".git" in relative.parts:
-                        continue
-                    if not (
-                        fnmatch(relative_text, file_glob)
-                        or fnmatch(relative.name, file_glob)
-                    ):
-                        continue
-                    if resolved.stat().st_size > 1_000_000:
-                        continue
-                    lines = resolved.read_text(errors="replace").splitlines()
-                except (OSError, UnicodeError, ValueError):
-                    continue
-                for line_number, line in enumerate(lines, start=1):
-                    if needle in line.casefold():
-                        excerpt = line.strip()
-                        if len(excerpt) > 240:
-                            excerpt = excerpt[:237] + "..."
-                        matches.append(f"{relative_text}:{line_number}: {excerpt}")
-                        if len(matches) >= limit:
-                            break
+            matches = search_literal(
+                target,
+                query,
+                file_glob,
+                max_results,
+                checkpoint=self._checkpoint,
+                display_root=self._root,
+            )
         except RunCancelled:
             raise
         except Exception as exc:
             return [f"Error: {exc}"]
         self._checkpoint()
-        return matches or ["No matches"]
+        return matches
 
     def run_command(self, command: str) -> str:
         """Run a shell command in the workspace root and return its output.
@@ -367,6 +304,29 @@ class WorkspaceTools:
         if timed_out:
             return f"Command timed out after {self._command_timeout:g}s"
         return f"Exit code: {returncode}\n{_truncate_tail(combined)}"
+
+
+def _source_repo_of(worktree_path: str) -> str:
+    """The repository a worktree was cut from, or "" if it is not one.
+
+    Derived rather than passed down: a linked worktree already records where it
+    came from, so asking git is both shorter than threading the path through
+    every caller and impossible to get out of step with reality.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=worktree_path,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception:
+        return ""
+    common = result.stdout.strip()
+    if result.returncode != 0 or not common:
+        return ""
+    return str(Path(common).parent)
 
 
 def run_agent_in_worktree(
@@ -418,7 +378,11 @@ def run_agent_in_worktree(
         try:
             response, _tool_log = provider.ask_with_tools(
                 [{"role": "user", "content": prompt}],
-                WorkspaceTools(worktree_path, cancel_token=cancel_token).build(),
+                WorkspaceTools(
+                    worktree_path,
+                    cancel_token=cancel_token,
+                    source_root=_source_repo_of(worktree_path),
+                ).build(),
                 system=system,
                 max_rounds=max_rounds,
                 on_tool_event=on_tool_event,

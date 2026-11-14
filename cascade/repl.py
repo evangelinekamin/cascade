@@ -1,11 +1,14 @@
 """Interactive REPL mode for Cascade - the main entry point."""
 
+import os
 import time
 import uuid
 
 from .cli import CascadeCore
 from .history import HistoryDB
-from .ui.theme import console, CYAN, VIOLET
+from .runtime import secure_state_roots
+from .theme import PALETTE
+from .ui.output import console
 from .utils.time import formatted_time, get_timezone
 
 
@@ -42,8 +45,8 @@ class CascadeREPL:
     def welcome(self):
         """Show welcome message."""
         console.print(
-            f"\n[{CYAN}]CASCADE[/] Multi-model AI Assistant\n",
-            style=f"bold {CYAN}"
+            f"\n[{PALETTE.accent}]CASCADE[/] Multi-model AI Assistant\n",
+            style=f"bold {PALETTE.accent}"
         )
         console.print(f"Time: {formatted_time(tz=get_timezone())}", style="dim")
         console.print(f"Default provider: {self.current_provider}", style="dim")
@@ -51,7 +54,7 @@ class CascadeREPL:
 
     def show_help(self):
         """Show a dedicated help screen listing all commands."""
-        console.print("\nCommands:", style=f"bold {CYAN}")
+        console.print("\nCommands:", style=f"bold {PALETTE.accent}")
         console.print("  /providers       - List available providers")
         console.print("  /switch <name>   - Switch default provider")
         console.print("  /history         - Show recent sessions")
@@ -67,7 +70,7 @@ class CascadeREPL:
 
     def list_providers(self):
         """Show available providers."""
-        console.print("\nAvailable providers:", style=f"bold {CYAN}")
+        console.print("\nAvailable providers:", style=f"bold {PALETTE.accent}")
         for name in self.app.providers.keys():
             status = "[active]" if name == self.current_provider else "       "
             console.print(f"  {status} {name}")
@@ -76,11 +79,11 @@ class CascadeREPL:
     def switch_provider(self, name: str):
         """Switch to a different provider."""
         if name not in self.app.providers:
-            console.print(f"Provider '{name}' not found.", style="dim red")
+            console.print(f"Provider '{name}' not found.", style=PALETTE.err)
             self.list_providers()
             return
         self.current_provider = name
-        console.print(f"Switched to {name}", style=f"dim {CYAN}")
+        console.print(f"Switched to {name}", style=PALETTE.accent)
 
     def show_history(self, limit: int = 10):
         """Show recent sessions."""
@@ -88,7 +91,7 @@ class CascadeREPL:
         if not sessions:
             console.print("No sessions found.", style="dim")
             return
-        console.print("\nRecent sessions:", style=f"bold {CYAN}")
+        console.print("\nRecent sessions:", style=f"bold {PALETTE.accent}")
         for s in sessions:
             title = s["title"] or "(untitled)"
             console.print(
@@ -108,7 +111,7 @@ class CascadeREPL:
 
         session = self.db.get_session(session_id)
         if session is None:
-            console.print(f"Session '{session_id}' not found.", style="dim red")
+            console.print(f"Session '{session_id}' not found.", style=PALETTE.err)
             return
 
         self.session = session
@@ -118,7 +121,7 @@ class CascadeREPL:
         messages = self.db.get_session_messages(session_id)
         console.print(
             f"\nResumed session {session_id} ({len(messages)} messages)",
-            style=f"dim {CYAN}",
+            style=PALETTE.accent,
         )
         # Replay last few messages for context
         for msg in messages[-4:]:
@@ -154,7 +157,7 @@ class CascadeREPL:
             model = prov.config.model
 
         lines = [
-            f"  [bold {CYAN}]Session Summary[/]",
+            f"  [bold {PALETTE.accent}]Session Summary[/]",
             f"  Session ID:    {self._session_id}",
             f"  Messages:      {self._msg_count} (you) / {self._resp_count} (assistant)",
             f"  Tokens:        {_fmt(self._input_tokens)} input / {_fmt(self._output_tokens)} output",
@@ -162,7 +165,7 @@ class CascadeREPL:
             f"  Provider:      {self.current_provider} ({model})",
         ]
         console.print()
-        console.print(Panel("\n".join(lines), border_style=VIOLET, padding=(0, 1), expand=False))
+        console.print(Panel("\n".join(lines), border_style=PALETTE.text_dim, padding=(0, 1), expand=False))
         console.print()
 
     def handle_command(self, line: str) -> bool:
@@ -206,7 +209,7 @@ class CascadeREPL:
             self.show_help()
 
         else:
-            console.print(f"Unknown command: /{cmd}", style="dim red")
+            console.print(f"Unknown command: /{cmd}", style=PALETTE.err)
 
         return True
 
@@ -236,7 +239,7 @@ class CascadeREPL:
             console.print(
                 "Shannon integration not available. "
                 "Install it with: pip install cascade-cli",
-                style="dim red",
+                style=PALETTE.err,
             )
             return
 
@@ -253,14 +256,14 @@ class CascadeREPL:
             repo = parts[1].strip() if len(parts) > 1 else ""
             shannon.cmd_start(url, repo)
         else:
-            console.print(f"Unknown shannon subcommand: {subcmd}", style="dim red")
+            console.print(f"Unknown shannon subcommand: {subcmd}", style=PALETTE.err)
 
     def _handle_login(self, arg: str) -> None:
         """Handle /login [provider] command."""
         try:
             from .auth_flow import login, show_auth_status
         except ImportError:
-            console.print("Auth flow module not available.", style="dim red")
+            console.print("Auth flow module not available.", style=PALETTE.err)
             return
 
         provider = arg.strip().lower() if arg.strip() else ""
@@ -271,7 +274,7 @@ class CascadeREPL:
             if result:
                 console.print(
                     f"Authenticated with {result.provider} via {result.method}.",
-                    style=f"dim {CYAN}",
+                    style=PALETTE.accent,
                 )
                 self.app.config.apply_credential(result.provider, result.token, overwrite=True)
                 self.app.config.save()
@@ -315,7 +318,7 @@ class CascadeREPL:
                                 self.db.update_session_title(self.session["id"], title)
                                 self.session["title"] = title
                         except Exception as e:
-                            console.print(f"Error: {e}", style="dim red")
+                            console.print(f"Error: {e}", style=PALETTE.err)
 
                 except KeyboardInterrupt:
                     console.print("\n")
@@ -331,6 +334,13 @@ def main():
     Creates the CLI CascadeCore (providers, config, hooks, tools),
     wraps it in a Textual CascadeTUI, and runs the fullscreen app.
     """
+    import sys
+
+    secure_state_roots()
+    if "--no-motion" in sys.argv[1:]:
+        os.environ["CASCADE_NO_MOTION"] = "1"
+        sys.argv.remove("--no-motion")
+
     from .cli import CascadeCore as CLIApp
     from .app import CascadeTUI
 

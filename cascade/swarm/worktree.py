@@ -9,6 +9,105 @@ import shutil
 import subprocess
 import tempfile
 
+from .artifacts import BUILD_DIRS, is_debris
+
+
+# Dependency/build directories are omitted from candidate patches. Lockfiles
+# remain source changes; verification snapshots and restores test-runner churn.
+GENERATED_EXCLUDES = (
+    # Both forms per directory: `**/dist/**` does not match a top-level `dist/`,
+    # which is exactly where a single-package project puts its build output.
+    *(
+        spec
+        for name in BUILD_DIRS
+        for spec in (f":(exclude){name}/**", f":(exclude)**/{name}/**")
+    ),
+)
+
+
+def unborn_head_reason(cwd: str | None = None) -> str | None:
+    """Why worktree-based workflows cannot run here, or None when they can.
+
+    Solve/pipeline/fanout branch worktrees from HEAD and diff against it, so a
+    directory with no repository -- or a freshly `git init`ed one with no
+    commits (an unborn HEAD) -- fails deep inside git with a cryptic fatal,
+    after the planning turn has already been paid for. Callers check this up
+    front so the failure is instant and tells the user the actual fix.
+    """
+    where = cwd or os.getcwd()
+    try:
+        probe = subprocess.run(
+            ["git", "rev-parse", "--verify", "-q", "HEAD"],
+            cwd=where, capture_output=True, timeout=30,
+        )
+        if probe.returncode == 0:
+            return None
+        inside = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=where, capture_output=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "git is unavailable -- verified workflows need a git repository"
+    if inside.returncode != 0 or inside.stdout.strip() != b"true":
+        return (
+            "this directory is not a git repository -- verified workflows "
+            "branch from and roll back to commits; run `git init` and make "
+            "an initial commit first"
+        )
+    return (
+        "this repository has no commits yet -- verified workflows diff "
+        "against HEAD; make an initial commit first (even "
+        "`git commit --allow-empty -m start` unblocks it)"
+    )
+
+
+class WorktreeSetupError(RuntimeError):
+    """A worktree could not be prepared, said as a sentence a user can act on."""
+
+
+# What git's own text means, and what to do about it. Each entry is a marker
+# git writes and the next step it implies; the list is deliberately short --
+# every entry is a failure seen in a real run, and a guess dressed up as advice
+# costs more than the silence it replaces.
+_GIT_ADVICE = (
+    ("already exists", "clear that path, or run `git worktree prune`, and try again"),
+    ("already checked out", "run `git worktree prune` and try again"),
+    ("missing but already registered", "run `git worktree prune` and try again"),
+    (
+        "No space left on device",
+        "free space in the worktree cache, or point CASCADE_WORKTREE_ROOT at a "
+        "disk with room, and try again",
+    ),
+    (
+        "Permission denied",
+        "check write permission on the worktree cache, or point "
+        "CASCADE_WORKTREE_ROOT somewhere writable, and try again",
+    ),
+    (
+        "index.lock",
+        "another git process is using this repository -- let it finish (or "
+        "remove the stale lock it left) and try again",
+    ),
+)
+
+
+def _worktree_failure(event: str, exc: BaseException) -> str:
+    """Say what happened, what it cost, and what to do -- git's text last.
+
+    A raw `fatal: ...` is an error message where help belongs (Norman, The
+    Design of Everyday Things, pp. 39-40): it names the mechanism and leaves
+    the consequence and the next step to be guessed. The consequence is always
+    the same and always worth stating, because it is the thing the user is
+    actually afraid of: the run did not start, and their own tree is untouched.
+    Advice is only ever offered for a failure we recognise.
+    """
+    detail = " ".join(str(exc).split()) or "git command failed"
+    consequence = "the run did not start and nothing in your working tree changed"
+    for marker, advice in _GIT_ADVICE:
+        if marker in detail:
+            return f"{event} -- {consequence}; {advice}. git said: {detail}"
+    return f"{event} -- {consequence}. git said: {detail}"
+
 
 @dataclass(frozen=True)
 class PreparedWorktree:
@@ -20,12 +119,19 @@ class PreparedWorktree:
 
 @dataclass(frozen=True)
 class WorktreeSnapshot:
-    """Captured git state from an isolated worktree after execution."""
+    """Captured git state from an isolated worktree after execution.
+
+    ``baseline_ref`` is what the diffs were taken against. It matters to the
+    user-facing apply hint: verification commits guardrail baselines inside
+    the worktree, so a plain ``git diff`` (implicit HEAD) there shows only the
+    final step's leftovers, not the run's whole contribution.
+    """
 
     status: str = ""
     changed_files: tuple[str, ...] = ()
     diff_stat: str = ""
     diff_excerpt: str = ""
+    baseline_ref: str = "HEAD"
 
 
 @dataclass
@@ -43,15 +149,35 @@ class WorktreeManager:
 
     def __post_init__(self) -> None:
         base_cwd = Path(self.cwd or os.getcwd()).resolve()
-        self.repo_root = self._git(
-            ["rev-parse", "--show-toplevel"],
-            cwd=str(base_cwd),
-        ).strip()
-        cache_root = self._cache_root()
-        cache_root.mkdir(parents=True, exist_ok=True)
-        self.temp_root = tempfile.mkdtemp(prefix="cascade-compete-", dir=str(cache_root))
-        self._source_patch = self._git(["diff", "--binary", "HEAD"], cwd=self.repo_root)
-        self._untracked_files = self._list_untracked_files()
+        # Asked before `rev-parse`, not after it: outside a repository git's own
+        # answer is a bare fatal, while this one says why a worktree workflow
+        # needs a repo and what to run. It is raised rather than wrapped because
+        # nothing here failed -- the precondition was never met.
+        reason = unborn_head_reason(str(base_cwd))
+        if reason:
+            raise RuntimeError(reason)
+        # Everything else is setup that can fail on the machine rather than in
+        # the request -- an unwritable cache, a full disk, a locked index. Those
+        # are exactly the failures `_GIT_ADVICE` has advice for, and they all
+        # happen here rather than in prepare(), so the wrapper belongs here too.
+        try:
+            self.repo_root = self._git(
+                ["rev-parse", "--show-toplevel"],
+                cwd=str(base_cwd),
+            ).strip()
+            cache_root = self._cache_root()
+            cache_root.mkdir(parents=True, exist_ok=True)
+            self.temp_root = tempfile.mkdtemp(
+                prefix="cascade-compete-", dir=str(cache_root)
+            )
+            self._source_patch = self._git(
+                ["diff", "--binary", "HEAD"], cwd=self.repo_root
+            )
+            self._untracked_files = self._list_untracked_files()
+        except Exception as exc:
+            raise WorktreeSetupError(
+                _worktree_failure("could not prepare the isolated worktree", exc)
+            ) from exc
 
     def prepare(self, provider: str) -> PreparedWorktree:
         """Create a detached worktree for *provider* and sync dirty repo state into it."""
@@ -59,17 +185,50 @@ class WorktreeManager:
             return self._prepared[provider]
 
         worktree_path = Path(self.temp_root, provider)
-        self._git(["worktree", "add", "--detach", str(worktree_path), "HEAD"], cwd=self.repo_root)
+        try:
+            self._git(
+                ["worktree", "add", "--detach", str(worktree_path), "HEAD"],
+                cwd=self.repo_root,
+            )
+        except Exception as exc:
+            raise WorktreeSetupError(
+                _worktree_failure("could not create the isolated worktree", exc)
+            ) from exc
         try:
             self._apply_source_state(worktree_path)
             self._baseline_refs[str(worktree_path)] = self._capture_baseline(worktree_path)
-        except Exception:
+        except Exception as exc:
             self.remove_path(str(worktree_path))
-            raise
+            raise WorktreeSetupError(
+                _worktree_failure(
+                    "made the isolated worktree but could not set it up", exc
+                )
+            ) from exc
 
         prepared = PreparedWorktree(provider=provider, path=str(worktree_path))
         self._prepared[provider] = prepared
         return prepared
+
+    def baseline_ref(self, worktree_path: str) -> str:
+        """The ref *worktree_path*'s diffs are taken against, or "" if unknown.
+
+        Callers that show the user a review command need this: the run commits
+        its own guardrail baselines inside the worktree, so a diff against
+        HEAD there is not the run's contribution.
+        """
+        return self._baseline_refs.get(worktree_path, "")
+
+    def rebaseline(self, worktree_path: str) -> None:
+        """Treat the worktree's current contents as its new starting point.
+
+        A cascade run seeds each wave's worktrees with the work the previous
+        waves produced, so that a task which depends on another can actually see
+        it. Without moving the baseline afterwards, the seeded changes would
+        show up in this task's own diff and be applied to the integration a
+        second time. Re-baselining says: everything up to here is context, and
+        only what happens next is this task's contribution.
+        """
+        self._baseline_refs[worktree_path] = self._capture_baseline(Path(worktree_path))
 
     def capture_snapshot(self, worktree_path: str) -> WorktreeSnapshot:
         """Collect git status and a clipped diff from the worktree."""
@@ -79,15 +238,24 @@ class WorktreeManager:
         status = self._git(["status", "--short"], cwd=worktree_path, check=False)
         diff_stat = self._git(["diff", "--stat", baseline_ref], cwd=worktree_path, check=False)
         diff_text = self._git(["diff", "--binary", baseline_ref], cwd=worktree_path, check=False)
-        changed_files = tuple(self._parse_changed_files(status))
+        # Generated bytecode/cache that is TRACKED in the baseline survives the
+        # untracked-artifact sweep above (it is not untracked), so a regenerated
+        # __pycache__/*.pyc lands here as a "change". It is never the worker's
+        # contribution -- filter it out with the same predicate the sweep uses.
+        changed_files = tuple(
+            path
+            for path in self._parse_changed_files(status)
+            if not is_debris(path)
+        )
         return WorktreeSnapshot(
             status=status.strip(),
             changed_files=changed_files,
             diff_stat=diff_stat.strip(),
             diff_excerpt=self._clip_text(diff_text.strip()),
+            baseline_ref=baseline_ref,
         )
 
-    def diff_patch(self, worktree_path: str) -> str:
+    def diff_patch(self, worktree_path: str, only: "tuple[str, ...]" = ()) -> str:
         """Full (unclipped) binary diff of a worktree vs its baseline.
 
         Unlike ``capture_snapshot``'s clipped excerpt, this is a re-appliable patch
@@ -97,7 +265,9 @@ class WorktreeManager:
         baseline_ref = self._baseline_refs.get(worktree_path, "HEAD")
         self._discard_untracked_generated_artifacts(worktree_path, baseline_ref)
         self._git(["add", "-N", "."], cwd=worktree_path, check=False)
-        return self._git(["diff", "--binary", baseline_ref], cwd=worktree_path, check=False)
+        args = ["diff", "--binary", baseline_ref, "--", *(_as_pathspecs(only) or ["."])]
+        args += GENERATED_EXCLUDES
+        return self._git(args, cwd=worktree_path, check=False)
 
     def apply_patch(self, worktree_path: str, patch: str) -> bool:
         """Apply *patch* into a worktree. Returns True on success, False on conflict.
@@ -154,7 +324,7 @@ class WorktreeManager:
             if content is None:
                 target.unlink(missing_ok=True)
             else:
-                target.write_text(content)
+                target.write_bytes(content)
         self._git(["add", "-A"], cwd=worktree_path, check=False)
         return False
 
@@ -199,38 +369,70 @@ class WorktreeManager:
 
     @staticmethod
     def _patched_paths(patch: str) -> tuple[str, ...]:
-        """Repo-relative paths a unified diff writes to (its ``+++ b/`` targets)."""
-        paths = [
-            line[len("+++ b/"):].strip()
-            for line in patch.splitlines()
-            if line.startswith("+++ b/")
-        ]
+        """Repo-relative paths a unified diff writes to.
+
+        Not merely its ``+++ b/`` targets: a deletion writes ``+++ /dev/null``
+        and a ``--binary`` blob writes no ``+++`` line at all, so reading only
+        that one header makes the two changes a user can least afford to
+        misread -- a removed file, a rewritten binary -- look like no change.
+        The section header is the fallback because git always emits it.
+        """
+        sections = _diff_sections(patch)
+        if sections:
+            paths = [path for path in map(_section_path, sections) if path]
+        else:
+            # No `diff --git` anywhere: a hand-rolled unified diff, which we
+            # cannot section, so read its targets the one way that is safe.
+            paths = [
+                line[len("+++ b/"):].strip()
+                for line in patch.splitlines()
+                if line.startswith("+++ b/")
+            ]
         return tuple(dict.fromkeys(paths))
 
     @staticmethod
-    def _read_if_exists(path: Path) -> "str | None":
+    def _read_if_exists(path: Path) -> "bytes | None":
+        """Contents, or None only when the file is genuinely absent.
+
+        Bytes rather than text, and the missing case distinguished from the
+        unreadable one. Reading as text conflated "no such file" with "not
+        UTF-8", so rolling back a conflicting patch deleted every tracked
+        binary it touched -- a PNG removed from the integration tree the user
+        was about to land -- and rewrote CRLF files to LF on the way past.
+        """
         try:
-            return path.read_text()
-        except Exception:
+            return path.read_bytes()
+        except FileNotFoundError:
             return None
+        except OSError:
+            return b""
 
     @staticmethod
     def _has_conflict_markers(root: Path, paths: tuple[str, ...]) -> bool:
         for rel in paths:
             content = WorktreeManager._read_if_exists(root / rel)
-            if content and "<<<<<<<" in content:
+            if content and b"<<<<<<<" in content:
                 return True
         return False
 
-    def cleanup(self, keep_provider: str = "") -> None:
-        """Remove temporary worktrees, optionally keeping the winner's workspace."""
+    def cleanup(self, keep_provider: str = "", keep_paths: "tuple[str, ...]" = ()) -> None:
+        """Remove temporary worktrees, keeping the winner's and any named paths.
+
+        ``keep_paths`` exists for failures. A task's worktree is the only record
+        of why it failed -- what the worker actually wrote, how far it got, what
+        the test run said -- and deleting it leaves the user with a one-line
+        reason and nothing to check it against.
+        """
+        kept = {path for path in keep_paths if path}
         for provider, prepared in list(self._prepared.items()):
             if keep_provider and provider == keep_provider:
+                continue
+            if prepared.path in kept:
                 continue
             self.remove_path(prepared.path)
             self._prepared.pop(provider, None)
 
-        if not keep_provider:
+        if not keep_provider and not kept:
             shutil.rmtree(self.temp_root, ignore_errors=True)
 
     def remove_path(self, path: str) -> None:
@@ -280,24 +482,6 @@ class WorktreeManager:
                 files.append(path)
         return files
 
-    @staticmethod
-    def _is_generated_artifact(path: str) -> bool:
-        """Whether an untracked path is execution debris, never a deliverable."""
-        parsed = Path(path)
-        cache_dirs = {
-            "__pycache__",
-            ".pytest_cache",
-            ".mypy_cache",
-            ".ruff_cache",
-            ".tox",
-            ".nox",
-        }
-        return (
-            any(part in cache_dirs for part in parsed.parts)
-            or parsed.suffix in {".pyc", ".pyo"}
-            or parsed.name in {".coverage", ".DS_Store"}
-        )
-
     def _discard_untracked_generated_artifacts(
         self,
         worktree_path: str,
@@ -318,7 +502,7 @@ class WorktreeManager:
         root = Path(worktree_path)
         parents: set[Path] = set()
         for relative in self._parse_changed_files(status):
-            if relative in baseline_files or not self._is_generated_artifact(relative):
+            if relative in baseline_files or not is_debris(relative):
                 continue
             target = root / relative
             try:
@@ -386,17 +570,90 @@ class WorktreeManager:
         check: bool = True,
         input_text: str | None = None,
     ) -> str:
+        # Bytes, not text=True. Python's text mode decodes with universal
+        # newlines, which rewrites every CRLF in git's output to LF -- and a
+        # patch whose context lines have been silently de-CRLF'd no longer
+        # matches the CRLF file it came from, so `git apply` rejects it. One
+        # CRLF file anywhere in the repo was enough to fail every worktree the
+        # run tried to prepare, before any model was called.
         result = subprocess.run(
             ["git", *args],
             cwd=cwd,
-            input=input_text,
+            input=None if input_text is None else input_text.encode("utf-8"),
             capture_output=True,
-            text=True,
         )
         if check and result.returncode != 0:
-            detail = result.stderr.strip() or result.stdout.strip() or "git command failed"
+            detail = (
+                _decode(result.stderr).strip()
+                or _decode(result.stdout).strip()
+                or "git command failed"
+            )
             raise RuntimeError(detail)
-        output = result.stdout
+        output = _decode(result.stdout)
         if result.stderr and not output:
-            output = result.stderr
+            output = _decode(result.stderr)
         return output
+
+
+def _diff_sections(patch: str) -> list[list[str]]:
+    """Split a git diff into one line list per file, or [] if it is not one.
+
+    ``diff --git`` starts every section git writes, and every patch Cascade
+    handles comes from git. Sectioning on anything weaker (a bare ``---``)
+    would mistake a removed line of a diff-of-a-diff for a new file, so a
+    patch with no such header is reported as unsectionable and read the old
+    ``+++ b/`` way by the caller.
+    """
+    sections: list[list[str]] = []
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            sections.append([])
+        if sections:
+            sections[-1].append(line)
+    return sections
+
+
+def _section_path(lines: list[str]) -> str:
+    """The repo-relative path one diff section writes to, or "".
+
+    Three shapes, in the order that keeps the most specific answer: an edit or
+    an addition names its target in ``+++ b/``; a deletion sends that target to
+    ``/dev/null`` and names the file only in ``--- a/``; a binary blob or a
+    pure rename has neither pair and leaves only the ``diff --git`` header.
+    """
+    for line in lines:
+        if line.startswith("+++ b/"):
+            return line[len("+++ b/"):].strip()
+    for line in lines:
+        if line.startswith("--- a/"):
+            return line[len("--- a/"):].strip()
+    head = lines[0] if lines else ""
+    if head.startswith("diff --git ") and " b/" in head:
+        # `a/<path> b/<path>`: the b-side is last, so split from the right to
+        # survive a path that itself contains " b/".
+        return head.rsplit(" b/", 1)[-1].strip()
+    return ""
+
+
+def _as_pathspecs(owns: "tuple[str, ...]") -> list[str]:
+    """Turn declared ownership into git pathspecs.
+
+    A plan writes ownership the way a person would -- ``core/**``,
+    ``docs/har-notes/**`` -- so the trailing wildcards become the directory
+    itself, and anything still containing a wildcard is handed to git as an
+    explicit glob rather than a literal path.
+    """
+    specs: list[str] = []
+    for raw in owns:
+        cleaned = (raw or "").strip().rstrip("/")
+        while cleaned.endswith("/**") or cleaned.endswith("/*"):
+            cleaned = cleaned.rsplit("/", 1)[0]
+        if not cleaned:
+            continue
+        specs.append(f":(glob){cleaned}" if "*" in cleaned else cleaned)
+    return list(dict.fromkeys(specs))
+
+
+def _decode(raw: bytes) -> str:
+    """Decode git output verbatim -- no newline translation, never raising."""
+    return raw.decode("utf-8", errors="replace")

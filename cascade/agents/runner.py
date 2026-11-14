@@ -5,6 +5,7 @@ from typing import Any, Iterator, Optional, TYPE_CHECKING
 
 from ..hooks import HookContext, HookEvent
 from ..prompts.layers import PRIORITY_USER_OVERRIDE
+from ..providers.base import CHAT_TOOL_MAX_ROUNDS
 
 if TYPE_CHECKING:
     from ..cli import CascadeCore
@@ -44,7 +45,10 @@ class AgentRunner:
         tool_log = []
         try:
             if tools:
-                response, tool_log = prov.ask_with_tools(messages, tools, system=system)
+                response, tool_log = prov.ask_with_tools(
+                    messages, tools, system=system,
+                    max_rounds=CHAT_TOOL_MAX_ROUNDS,
+                )
             elif messages == [{"role": "user", "content": prompt}]:
                 response = prov.ask_single(prompt, system)
             else:
@@ -282,7 +286,10 @@ class AgentRunner:
         if not overrides:
             return prov
         try:
-            clone = type(prov)(replace(prov.config, **overrides))
+            # From the configured baseline, not the live config: live carries
+            # meta-derived window/cliff for whatever model chat happens to run.
+            baseline = getattr(prov, "configured_baseline", None) or prov.config
+            clone = type(prov)(replace(baseline, **overrides))
         except Exception:
             # A provider whose config is not a dataclass (e.g. a test double)
             # cannot be cloned safely; fall back to the shared instance.

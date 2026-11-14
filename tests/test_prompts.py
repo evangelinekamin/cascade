@@ -1,15 +1,8 @@
 """Tests for the prompt system: default prompt and pipeline layers."""
 
-import os
-import tempfile
-from pathlib import Path
-
 import pytest
 
-from cascade.prompts.default import (
-    build_default_prompt,
-    _find_design_md,
-)
+from cascade.prompts.default import build_default_prompt
 from cascade.prompts.layers import (
     PromptLayer,
     PromptPipeline,
@@ -23,94 +16,152 @@ class TestDefaultPrompt:
     """Tests for the default system prompt builder."""
 
     def test_identity_present(self):
-        prompt = build_default_prompt(include_design_language=False)
+        prompt = build_default_prompt()
         assert "Cascade" in prompt
         assert "elegant solution" in prompt
+        # The aspirational mark is deliberate, and kept deliberately: it states
+        # the quality bar, and a model told it is trusted works better than one
+        # addressed as a suspect.
+        assert "capable and trusted" in prompt
 
     def test_quality_gates_present(self):
-        prompt = build_default_prompt(include_design_language=False)
+        prompt = build_default_prompt()
         assert "established architecture" in prompt
         assert "requested outcome" in prompt
         assert "hardcoded secrets" in prompt
+        # Scoped to code that crosses a trust boundary, not a blanket
+        # validate-everything rule.
+        assert "trust boundary" in prompt
+        assert "Validate all user input" not in prompt
 
     def test_workflow_present(self):
-        prompt = build_default_prompt(include_design_language=False)
+        prompt = build_default_prompt()
         assert "definition of done" in prompt
-        assert "genuinely independent" in prompt
         assert "Verify the actual result" in prompt
+        # This is a chat agent, not an orchestrator: the decompose/delegate
+        # pair collapsed into the one delegation move the chat loop has.
+        assert "read-heavy investigation" in prompt
+        assert "genuinely independent" not in prompt
+        assert "exact scope" not in prompt
+        # The todo tool exists; the prompt now says when to use it.
+        assert "three or more steps" in prompt
+        # Editing beats creating, and the edit itself should be minimal.
+        assert "smallest edit" in prompt
 
     def test_tool_use_section(self):
-        prompt = build_default_prompt(include_design_language=False)
+        prompt = build_default_prompt()
         assert "repeat the same failed action" in prompt.lower()
-        assert "proactively" in prompt.lower()
+        assert "never fabricate output" in prompt.lower()
+        # The honesty rule was stated in three sections; it now lives here only.
+        assert prompt.lower().count("never claim success") == 1
+        # "Done" is an evidence claim, not a mood.
+        assert "evidence from this session" in prompt
+        # The stuck-state escape hatch: two failed fixes means the assumption
+        # is wrong, not the fix.
+        assert "two different fixes" in prompt
+
+    def test_output_style_directive_present(self):
+        # The one thing the prompt never said: how to write BACK. Without it a
+        # model falls back to its chat register and pads the terminal.
+        prompt = build_default_prompt()
+        assert "Output style" in prompt
+        assert "No preamble" in prompt
+        assert "Cut hedges" in prompt
+        # The guard clause: terseness must not truncate a real explanation.
+        assert "Match the depth the request" in prompt
 
     def test_conventions_present(self):
-        prompt = build_default_prompt(include_design_language=False)
+        prompt = build_default_prompt()
         assert "do not commit" in prompt.lower()
         assert "emojis" in prompt.lower()
 
     def test_grounded_handoff_present(self):
-        prompt = build_default_prompt(include_design_language=False)
+        prompt = build_default_prompt()
         assert "remaining risk" in prompt
         assert "do not invent busywork" in prompt
 
     def test_current_date_injected(self):
-        prompt = build_default_prompt(
-            include_design_language=False,
-            current_date="2026-02-27",
-        )
+        prompt = build_default_prompt(current_date="2026-02-27")
         assert "2026-02-27" in prompt
 
     def test_custom_date_override(self):
-        prompt = build_default_prompt(
-            include_design_language=False,
-            current_date="1999-12-31",
-        )
+        prompt = build_default_prompt(current_date="1999-12-31")
         assert "1999-12-31" in prompt
 
-    def test_design_language_from_file(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            design_path = Path(tmpdir) / "design.md"
-            design_path.write_text("Swiss Design rules apply here.")
-            prompt = build_default_prompt(
-                include_design_language=True,
-                design_md_path=str(design_path),
-            )
-            assert "Swiss Design rules" in prompt
-
-    def test_design_language_missing_explicit_falls_back(self, tmp_path, monkeypatch):
-        """When explicit path is missing, cwd fallback still runs."""
+    def test_no_design_language_section(self, tmp_path, monkeypatch):
+        """The design.md injection is gone: the prompt never carries one."""
+        (tmp_path / "design.md").write_text("Swiss Design rules apply here.")
         monkeypatch.chdir(tmp_path)
-        prompt = build_default_prompt(
-            include_design_language=True,
-            design_md_path="/nonexistent/design.md",
-        )
-        # No design.md in tmp_path, so no design language section
+        prompt = build_default_prompt()
         assert "Design Language:" not in prompt
+        assert "Swiss Design rules" not in prompt
 
+    def test_takes_only_a_date(self):
+        """No design parameters survive on the signature."""
+        import inspect
 
-class TestFindDesignMd:
-    """Tests for design.md discovery."""
+        params = inspect.signature(build_default_prompt).parameters
+        assert list(params) == ["current_date"]
 
-    def test_explicit_path(self):
-        with tempfile.NamedTemporaryFile(suffix=".md", mode="w", delete=False) as f:
-            f.write("test design content")
-            f.flush()
-            result = _find_design_md(explicit_path=f.name)
-            assert result == "test design content"
-            os.unlink(f.name)
+    def test_plan_mode_stops_for_confirmation(self):
+        """Plan mode must not read as permission to barrel into implementation:
+        the directive ends at confirmation, and implementing needs an explicit
+        user go-ahead."""
+        from cascade.prompts.default import get_mode_directive
 
-    def test_explicit_path_missing(self, tmp_path, monkeypatch):
-        monkeypatch.chdir(tmp_path)
-        result = _find_design_md(explicit_path="/nonexistent/path.md")
-        assert result is None
+        directive = get_mode_directive("plan")
+        assert "stop for confirmation" in directive
+        assert "explicitly asks" in directive
+        assert "then execute" not in directive
 
-    def test_search_dirs(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            design_path = Path(tmpdir) / "design.md"
-            design_path.write_text("found via search")
-            result = _find_design_md(search_dirs=[tmpdir])
-            assert result == "found via search"
+    def test_plan_mode_hands_off_approved_steps_and_checks_them(self):
+        """The loop: a request is not approval, one yes covers the whole plan,
+        approved steps go to `assign`, and each is checked before the next."""
+        from cascade.prompts.default import get_mode_directive
+
+        directive = get_mode_directive("plan")
+        assert "A request is not approval" in directive
+        assert "approves the whole" in directive
+        assert "`assign`" in directive
+        assert "before starting the next" in directive
+
+    def test_delegation_policy_runs_both_ways(self):
+        """Told only to delegate, an agent hands off lookups and its decisions."""
+        prompt = build_default_prompt()
+        assert "`assign`" in prompt and "`delegate`" in prompt
+        assert "never hand off a decision" in prompt
+        assert "Do small things yourself" in prompt
+
+    def test_new_design_stays_with_the_planner(self):
+        """2026-10-27: handed a new design doc and a new module from a long
+        spec, a helper built 615 and 2,192 lines; the planner redid both."""
+        prompt = build_default_prompt()
+        assert "Write new design yourself" in prompt
+        assert "full generality" in prompt
+
+    def test_a_brief_states_how_big_the_result_should_be(self):
+        from cascade.prompts.contract import BRIEF_GUIDE
+
+        assert "- Size:" in BRIEF_GUIDE
+        assert "simplest form" in BRIEF_GUIDE
+
+    def test_a_failed_helpers_files_are_checked_before_the_step_is_redone(self):
+        """2026-10-27: the planner redid a failed step over the helper's file
+        without reading it, trusting a record that had lost the helper's calls."""
+        from cascade.swarm.assign import build_assign_tool
+
+        description = build_assign_tool(None, lane=lambda: None).description
+        assert "stopped with an error may still have changed files" in description
+
+    def test_instruction_precedence_is_stated(self):
+        prompt = build_default_prompt()
+        assert "the user's messages, then the project's own" in prompt
+
+    def test_build_mode_implements_rather_than_assigning(self):
+        from cascade.prompts.default import get_mode_directive
+
+        assert "Make the" in get_mode_directive("build")
+        assert "`assign` is for a planner" in get_mode_directive("build")
 
 
 class TestPromptLayer:

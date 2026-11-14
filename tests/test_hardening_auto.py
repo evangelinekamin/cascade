@@ -176,7 +176,8 @@ def test_on_stream_done_credits_tokens_per_provider():
     state = SimpleNamespace(
         set_thinking=lambda *a, **k: None,
         add_message=lambda *a, **k: None,
-        update_tokens=lambda provider, i, o: calls.append((provider, i, o)),
+        update_tokens=lambda provider, i, o, **kw: calls.append((provider, i, o)),
+        update_rounds=lambda *a, **k: None,
         provider_tokens={},
     )
     fake = SimpleNamespace(
@@ -185,6 +186,10 @@ def test_on_stream_done_credits_tokens_per_provider():
         _set_input_locked=lambda locked: None,
         _refresh_context_display=lambda: None,
         query_one=MagicMock(side_effect=Exception("no widget in unit test")),
+        # The callback labels every figure with the model that produced it,
+        # so a stand-in has to answer for the lane it is asked about.
+        _effective_provider=lambda provider: (provider, f"{provider}-model"),
+        _current_model=lambda provider="": f"{provider}-model",
         app=SimpleNamespace(state=state, record_message=lambda *a, **k: None),
     )
     breakdown = (("openai", 70, 20), ("claude", 30, 20))
@@ -200,7 +205,8 @@ def test_on_stream_done_flat_credit_when_no_breakdown():
     state = SimpleNamespace(
         set_thinking=lambda *a, **k: None,
         add_message=lambda *a, **k: None,
-        update_tokens=lambda provider, i, o: calls.append((provider, i, o)),
+        update_tokens=lambda provider, i, o, **kw: calls.append((provider, i, o)),
+        update_rounds=lambda *a, **k: None,
         provider_tokens={},
     )
     fake = SimpleNamespace(
@@ -209,6 +215,10 @@ def test_on_stream_done_flat_credit_when_no_breakdown():
         _set_input_locked=lambda locked: None,
         _refresh_context_display=lambda: None,
         query_one=MagicMock(side_effect=Exception("no widget in unit test")),
+        # The callback labels every figure with the model that produced it,
+        # so a stand-in has to answer for the lane it is asked about.
+        _effective_provider=lambda provider: (provider, f"{provider}-model"),
+        _current_model=lambda provider="": f"{provider}-model",
         app=SimpleNamespace(state=state, record_message=lambda *a, **k: None),
     )
 
@@ -334,6 +344,26 @@ def test_non_test_mode_recon_still_refuses_a_cli_proxy(monkeypatch):
     assert result.outcome == RunOutcome.BLOCKED
     assert "no safe read-only provider" in result.text
     assert codex.tools is None  # the proxy was never invoked
+
+
+def test_non_test_mode_recon_refuses_an_acp_agent(monkeypatch):
+    """An ACP agent (Antigravity) brings native tools of its own, so it cannot be
+    held to read-only either; recon blocks rather than run it."""
+    agent = _FakeCliProxy()
+    agent._use_cli_proxy = False
+    agent._use_acp = True
+    app = SimpleNamespace(config=_Config(), providers={"gemini": agent})
+    monkeypatch.setattr(
+        auto, "WorktreeManager",
+        MagicMock(side_effect=AssertionError("must not build a worktree")),
+    )
+    decision = RouteDecision(WorkflowKind.RECON, "inspect", 0.9)
+
+    result = auto.execute_auto(app, "review the codebase", "gemini", decision)
+
+    assert result.outcome == RunOutcome.BLOCKED
+    assert "no safe read-only provider" in result.text
+    assert agent.tools is None  # the agent was never invoked
 
 
 def test_test_mode_recon_restores_a_preexisting_force_flag(monkeypatch, tmp_path):

@@ -8,16 +8,21 @@ import httpx
 from dataclasses import replace
 from .base import BaseProvider, ProviderConfig, Message, ToolEvent, ToolEventCallback
 from ._cli_proxy import CLIProxyConfig, ClaudeEventHandler, stream_cli_proxy
+from ._image_parts import content_for_anthropic
 from ._openai_tools import (
     _CHARS_PER_TOKEN,
+    _post_with_retry,
     _CONTEXT_BUDGET_FRACTION,
     _KEEP_RECENT_MESSAGES,
+    _TRUNCATION_ABORT,
     _invalidates_read,
     _read_dedup_key,
 )
 from .registry import register_provider
 from .usage import Usage
 from ..context.budget import window_for
+from ..context.cache_probe import CacheProbe
+from ..swarm.lifecycle import RunCancelled
 
 if TYPE_CHECKING:
     from ..tools.schema import ToolDef
@@ -30,6 +35,13 @@ _NO_SAMPLING_TAGS = ("opus-4-7", "opus-4-8", "sonnet-5", "fable-5", "mythos")
 
 def _accepts_sampling(model: str) -> bool:
     return not any(tag in model for tag in _NO_SAMPLING_TAGS)
+
+
+# Anthropic has no same-provider model fallback to absorb an overload the way
+# OpenRouter does, so this lane retries the statuses that one delegates: 429
+# (rate limit), 503, and 529 (overloaded_error) -- the last being Anthropic's
+# own signal and the single most common way a long turn dies.
+_ANTHROPIC_RETRY_STATUSES = frozenset({408, 409, 425, 429, 500, 502, 503, 504, 529})
 
 
 class _AccumulatingClaudeEventHandler(ClaudeEventHandler):
@@ -142,6 +154,36 @@ def _compact_anthropic_tool_results(
     return result
 
 
+def _supersede_anthropic_read(
+    api_messages: list[dict], tool_use_id: str, path: str,
+) -> None:
+    """Retire the older copy of a re-read file, in place.
+
+    The Anthropic twin of ``_supersede_read``: a tool_result lives as a block
+    inside a user message's content list, so the block is rewritten rather than
+    the message. Called only after the fresh read succeeded.
+    """
+    stub = f"[superseded by a newer read of {path} below]"
+    for index, message in enumerate(api_messages):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for position, block in enumerate(content):
+            if (
+                not isinstance(block, dict)
+                or block.get("type") != "tool_result"
+                or block.get("tool_use_id") != tool_use_id
+            ):
+                continue
+            body = block.get("content")
+            # Never grow the payload: an already-elided result stays as it is.
+            if isinstance(body, str) and len(stub) < len(body):
+                blocks = list(content)
+                blocks[position] = {**block, "content": stub}
+                api_messages[index] = {**message, "content": blocks}
+            return
+
+
 def _elided_read_ids(before: list[dict], after: list[dict]) -> set[str]:
     """tool_use ids whose tool_result content was elided by compaction.
 
@@ -167,6 +209,43 @@ def _elided_read_ids(before: list[dict], after: list[dict]) -> set[str]:
                 if tid:
                     ids.add(tid)
     return ids
+
+
+def _retry_notice(on_tool_event, max_rounds: int):
+    """A callback that surfaces a retry wait, or None when nobody is listening."""
+    if on_tool_event is None:
+        return None
+
+    def _notice(attempt: int, delay: float, reason: str) -> None:
+        on_tool_event(ToolEvent(
+            kind="notice", tool_name="", round_num=0, max_rounds=max_rounds,
+            text=f"{reason} -- retrying in {delay:.0f}s (attempt {attempt})",
+        ))
+
+    return _notice
+
+
+def _prefix_cache_control() -> dict:
+    """cache_control for the STABLE prefix breakpoints (tools, system).
+
+    Defaults to the 1-hour TTL: agent sessions routinely idle past the 5-minute
+    window (a test run, a review, a meeting), and one cold miss on the full
+    prefix costs far more than the 2x write premium. Set
+    ``CASCADE_CACHE_RETENTION=short`` to restore the 5-minute default.
+
+    The rolling history breakpoint stays 5-minute: Anthropic requires 1h
+    entries to precede 5m ones, and tools/system render before messages, so
+    the order is valid by construction.
+    """
+    if _long_cache_retention():
+        return {"type": "ephemeral", "ttl": "1h"}
+    return {"type": "ephemeral"}
+
+
+def _long_cache_retention() -> bool:
+    return os.getenv("CASCADE_CACHE_RETENTION", "long").lower() not in (
+        "short", "5m", "off", "0",
+    )
 
 
 def _cache_last_message(api_messages: list[dict]) -> list[dict]:
@@ -214,6 +293,9 @@ class ClaudeProvider(BaseProvider):
     def __init__(self, config: ProviderConfig):
         super().__init__(config)
         self.base_url = config.base_url or "https://api.anthropic.com/v1"
+        # Spans turns on purpose: the classic break is a tool description
+        # or system-prompt edit BETWEEN turns, invisible within one.
+        self._cache_probe = CacheProbe()
         self.client = httpx.Client(timeout=60.0)
         self._use_oauth_cli = config.api_key.startswith("sk-ant-oat01")
         self._claude_bin = shutil.which("claude")
@@ -232,11 +314,14 @@ class ClaudeProvider(BaseProvider):
         return None
 
     def _headers(self) -> dict:
-        return {
+        headers = {
             "x-api-key": self.config.api_key,
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         }
+        if _long_cache_retention():
+            headers["anthropic-beta"] = "extended-cache-ttl-2025-04-11"
+        return headers
 
     def _stream_via_cli(
         self,
@@ -337,7 +422,7 @@ class ClaudeProvider(BaseProvider):
         try:
             url = f"{self.base_url}/messages"
             api_messages = [
-                {"role": m["role"], "content": m["content"]}
+                {"role": m["role"], "content": content_for_anthropic(m)}
                 for m in messages
             ]
             payload = {
@@ -357,7 +442,7 @@ class ClaudeProvider(BaseProvider):
                 # accepts system as a string or a content-block list.
                 payload["system"] = [
                     {"type": "text", "text": system,
-                     "cache_control": {"type": "ephemeral"}},
+                     "cache_control": _prefix_cache_control()},
                 ]
 
             with self.client.stream(
@@ -408,6 +493,7 @@ class ClaudeProvider(BaseProvider):
             return self.ask(messages, system), []
         self._last_usage = None
         self._last_round_usage = None
+        self._last_rounds = None
 
         from ..tools.executor import ConcurrentToolExecutor
         from ..tools.permissions import (
@@ -424,6 +510,7 @@ class ClaudeProvider(BaseProvider):
                 provider="claude",
                 model=self.config.model,
             ),
+            on_tool_event=on_tool_event,
         )
         tool_defs = [
             {
@@ -438,9 +525,9 @@ class ClaudeProvider(BaseProvider):
         # last tool and one on the system block cache the whole stable prefix;
         # only the growing message tail pays full price each round.
         if tool_defs:
-            tool_defs[-1] = {**tool_defs[-1], "cache_control": {"type": "ephemeral"}}
+            tool_defs[-1] = {**tool_defs[-1], "cache_control": _prefix_cache_control()}
         system_blocks = (
-            [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+            [{"type": "text", "text": system, "cache_control": _prefix_cache_control()}]
             if system
             else None
         )
@@ -464,7 +551,10 @@ class ClaudeProvider(BaseProvider):
         seen_reads: dict[tuple[str, str], str] = {}
 
         text_parts = []
+        truncation_streak = 0
+        truncation_streak = 0
         for round_num in range(max_rounds):
+            self._last_rounds = round_num + 1
             self.raise_if_cancelled()
             _before = api_messages
             api_messages = _compact_anthropic_tool_results(
@@ -498,9 +588,13 @@ class ClaudeProvider(BaseProvider):
 
             url = f"{self.base_url}/messages"
             try:
-                response = self.client.post(url, json=payload, headers=self._headers())
-                response.raise_for_status()
-                data = response.json()
+                data = _post_with_retry(
+                    self.client, url, payload, self._headers(),
+                    self.raise_if_cancelled, _retry_notice(on_tool_event, max_rounds),
+                    retry_statuses=_ANTHROPIC_RETRY_STATUSES,
+                )
+            except RunCancelled:
+                raise
             except httpx.HTTPStatusError as exc:
                 raise RuntimeError(str(exc)) from exc
             except httpx.RequestError as exc:
@@ -510,6 +604,14 @@ class ClaudeProvider(BaseProvider):
             # Capture token usage: accumulate for spend, keep the final
             # round separately as the context anchor.
             round_usage = Usage.from_anthropic(data.get("usage", {}))
+            # Attribute a collapsed cache read to whatever actually changed.
+            # Silent by design when nothing did: an expired TTL is not a bug.
+            broke = self._cache_probe.observe(payload, round_usage.cache_read)
+            if broke and on_tool_event:
+                on_tool_event(ToolEvent(
+                    kind="notice", tool_name="", round_num=round_num,
+                    max_rounds=max_rounds, text=broke,
+                ))
             if round_usage.total:
                 prev = self._last_usage or Usage()
                 self._last_usage = prev.add(round_usage)
@@ -531,6 +633,54 @@ class ClaudeProvider(BaseProvider):
             # error"). Only a genuinely tool-less round ends the turn.
             if not tool_uses:
                 return "".join(text_parts), tool_log
+
+            # ...with one exception: on the REAL Anthropic API, stop_reason
+            # "max_tokens" is authoritative and means the response was cut off,
+            # so a tool_use in it may carry truncated input -- a write that
+            # silently lands short. Refuse the round and make the model
+            # re-issue. Scoped to api.anthropic.com precisely because the
+            # compat endpoints above mislabel a COMPLETE response this way;
+            # refusing theirs would resurrect the "no changes, no error" bug.
+            if data.get("stop_reason") == "max_tokens" and self._trusts_stop_reason():
+                truncation_streak += 1
+                if truncation_streak >= _TRUNCATION_ABORT:
+                    return (
+                        "".join(text_parts).rstrip()
+                        + f"\n\n[stalled: the response hit its token limit "
+                          f"{truncation_streak}x mid-tool-call -- handing off. "
+                          f"max_tokens may be too small for this work.]"
+                    ).strip(), tool_log
+                api_messages.append({"role": "assistant", "content": data["content"]})
+                api_messages.append({"role": "user", "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": use["id"],
+                        "content": (
+                            "[tool-call error] the response hit its output token "
+                            "limit, so these arguments are truncated and were NOT "
+                            "executed. Re-issue with complete arguments; split a "
+                            "large payload into smaller writes."
+                        ),
+                        "is_error": True,
+                    }
+                    for use in tool_uses
+                ]})
+                continue
+            truncation_streak = 0
+
+            # What the model said on its way to calling these tools. `text_parts`
+            # is rebuilt every round, so without this the prose from every round
+            # but the last is discarded -- publish it on the ordered event stream
+            # so the UI can interleave it and history can keep it.
+            round_text = "".join(text_parts)
+            if on_tool_event and round_text.strip():
+                on_tool_event(ToolEvent(
+                    kind="assistant_text",
+                    tool_name="",
+                    round_num=round_num,
+                    max_rounds=max_rounds,
+                    text=round_text,
+                ))
 
             # Append the assistant message with all content blocks
             api_messages.append({"role": "assistant", "content": data["content"]})
@@ -632,26 +782,30 @@ class ClaudeProvider(BaseProvider):
                         tool_input=tool_input,
                     ))
 
+                # Read de-duplication, newest-wins -- see the shared OpenAI loop:
+                # the repeat read is EXECUTED and the OLDER copy retired, so a
+                # file changed outside Cascade (the user's editor, a checkout, a
+                # formatter) cannot leave the model reading content that is gone.
                 dedup_key = _read_dedup_key(tool_name, tool_input)
-                if dedup_key is not None and dedup_key in seen_reads:
-                    result = f"[already read above: {dedup_key[1]}]"
+                superseded = seen_reads.get(dedup_key) if dedup_key else None
+                try:
+                    result = executor.execute(tool_name, tool_input)
+                except PermissionAbort as exc:
+                    return ("".join(text_parts) + f"\n\n[stopped: {exc}]").strip(), tool_log
+                if dedup_key is not None:
+                    if superseded is not None:
+                        _supersede_anthropic_read(api_messages, superseded, dedup_key[1])
+                    seen_reads[dedup_key] = tool_id
                 else:
-                    try:
-                        result = executor.execute(tool_name, tool_input)
-                    except PermissionAbort as exc:
-                        return ("".join(text_parts) + f"\n\n[stopped: {exc}]").strip(), tool_log
-                    if dedup_key is not None:
-                        seen_reads[dedup_key] = tool_id
-                    else:
-                        # A successful edit makes any cached read of that path
-                        # stale: drop its dedup keys so the next read re-fetches.
-                        edited = _invalidates_read(tool_name, tool_input)
-                        if edited is not None and seen_reads:
-                            seen_reads = {
-                                key: tid
-                                for key, tid in seen_reads.items()
-                                if key[1] != edited
-                            }
+                    # A successful edit makes any cached read of that path
+                    # stale: drop its dedup keys so the next read re-fetches.
+                    edited = _invalidates_read(tool_name, tool_input)
+                    if edited is not None and seen_reads:
+                        seen_reads = {
+                            key: tid
+                            for key, tid in seen_reads.items()
+                            if key[1] != edited
+                        }
                 self.raise_if_cancelled()
                 tool_log.append({
                     "tool": tool_name,
@@ -677,8 +831,30 @@ class ClaudeProvider(BaseProvider):
 
             api_messages.append({"role": "user", "content": tool_results})
 
-        # Exhausted rounds, return whatever text we have
-        return "".join(text_parts) if text_parts else "", tool_log
+        # Round budget exhausted. Returning bare text here meant an empty
+        # bubble and no explanation -- text_parts is rebuilt each round and the
+        # last round ended in tool calls, so it is almost always "". Say so,
+        # the way the OpenAI loop does.
+        tail = "".join(text_parts).strip()
+        # A neutral pause marker, not a "/solve" nag -- this loop has no
+        # tools-withheld synthesis, so the note still carries the pause even
+        # when the last round left some narration behind.
+        note = (
+            f"[Paused after {max_rounds} tool steps -- send another message to "
+            f"continue.]"
+        )
+        return (f"{tail}\n\n{note}" if tail else note), tool_log
+
+    def _trusts_stop_reason(self) -> bool:
+        """Whether this endpoint's stop_reason can be believed.
+
+        Only Anthropic's own API. The Anthropic-compatible cheap endpoints
+        (z.ai/GLM, Moonshot/Kimi) report "max_tokens" alongside a COMPLETE
+        tool_use, so treating their stop_reason as authoritative would drop
+        real work -- the "no changes, no error" failure this loop already
+        guards against elsewhere.
+        """
+        return "api.anthropic.com" in (self.base_url or "")
 
     def compare(self, prompt: str, system: Optional[str] = None) -> dict:
         """Generate comparison data."""

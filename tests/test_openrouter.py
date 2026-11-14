@@ -184,7 +184,11 @@ def test_openrouter_stream_pins_provider_when_preferences_set():
         list(provider.stream_single("Reply with exactly OK."))
 
     payload = mock_stream.call_args.kwargs["json"]
-    assert payload["provider"] == prefs
+    # The order is resolved per request against the model actually called, so
+    # assert the policy fields survive rather than object identity with config.
+    sent = payload["provider"]
+    assert sent["allow_fallbacks"] is True
+    assert sent["require_parameters"] is True
 
 
 def test_openrouter_stream_omits_provider_when_preferences_none():
@@ -196,7 +200,11 @@ def test_openrouter_stream_omits_provider_when_preferences_none():
         list(provider.stream_single("Reply with exactly OK."))
 
     payload = mock_stream.call_args.kwargs["json"]
-    assert "provider" not in payload
+    # With no configured preferences and no endpoint metadata, routing still
+    # gets a price sort so a fallback cannot land on the dearest host.
+    assert payload["provider"] == {
+        "allow_fallbacks": True, "require_parameters": True, "sort": "price",
+    }
 
 
 def test_openrouter_stream_sends_session_id_for_sticky_cache():
@@ -288,7 +296,11 @@ def test_openrouter_ask_with_tools_forwards_provider_preferences():
     with patch("cascade.providers.openrouter.openai_ask_with_tools", fake_loop):
         provider.ask_with_tools([{"role": "user", "content": "hi"}], tools={})
 
-    assert captured["provider_preferences"] == prefs
+    # Threaded through, but resolved for the model being called rather than
+    # forwarded verbatim: a stale order is worse than none.
+    sent = captured["provider_preferences"]
+    assert sent["allow_fallbacks"] is True
+    assert sent["require_parameters"] is True
 
 
 def test_openrouter_midstream_error_is_not_treated_as_success():
@@ -365,7 +377,11 @@ def test_openrouter_structured_response_uses_schema_and_required_provider_params
     payload = post.call_args.kwargs["json"]
     assert result["workflow"] == "recon"
     assert payload["model"] == "openai/gpt-oss-120b"
-    assert payload["provider"] == prefs
+    # The order is resolved per request against the model actually called, so
+    # assert the policy fields survive rather than object identity with config.
+    sent = payload["provider"]
+    assert sent["allow_fallbacks"] is True
+    assert sent["require_parameters"] is True
     assert payload["response_format"]["json_schema"] == {
         "name": "route",
         "strict": True,
@@ -378,7 +394,14 @@ def test_openrouter_structured_response_uses_schema_and_required_provider_params
 
 def test_openrouter_tool_loop_captures_usage_cost():
     provider = OpenRouterProvider(
-        ProviderConfig(api_key="test-key", model="openai/gpt-oss-120b")
+        # Blocking-shaped fixture + only ``post`` patched: pin the blocking
+        # transport now that streaming is the default (equivalence proven in
+        # test_transport_equivalence).
+        ProviderConfig(
+            api_key="test-key",
+            model="openai/gpt-oss-120b",
+            stream_tool_loop=False,
+        )
     )
     response = httpx.Response(
         200,
@@ -402,3 +425,142 @@ def test_openrouter_tool_loop_captures_usage_cost():
     assert log == []
     assert provider.last_usage == Usage(input=20, output=4, cost=0.0025)
     assert provider.last_cost == pytest.approx(0.0025)
+
+
+# --------------------------------------------------------------------------
+# _apply_meta: derived facts are per-MODEL and must be re-derived from the
+# operator-configured baseline on every /model switch -- never from whatever
+# the previous model's metadata happened to leave in config.
+# --------------------------------------------------------------------------
+
+
+class _FakeMeta:
+    def __init__(self, effective_context=None, price_cliff_tokens=None,
+                 supports_temperature=True):
+        self.effective_context = effective_context
+        self.recommended_order = ()
+        self.endpoints = ()
+        self.supports_temperature = supports_temperature
+        self.price_cliff_tokens = price_cliff_tokens
+
+
+def _apply_meta_with(provider, by_model):
+    """Run _apply_meta with per-model metadata; an Exception value raises."""
+    def fake_model_meta(model, base_url=None):
+        meta = by_model[model]
+        if isinstance(meta, Exception):
+            raise meta
+        return meta
+
+    with patch(
+        "cascade.providers.openrouter_meta.model_meta", side_effect=fake_model_meta
+    ), patch("cascade.providers.openrouter._META_ENABLED", True):
+        provider._apply_meta()
+
+
+def test_model_switch_rederives_the_context_window():
+    """A window discovered for the first model must not outlive it: small kept
+    for large compacts 4-8x early, large kept for small draws hard 400s."""
+    provider = OpenRouterProvider(ProviderConfig(api_key="k", model="small/model"))
+    metas = {
+        "small/model": _FakeMeta(effective_context=96_890),
+        "large/model": _FakeMeta(effective_context=1_024_000),
+    }
+    _apply_meta_with(provider, metas)
+    assert provider.config.context_window == 96_890
+
+    provider.config.model = "large/model"
+    _apply_meta_with(provider, metas)
+    assert provider.config.context_window == 1_024_000
+
+
+def test_model_switch_clears_a_derived_window_when_the_new_model_has_none():
+    provider = OpenRouterProvider(ProviderConfig(api_key="k", model="small/model"))
+    metas = {
+        "small/model": _FakeMeta(effective_context=96_890),
+        "unknown/model": _FakeMeta(effective_context=None),
+    }
+    _apply_meta_with(provider, metas)
+    assert provider.config.context_window == 96_890
+
+    provider.config.model = "unknown/model"
+    _apply_meta_with(provider, metas)
+    # Back to the configured default (None -> budget.window_for resolves it),
+    # not the previous model's derivation.
+    assert provider.config.context_window is None
+
+
+def test_a_configured_window_survives_model_switches():
+    """An operator pin outlives every switch; metadata never overrides it."""
+    provider = OpenRouterProvider(
+        ProviderConfig(api_key="k", model="small/model", context_window=32_768)
+    )
+    metas = {
+        "small/model": _FakeMeta(effective_context=96_890),
+        "large/model": _FakeMeta(effective_context=1_024_000),
+    }
+    _apply_meta_with(provider, metas)
+    assert provider.config.context_window == 32_768
+
+    provider.config.model = "large/model"
+    _apply_meta_with(provider, metas)
+    assert provider.config.context_window == 32_768
+
+
+def test_meta_failure_is_retried_after_the_cooldown():
+    """A failed metadata fetch must not freeze the model's derivations.
+
+    Latching _meta_model before the fetch succeeded meant one transient blip
+    kept sending temperature to a reasoning model forever (which, with
+    require_parameters, filters out every endpoint). The latch now reopens on
+    failure, behind a cooldown so an outage costs one attempt a minute.
+    """
+    provider = OpenRouterProvider(
+        ProviderConfig(api_key="k", model="openai/gpt-5.6-luna")
+    )
+
+    class _Meta:
+        effective_context = 500_000
+        recommended_order = ()
+        endpoints = ()
+        supports_temperature = False
+        price_cliff_tokens = None
+
+    calls: list[str] = []
+
+    def flaky(model, base_url=None):
+        calls.append(model)
+        return None if len(calls) == 1 else _Meta()
+
+    with patch(
+        "cascade.providers.openrouter_meta.model_meta", side_effect=flaky
+    ), patch("cascade.providers.openrouter._META_ENABLED", True):
+        provider._apply_meta()
+        assert provider._send_temperature is True  # failure left the default
+        provider._apply_meta()  # still cooling down: no second fetch
+        assert len(calls) == 1
+        provider._meta_retry_at = 0.0  # cooldown elapses
+        provider._apply_meta()
+        assert len(calls) == 2
+        assert provider._send_temperature is False  # derivation recovered
+
+
+def test_meta_failure_on_switch_restores_the_configured_defaults():
+    """The docstring's contract: a failed fetch leaves the CONFIGURED defaults,
+    not the previous model's derived window and cliff."""
+    provider = OpenRouterProvider(ProviderConfig(api_key="k", model="openai/gpt-5.6-luna"))
+    metas = {
+        "openai/gpt-5.6-luna": _FakeMeta(
+            effective_context=1_050_000, price_cliff_tokens=272_000
+        ),
+        "xiaomi/mimo-2": RuntimeError("metadata endpoint down"),
+    }
+    _apply_meta_with(provider, metas)
+    assert provider.config.context_window == 1_050_000
+    assert provider.config.price_cliff_tokens == 272_000
+
+    provider.config.model = "xiaomi/mimo-2"
+    _apply_meta_with(provider, metas)
+    assert provider.config.context_window is None
+    assert provider.config.price_cliff_tokens is None
+    assert provider._send_temperature is True

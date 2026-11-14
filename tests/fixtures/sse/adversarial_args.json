@@ -1,0 +1,23 @@
+{
+  "id": "gen-1",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "call_adv",
+            "type": "function",
+            "function": {
+              "name": "write_file",
+              "arguments": "{\"file\": \"café/notes.txt\", \"token\": \"\\u00e9-lit\", \"n\": 3}"
+            }
+          }
+        ]
+      },
+      "finish_reason": "tool_calls"
+    }
+  ]
+}

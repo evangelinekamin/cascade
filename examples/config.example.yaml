@@ -32,7 +32,7 @@ defaults:
 # OpenRouter upstream endpoint, not a separate Cascade provider.
 orchestration:
   enabled: true
-  modes: [design, plan, build, test]
+  modes: [plan, build, test]
   router_provider: openrouter
   router_model: openai/gpt-oss-120b
   recon_provider: openrouter

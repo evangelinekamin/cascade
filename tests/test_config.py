@@ -6,6 +6,12 @@ from unittest.mock import patch
 
 from cascade.auth import DetectedCredential
 from cascade.config import ConfigManager
+from cascade.models import (
+    DEFAULT_MODELS,
+    ESCALATION_TARGETS,
+    MODE_BINDINGS,
+    ROUTER_MODEL,
+)
 
 
 def _fake_cred(provider: str, token: str) -> DetectedCredential:
@@ -31,7 +37,7 @@ def test_get_default_provider():
         manager = ConfigManager(str(config_path))
         
         default = manager.get_default_provider()
-        assert default == "gemini"
+        assert default == "kimi"
 
 
 def test_mode_config_defaults_follow_builtin_mapping():
@@ -40,9 +46,8 @@ def test_mode_config_defaults_follow_builtin_mapping():
         config_path = Path(tmpdir) / "config.yaml"
         manager = ConfigManager(str(config_path))
 
-        assert manager.get_mode_provider("design") == "gemini"
         assert manager.get_mode_provider("plan") == "claude"
-        assert manager.get_mode_provider("build") == "openai"
+        assert manager.get_mode_provider("build") == "openrouter"
         assert manager.get_mode_provider("test") == "openrouter"
 
 
@@ -52,11 +57,11 @@ def test_get_model_for_respects_mode_override():
         config_path = Path(tmpdir) / "config.yaml"
         manager = ConfigManager(str(config_path))
 
-        manager.data["modes"]["design"]["provider"] = "openrouter"
-        manager.data["modes"]["design"]["model"] = "kwaipilot/kat-coder-pro-v2"
+        manager.data["modes"]["plan"]["provider"] = "openrouter"
+        manager.data["modes"]["plan"]["model"] = "kwaipilot/kat-coder-pro-v2"
 
-        assert manager.get_model_for("openrouter", "design") == "kwaipilot/kat-coder-pro-v2"
-        assert manager.get_model_for("openrouter", "test") == "qwen/qwen3.5-9b"
+        assert manager.get_model_for("openrouter", "plan") == "kwaipilot/kat-coder-pro-v2"
+        assert manager.get_model_for("openrouter", "test") == MODE_BINDINGS["test"]["model"]
 
 
 def test_openrouter_default_exposes_ultrafast_fast_model():
@@ -93,12 +98,48 @@ def test_get_available_modes_uses_configured_mode_providers():
         config_path = Path(tmpdir) / "config.yaml"
         manager = ConfigManager(str(config_path))
 
-        manager.data["modes"]["design"]["provider"] = "openrouter"
-        manager.data["modes"]["plan"]["provider"] = "openrouter"
+        manager.data["modes"]["plan"]["provider"] = "claude"
 
         available = manager.get_available_modes({"openrouter"})
 
-        assert available == ("design", "plan", "test")
+        assert available == ("build", "test")
+
+
+def test_leftover_design_keys_still_load():
+    """An older user config keeps a modes.design block and prompts.design_md_path.
+
+    Design was removed; parsing must ignore the leftovers rather than raise, so
+    a config file that predates the removal still opens.
+    """
+    import yaml
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        config_path = Path(tmpdir) / "config.yaml"
+        config_path.write_text(yaml.safe_dump({
+            "defaults": {"provider": "claude"},
+            "modes": {
+                "design": {"provider": "kimi", "model": "kimi-k2.5-thinking"},
+                "plan": {"provider": "claude"},
+            },
+            "prompts": {
+                "use_default_system_prompt": True,
+                "design_md_path": "/tmp/design.md",
+                "include_design_language": True,
+            },
+            "orchestration": {"modes": ["design", "plan", "build", "test"]},
+        }))
+
+        manager = ConfigManager(str(config_path))
+
+        assert manager.get_default_provider() == "claude"
+        assert manager.get_mode_provider("plan") == "claude"
+        assert manager.get_available_modes({"claude"}) == ("plan",)
+        assert manager.get_default_mode_for_provider("claude") == "plan"
+        # An unbound provider resolves to build, never to the removed mode.
+        assert manager.get_default_mode_for_provider("kimi") == "build"
+        # The stale keys survive untouched but drive nothing.
+        assert manager.get_prompt_config()["use_default_system_prompt"] is True
+        assert "design" not in dict(MODE_BINDINGS)
 
 
 def test_env_var_resolution():
@@ -278,18 +319,20 @@ def test_default_template_leaves_big_api_providers_at_default_window():
             assert "context_window" not in manager.data["providers"][name]
 
 
-def test_default_template_openrouter_pins_good_quant_hosts():
+def test_default_template_leaves_host_order_to_live_metadata():
     """The openrouter template pins good-quant fast upstream hosts."""
     with tempfile.TemporaryDirectory() as tmpdir:
         config_path = Path(tmpdir) / "config.yaml"
         manager = ConfigManager(str(config_path))
 
         prefs = manager.data["providers"]["openrouter"]["provider_preferences"]
-        assert prefs == {
-            "order": ["Baidu", "Fireworks", "Alibaba"],
-            "allow_fallbacks": True,
-            "require_parameters": True,
-        }
+        assert prefs["allow_fallbacks"] is True
+        assert prefs["require_parameters"] is True
+        # No static host order: it is computed per request from live endpoint
+        # metadata, because one order is only right for one model and this
+        # lane runs several. A baked-in list goes stale and, worse, goes inert
+        # for every model its hosts do not serve.
+        assert "order" not in prefs
 
 
 def test_get_provider_config_reads_provider_preferences():
@@ -303,11 +346,10 @@ def test_get_provider_config_reads_provider_preferences():
 
         config = manager.get_provider_config("openrouter")
         assert config is not None
-        assert config.provider_preferences == {
-            "order": ["Baidu", "Fireworks", "Alibaba"],
-            "allow_fallbacks": True,
-            "require_parameters": True,
-        }
+        assert (
+            config.provider_preferences
+            == manager.data["providers"]["openrouter"]["provider_preferences"]
+        )
 
 
 def test_provider_config_defaults_provider_preferences_to_none():
@@ -333,7 +375,7 @@ def test_get_bulk_model_defaults_to_frontier_model_not_fast_model():
         manager = ConfigManager(str(config_path))
 
         assert manager.data["providers"]["openrouter"]["fast_model"] == "stepfun/step-3.7-flash"
-        assert manager.get_bulk_model("openrouter") == "qwen/qwen3.5-9b"
+        assert manager.get_bulk_model("openrouter") == DEFAULT_MODELS["openrouter"]
 
 
 def test_get_bulk_model_prefers_explicit_bulk_model():
@@ -352,11 +394,16 @@ def test_get_escalation_target_reads_provider_escalate_to():
         config_path = Path(tmpdir) / "config.yaml"
         manager = ConfigManager(str(config_path))
 
-        # unset by default -> None (escalate within the same provider)
-        assert manager.get_escalation_target("openrouter") is None
+        # openrouter ships with a cross-provider handoff; other providers are
+        # unset -> None (escalate within the same provider)
+        assert (
+            manager.get_escalation_target("openrouter")
+            == (ESCALATION_TARGETS["openrouter"], "")
+        )
+        assert manager.get_escalation_target("claude") is None
         # a provider name -> the cross-provider handoff target
-        manager.data["providers"]["openrouter"]["escalate_to"] = "claude"
-        assert manager.get_escalation_target("openrouter") == "claude"
+        manager.data["providers"]["openrouter"]["escalate_to"] = "gemini"
+        assert manager.get_escalation_target("openrouter") == ("gemini", "")
 
 
 def test_memory_config_defaults():
@@ -394,11 +441,15 @@ def test_permission_config_defaults_to_popup_free_auto():
         cfg = manager.get_permissions_config()
 
         assert cfg["posture"] == "auto"
+        # The reviewer is pinned to a fast, always-reachable model. Left
+        # empty it resolved through whatever provider the user was running,
+        # and when that was unreachable the auto posture's whole middle tier
+        # collapsed into "deny everything ambiguous".
         assert cfg["reviewer"] == {
             "enabled": True,
-            "provider": "",
-            "model": "",
-            "timeout": 10.0,
+            "provider": "openrouter",
+            "model": ROUTER_MODEL,
+            "timeout": 25.0,
         }
 
 
@@ -428,26 +479,30 @@ def test_permission_config_accepts_yolo_and_sanitizes_reviewer():
         }
 
 
-def test_orchestration_defaults_use_cerebras_through_openrouter():
+def test_orchestration_defaults_route_through_openrouter():
+    """Models come from cascade/models.py; restating them here just rots."""
+    from cascade.models import FAST_MODELS, RECON_MODEL, ROUTER_MODEL
+
     with tempfile.TemporaryDirectory() as tmpdir:
         manager = ConfigManager(str(Path(tmpdir) / "config.yaml"))
 
         cfg = manager.get_orchestration_config()
 
         assert cfg["enabled"] is True
-        assert cfg["modes"] == ["design", "plan", "build", "test"]
+        assert cfg["modes"] == ["plan", "build", "test"]
         assert cfg["router_provider"] == "openrouter"
-        assert cfg["router_model"] == "openai/gpt-oss-120b"
+        assert cfg["router_model"] == ROUTER_MODEL
         assert cfg["recon_provider"] == "openrouter"
-        assert cfg["recon_model"] == "openai/gpt-oss-120b"
+        assert cfg["recon_model"] == RECON_MODEL
         assert cfg["fast_provider"] == "openrouter"
-        assert cfg["fast_model"] == "stepfun/step-3.7-flash"
+        assert cfg["fast_model"] == FAST_MODELS["openrouter"]
         assert cfg["fast_provider_preferences"] == {
             "allow_fallbacks": True,
             "require_parameters": True,
         }
+        # No pinned `order`: _prefs_for computes it per request from live
+        # endpoint metadata, so anything set here would be silently overwritten.
         assert cfg["provider_preferences"] == {
-            "order": ["cerebras"],
             "allow_fallbacks": True,
             "require_parameters": True,
         }
@@ -465,5 +520,169 @@ def test_orchestration_config_sanitizes_modes_preferences_and_rounds():
         cfg = manager.get_orchestration_config()
 
         assert cfg["modes"] == ["build"]
-        assert cfg["provider_preferences"]["order"] == ["cerebras"]
+        # A malformed preferences value falls back to the built-in default,
+        # which deliberately carries no host pin: it backstops every lane
+        # without its own preferences, and a pinned host would follow models
+        # it was never chosen for.
+        assert cfg["provider_preferences"] == {
+            "allow_fallbacks": True,
+            "require_parameters": True,
+        }
         assert cfg["recon_max_rounds"] == 40  # clamped to the ceiling
+
+
+def test_stream_tool_loop_defaults_on():
+    """The streaming tool loop is the out-of-box transport for every
+    OpenAI-compatible lane: transport equivalence is differential-tested, so
+    streaming is the safe default and it closes the 524 window."""
+    from cascade.providers.base import ProviderConfig
+
+    assert ProviderConfig(api_key="k", model="m").stream_tool_loop is True
+
+
+def test_get_provider_config_defaults_stream_tool_loop_on():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = ConfigManager(str(Path(tmpdir) / "config.yaml"))
+        # local is keyless (requires_key False); enable it so a config resolves.
+        manager.data["providers"]["local"]["enabled"] = True
+
+        cfg = manager.get_provider_config("local")
+
+        assert cfg is not None
+        assert cfg.stream_tool_loop is True
+
+
+def test_get_provider_config_honors_explicit_stream_tool_loop_off():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = ConfigManager(str(Path(tmpdir) / "config.yaml"))
+        manager.data["providers"]["local"]["enabled"] = True
+        manager.data["providers"]["local"]["stream_tool_loop"] = False
+
+        cfg = manager.get_provider_config("local")
+
+        assert cfg is not None
+        assert cfg.stream_tool_loop is False
+
+
+def test_mcp_servers_empty_by_default():
+    """A fresh config exposes no MCP servers -- the client stays inert."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = ConfigManager(str(Path(tmpdir) / "config.yaml"))
+        assert manager.get_mcp_servers_config() == {}
+
+
+def test_mcp_servers_returns_configured_specs():
+    """Configured servers come back as a name -> spec mapping."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = ConfigManager(str(Path(tmpdir) / "config.yaml"))
+        manager.data["mcp_servers"] = {
+            "homelab": {"command": "homelab-mcp", "args": ["--stdio"]},
+            "bogus": "not-a-dict",
+        }
+        servers = manager.get_mcp_servers_config()
+        assert servers["homelab"]["command"] == "homelab-mcp"
+        # Non-dict specs are dropped rather than handed to the registry.
+        assert "bogus" not in servers
+
+
+def test_lane_routing_defaults_split_latency_from_throughput():
+    """Short lanes sort for latency; long-output lanes for throughput."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = ConfigManager(str(Path(tmpdir) / "config.yaml"))
+        orchestration = manager.get_orchestration_config()
+
+    # A router round emits a few dozen tokens, so time-to-first-token is its
+    # whole latency -- and a tool loop pays that again every round.
+    assert orchestration["router_provider_preferences"]["sort"] == "latency"
+    # Recon emits a briefing, so throughput dominates.
+    assert orchestration["recon_provider_preferences"]["sort"] == "throughput"
+
+
+def test_an_unset_lane_inherits_the_global_routing_block():
+    import yaml
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        config_path = Path(tmpdir) / "config.yaml"
+        config_path.write_text(yaml.safe_dump({
+            "orchestration": {"provider_preferences": {"order": ["novita"]}},
+        }))
+        orchestration = ConfigManager(str(config_path)).get_orchestration_config()
+
+    # Never configured a worker block, so it follows the global one.
+    assert orchestration["worker_provider_preferences"] == {"order": ["novita"]}
+
+
+def test_an_explicit_global_outranks_the_builtin_lane_default():
+    """Setting provider_preferences must not be silently ignored by a lane."""
+    import yaml
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        config_path = Path(tmpdir) / "config.yaml"
+        config_path.write_text(yaml.safe_dump({
+            "orchestration": {"provider_preferences": {"sort": "price"}},
+        }))
+        orchestration = ConfigManager(str(config_path)).get_orchestration_config()
+
+    assert orchestration["router_provider_preferences"] == {"sort": "price"}
+
+
+def test_a_lane_block_beats_both():
+    import yaml
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        config_path = Path(tmpdir) / "config.yaml"
+        config_path.write_text(yaml.safe_dump({
+            "orchestration": {
+                "provider_preferences": {"sort": "price"},
+                "router_provider_preferences": {"sort": "latency"},
+            },
+        }))
+        orchestration = ConfigManager(str(config_path)).get_orchestration_config()
+
+    assert orchestration["router_provider_preferences"] == {"sort": "latency"}
+    # ...and the lanes that were not named still follow the global.
+    assert orchestration["worker_provider_preferences"] == {"sort": "price"}
+
+
+def test_every_routing_lane_resolves_to_a_dict():
+    from cascade.config import ROUTING_LANES
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = ConfigManager(str(Path(tmpdir) / "config.yaml"))
+        orchestration = manager.get_orchestration_config()
+
+    for lane in ROUTING_LANES:
+        assert isinstance(orchestration[f"{lane}_provider_preferences"], dict), lane
+
+
+def _lane_config(orchestration, provider_block=None):
+    from cascade.config import ConfigManager
+
+    config = ConfigManager.__new__(ConfigManager)
+    config.data = {
+        "providers": {"openrouter": {"model": "frontier", **(provider_block or {})}},
+        "orchestration": orchestration,
+    }
+    return config
+
+
+def test_get_escalation_lane_prefers_orchestration():
+    config = _lane_config(
+        {"escalation_provider": "openrouter", "escalation_model": "openai/gpt-5.6-luna"},
+        provider_block={"escalate_to": "claude"},
+    )
+    assert config.get_escalation_lane("openrouter") == ("openrouter", "openai/gpt-5.6-luna")
+
+
+def test_get_escalation_lane_falls_back_to_escalate_to():
+    config = _lane_config({}, provider_block={"escalate_to": "claude"})
+    assert config.get_escalation_lane("openrouter") == ("claude", "")
+
+
+def test_get_escalation_lane_is_none_when_unconfigured():
+    assert _lane_config({}).get_escalation_lane("openrouter") is None
+
+
+def test_get_escalation_lane_model_only_defaults_to_openrouter():
+    config = _lane_config({"escalation_model": "openai/gpt-5.6-luna"})
+    assert config.get_escalation_lane("openrouter") == ("openrouter", "openai/gpt-5.6-luna")

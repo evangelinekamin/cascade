@@ -4,6 +4,7 @@ Gets providers, config, hooks, tools for free via the CLI app.
 """
 
 import asyncio
+import json
 import os
 import sys
 from collections import OrderedDict
@@ -14,7 +15,7 @@ from textual.binding import Binding
 from .history import BranchingSession, HistoryDB
 from .state import CascadeState, ProviderChanged, ThinkingChanged
 from .swarm.lifecycle import RunLedger
-from .theme import MODES, get_provider_theme
+from .theme import MODES, get_default_mode, theme_variables
 
 _TITLE_SPINNER_FRAMES = "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f"
 _OSC_TITLE = "\x1b]0;{title}\x07"
@@ -101,7 +102,8 @@ class CascadeTUI(App):
             if isinstance(configured_mode, str) and configured_mode in MODES:
                 self.state.mode = configured_mode
             else:
-                self.state.mode = get_provider_theme(default_provider).default_mode
+                self.state.mode = get_default_mode(default_provider)
+
             prov = cli_app.providers.get(default_provider)
             if prov is not None:
                 model = cli_app.config.get_model_for(default_provider, self.state.mode, fast=False)
@@ -116,14 +118,31 @@ class CascadeTUI(App):
         # Resolve cwd and branch
         import subprocess
         self.state.cwd = os.getcwd()
+        self.project_root = self.state.cwd
         try:
             branch = subprocess.run(
                 ["git", "branch", "--show-current"],
                 capture_output=True, text=True, timeout=2,
             ).stdout.strip()
             self.state.branch = branch or "main"
+            root = subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            ).stdout.strip()
+            if root:
+                self.project_root = root
         except Exception:
             self.state.branch = ""
+        try:
+            self.project_launch_count = self.db.increment_project_launch(self.project_root)
+        except Exception:
+            self.project_launch_count = 2
+
+    def get_css_variables(self) -> dict[str, str]:
+        """Expose the canonical palette to every Textual stylesheet."""
+        return {**super().get_css_variables(), **theme_variables()}
 
     def on_mount(self) -> None:
         self.state.bind(self)
@@ -405,8 +424,83 @@ class CascadeTUI(App):
         except Exception:
             pass
 
-    def record_message(self, role: str, content: str, token_count: int = 0) -> None:
-        """Record a message to the history database."""
+    def begin_turn(self, role: str) -> str:
+        """Open a turn row before any work happens. Returns its message id.
+
+        Everything the turn produces is appended to this row as it happens, so
+        a process killed mid-turn leaves the work on disk rather than losing
+        it. The row stays 'running' until finish_turn, which is how a resumed
+        session can tell an interrupted turn from a finished one.
+        """
+        self.ensure_session()  # a turn row needs a session to belong to
+        provider = "" if role in {"user", "system", "assistant"} else role
+        return self.get_branching_session().add_message(
+            role=role, content="", provider=provider, status="running",
+        )
+
+    def record_turn_part(self, message_id: str, seq: int, part: dict) -> None:
+        """Append one part of an in-flight turn, committed immediately."""
+        if message_id and part:
+            self.db.append_message_part(message_id, seq, part)
+
+    def finish_turn(
+        self,
+        message_id: str,
+        content: str,
+        token_count: int = 0,
+        metadata: "dict | None" = None,
+    ) -> None:
+        """Close a turn row: store its prose, its facts, and mark it done.
+
+        ``metadata`` carries the per-turn facts only known once the turn is
+        over -- which model produced it, and where its cost figure came from.
+        They are merged onto whatever the row already holds, so the branching
+        bookkeeping written at begin_turn survives.
+
+        The merge writes the messages table directly because ``HistoryDB`` has
+        no metadata writer and that module is not this pass's to change; the
+        natural home for this is a ``merge_message_metadata`` there.
+        """
+        if not message_id:
+            return
+        self.db.complete_message(message_id, content, token_count)
+        facts = {key: value for key, value in (metadata or {}).items() if value}
+        if not facts:
+            return
+        try:
+            connection = self.db._conn
+            row = connection.execute(
+                "SELECT metadata FROM messages WHERE id = ?", (message_id,),
+            ).fetchone()
+            stored = json.loads(row["metadata"]) if row else {}
+            connection.execute(
+                "UPDATE messages SET metadata = ? WHERE id = ?",
+                (json.dumps({**stored, **facts}), message_id),
+            )
+            connection.commit()
+        except Exception:
+            # A turn's prose is already safely on disk; a lost label is a
+            # degraded row, not a lost one.
+            pass
+
+    def record_message(
+        self,
+        role: str,
+        content: str,
+        token_count: int = 0,
+        parts: "list[dict] | None" = None,
+        metadata: "dict | None" = None,
+    ) -> None:
+        """Record a message to the history database.
+
+        ``parts`` is the turn's ordered narration and tool calls (see
+        :mod:`cascade.transcript`). ``content`` stays the turn's prose, which
+        is what a resumed conversation replays to the model; the parts carry
+        the steps behind it so the scrollback can be rebuilt in true order.
+        ``metadata`` carries extra per-message facts (e.g. attached image
+        references) merged onto the stored row; image bytes are never stored,
+        only the path/url references.
+        """
         session = self.ensure_session()
         branching = self.get_branching_session()
         provider = ""
@@ -414,12 +508,15 @@ class CascadeTUI(App):
             provider = role
         elif role == "assistant":
             provider = session.get("provider", "")
-        branching.add_message(
+        message_id = branching.add_message(
             role=role,
             content=content,
             provider=provider,
             token_count=token_count,
+            metadata=metadata,
         )
+        if parts:
+            self.db.add_message_parts(message_id, list(parts))
 
         # Persist the model that actually produced this provider turn, so
         # /resume lands back on the last-used model (not the mode default).

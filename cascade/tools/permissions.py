@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import tempfile
 import threading
 from collections import deque
 from dataclasses import dataclass
@@ -82,6 +83,13 @@ SACRED_PATTERNS = (
     ".env",
     "credentials",
     "authorized_keys",
+    # OAuth stores of the subscription lanes: Codex CLI and Cascade's own
+    # tokens, Antigravity's Google token, Gemini CLI's oauth_creds.json. No
+    # trailing slash on the directories: `cp -r ~/.codex /tmp/x` names one bare.
+    "/.codex",
+    "/.config/cascade",
+    "acp_token.json",
+    "/.gemini",
 )
 
 # Shell interpreters that execute their stdin/argument as code. Piping
@@ -201,13 +209,153 @@ PREAPPROVED_FETCH_DOMAINS = (
 # of a `>|` / `N>|` noclobber-override redirect is NOT a pipe.
 _SHELL_SPLIT = re.compile(r"(?<![|>&\d])\|(?!\|)|\|\||&&|;|\n")
 
+# External MCP tools live under this namespace. They run arbitrary code on the
+# user's own servers (shuttle_delete, deploy_server), so they can never be
+# trusted the way a builtin read/write tool is -- see _is_mcp_tool's use.
+_MCP_TOOL_PREFIX = "mcp__"
+
 _RULE_RE = re.compile(r"^\s*([A-Za-z_][\w-]*)\s*(?:\((.*)\))?\s*$")
+
+
+def _is_mcp_tool(tool_name: str) -> bool:
+    """True for an ``mcp__<server>__<tool>`` external MCP client tool."""
+    return tool_name.startswith(_MCP_TOOL_PREFIX)
 
 # Escalation bounds for deny-and-continue in unattended lanes (rtk /
 # Claude Code numbers): a compromised or confused agent grinding against
 # the gate gets stopped, one honest false positive does not kill a run.
 MAX_CONSECUTIVE_DENIALS = 3
 MAX_TOTAL_DENIALS = 20
+
+# What to do INSTEAD, per blocking rule. A denial that only says "no" invites
+# the model to retry variations of the same blocked shape until it burns the
+# consecutive-denial budget (three tries) and the whole turn aborts. Naming the
+# permitted alternative turns a dead end into a redirect.
+_REMEDIES: dict[str, str] = {
+    "opaque-shell": (
+        "Inline interpreter code cannot be reviewed before it runs. Write the "
+        "code to a file with write_file and then run that file "
+        "(e.g. `python3 script.py`)."
+    ),
+    "workspace": (
+        "Keep writes inside the working directory; use a relative path under "
+        "it rather than an absolute path outside it."
+    ),
+    "never-auto": (
+        "This action is blocked outright. Take a different approach -- do not "
+        "retry a variation of the same command."
+    ),
+    "network": (
+        "This host is not pre-approved for fetching. Use web_search to find "
+        "the information instead, or work from a source already on disk -- "
+        "re-fetching the same host will be refused again."
+    ),
+}
+
+
+def remedy_for_rule(rule: str) -> str:
+    """The permitted alternative to a blocked action, or '' when there is none."""
+    return _REMEDIES.get(rule, "")
+
+
+# What the USER can do, per blocking rule. The model-facing remedies above tell
+# an agent what to try instead; these tell the person watching the ledger how to
+# lift the block, because a popup-free gate still owes them the second half of
+# the Forgiveness principle -- state the problem AND the action to take.
+# Accuracy matters more than helpfulness here: yolo is evaluated after the deny
+# rules and the root/home circuit breaker, so neither of those may be described
+# as a posture away from running.
+_USER_REMEDIES: dict[str, str] = {
+    "sacred": "/permissions posture yolo allows this session",
+    "never-auto": "/permissions posture yolo allows this session",
+    "opaque-shell": "/permissions posture yolo allows this session",
+    "workspace": "/permissions posture yolo allows this session",
+    "network": "/permissions posture yolo allows this session",
+    "mcp": "allow this tool in permissions.yaml, or /permissions posture yolo",
+    "ask-rule": "drop the matching ask rule from permissions.yaml",
+    "deny-rule": "only removing the deny rule in permissions.yaml lifts this",
+    "circuit-breaker": "nothing lifts this; run the command yourself if you meant it",
+    "posture": "/permissions posture auto restores the default gate",
+}
+
+
+def user_remedy_for_rule(rule: str) -> str:
+    """How the user lifts a block, or '' when the rule is unknown."""
+    return _USER_REMEDIES.get(rule, "")
+
+
+# Every reason string the engine authors, paired with the rule that authored
+# it. The ledger needs the rule to name a remedy, but the executor puts only
+# the prose on the wire, so the mapping lives here beside the verdicts rather
+# than being guessed downstream from words like "denied".
+_RULE_BY_REASON: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^deny rule\b"), "deny-rule"),
+    (re.compile(r"^recursive deletion of filesystem root/home"), "circuit-breaker"),
+    (re.compile(r"^touches protected path\b"), "sacred"),
+    (re.compile(r"^external MCP tool requires review"), "mcp"),
+    (re.compile(r"^review rule\b"), "ask-rule"),
+    (re.compile(r"^fetch from\b"), "network"),
+    (re.compile(r"^dangerous shell construct\b"), "never-auto"),
+    (re.compile(r"^recursive rm on\b"), "never-auto"),
+    (re.compile(r"^opaque shell\b"), "opaque-shell"),
+    (re.compile(r"outside workspace\b"), "workspace"),
+    (re.compile(r"^(?:readonly|safe) posture\b"), "posture"),
+    # No entry for "escalation": the executor aborts the turn on that verdict
+    # before an error envelope exists, so there is no row it could describe.
+)
+
+# The executor's denial envelope, for both the original and the
+# hook-transformed call. Recognising the envelope -- rather than the word
+# "denied" anywhere in a payload -- is what keeps a tool that merely PRINTS
+# "denied" from being drawn as a refusal.
+_DENIAL_ENVELOPE = re.compile(
+    r"^(?:Transformed t|T)ool '(?P<tool>[^']+)' not permitted: (?P<detail>.+)$",
+    re.S,
+)
+
+
+@dataclass(frozen=True)
+class Denial:
+    """A blocked action, as the gate itself described it."""
+
+    tool: str
+    rule: str
+    reason: str
+    remedy: str
+
+
+def rule_for_reason(reason: str) -> str:
+    """The rule that authored *reason*, or '' when nothing here wrote it."""
+    text = (reason or "").strip()
+    for pattern, rule in _RULE_BY_REASON:
+        if pattern.search(text):
+            return rule
+    return ""
+
+
+def denial_from_error(error_text: str) -> Optional[Denial]:
+    """Recover the gate's own decision from a denied tool result.
+
+    Returns None for anything that is not a permission denial, including a
+    tool result or OS error that happens to contain the word "denied".
+    """
+    match = _DENIAL_ENVELOPE.match((error_text or "").strip())
+    if not match:
+        return None
+    # Strip what was appended after the verdict: the background reviewer's
+    # note (" — ...") and the model-facing remedy or escalation warning
+    # (". ..."). What is left is the reason the engine wrote.
+    detail = match.group("detail").split(" — ", 1)[0]
+    reason = detail.split(". ", 1)[0].strip().rstrip(".")
+    rule = rule_for_reason(reason)
+    if not rule:
+        return None
+    return Denial(
+        tool=match.group("tool"),
+        rule=rule,
+        reason=reason,
+        remedy=user_remedy_for_rule(rule),
+    )
 
 
 @dataclass(frozen=True)
@@ -271,6 +419,19 @@ def _path_hits_sacred(path: str) -> Optional[str]:
     for pattern in SACRED_PATTERNS:
         if pattern in candidate:
             return pattern
+    return None
+
+
+def _arguments_hit_sacred(arguments: dict) -> Optional[str]:
+    """Return the sacred pattern any string-valued argument hits, if any.
+
+    MCP tool schemas use arbitrary key names (``cmd``, ``target``, ``filepath``,
+    ...), so the credential floor cannot rely on the conventional primary arg:
+    every top-level string value is checked against SACRED_PATTERNS.
+    """
+    for value in arguments.values():
+        if isinstance(value, str) and (hit := _path_hits_sacred(value)):
+            return hit
     return None
 
 
@@ -636,6 +797,38 @@ class PermissionEngine:
         if self._posture == "yolo":
             return Verdict("allow", "yolo posture", "yolo")
 
+        # External MCP tools: an mcp__<server>__<tool> runs arbitrary code on
+        # the user's own servers. It classifies as a write, but its primary
+        # argument is neither a path nor a shell command, so the sacred and
+        # workspace floors never fire and it would AUTO-APPROVE under the auto
+        # posture -- unacceptable for arbitrary external code. Force every such
+        # tool through background review, unless the user has explicitly
+        # allow-listed that exact tool (the opt-in escape hatch). Deny rules and
+        # the root/home circuit breaker above still win; yolo above still
+        # bypasses. Unknown external namespace -> review, fail-safe.
+        if _is_mcp_tool(tool_name):
+            for rule in self._allow:
+                if rule.matches(tool_name, primary):
+                    # An allow rule opts a trusted tool into auto-approve, but it
+                    # must NOT void the credential floor. Scan every string
+                    # argument (not just the primary -- mcp schemas name their
+                    # keys freely) so an allow-listed mcp tool still reviews when
+                    # it reaches for ~/.ssh, ~/.env and the like.
+                    if sacred_hit := _arguments_hit_sacred(arguments):
+                        return Verdict(
+                            "review",
+                            f"touches protected path ({sacred_hit})",
+                            "sacred",
+                        )
+                    return Verdict("allow", f"allow rule {rule.tool}", "allow-rule")
+            if self._posture == "readonly":
+                return Verdict(
+                    "deny", "readonly posture blocks mutations", "posture",
+                )
+            return Verdict(
+                "review", "external MCP tool requires review", "mcp",
+            )
+
         # Secret/config paths require review before read-only auto-approval.
         if not is_fetch:
             if is_shell:
@@ -751,12 +944,21 @@ class PermissionEngine:
         return not (tool is not None and tool.is_read_only)
 
     def _in_workspace(self, path: str) -> bool:
+        """True when *path* is somewhere an agent may freely write.
+
+        The working directory, plus the system temp directory: scratch files
+        are exactly what /tmp is for, nothing there is precious, and refusing
+        them only teaches the model to write scratch data into the repo.
+        """
         try:
             resolved = Path(path).expanduser().resolve()
         except (OSError, ValueError):
             return False
         root = self._workspace_root
-        return resolved == root or root in resolved.parents
+        if resolved == root or root in resolved.parents:
+            return True
+        scratch = Path(tempfile.gettempdir()).resolve()
+        return scratch in resolved.parents
 
     # -- resolution (background review, escalation, audit) ---------------
 
@@ -840,16 +1042,28 @@ class PermissionEngine:
         with self._lock:
             self.consecutive_denials += 1
             self.total_denials += 1
-            escalated = (
-                self.consecutive_denials >= MAX_CONSECUTIVE_DENIALS
-                or self.total_denials >= MAX_TOTAL_DENIALS
-            )
-        if escalated:
+            escalated = self.consecutive_denials >= MAX_CONSECUTIVE_DENIALS
+            runaway = self.total_denials >= MAX_TOTAL_DENIALS
+        if runaway:
+            # Far backstop: a model still hammering blocked actions after
+            # MAX_TOTAL_DENIALS is looping, not working. Abort the turn.
             return Verdict(
                 "deny",
                 f"{verdict.reason} — denial limit reached, stop and report "
                 "instead of retrying",
                 "escalation",
+            )
+        if escalated:
+            # A short streak denies the ACTION, never the turn. Aborting here
+            # threw away every completed tool call and the model's whole
+            # context because it asked for a scratch file three times: the
+            # user re-prompts from scratch and nothing was made safer.
+            return Verdict(
+                "deny",
+                f"{verdict.reason}. You have been refused this repeatedly — "
+                "do not try it again. Continue with what you already have and "
+                "report what you could not do.",
+                verdict.rule,
             )
         return Verdict("deny", reason, verdict.rule)
 

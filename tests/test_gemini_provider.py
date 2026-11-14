@@ -100,3 +100,29 @@ def test_cli_permission_modes_are_popup_free():
 
     readonly = _gemini_proxy_cmd("readonly")
     assert readonly[readonly.index("--approval-mode") + 1] == "plan"
+
+
+def test_an_api_key_travels_in_a_header_never_the_url():
+    """A key in ``?key=`` is in every httpx error string, and from there in the
+    transcript, the history db, /export, hooks and the next provider's context."""
+    import httpx
+    import pytest
+
+    key = "AIzaSy-test-key-not-real"
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(500, text="boom")
+
+    with patch("cascade.providers.gemini.shutil.which", return_value=None):
+        provider = GeminiProvider(ProviderConfig(api_key=key, model="gemini-2.5-flash"))
+    provider.client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    with pytest.raises(Exception) as caught:
+        provider.ask([{"role": "user", "content": "hi"}])
+
+    assert seen, "the request was never sent"
+    assert key not in str(seen[0].url)
+    assert seen[0].headers.get("x-goog-api-key") == key
+    assert key not in str(caught.value)

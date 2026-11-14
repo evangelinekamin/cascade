@@ -8,10 +8,22 @@ from typing import Optional, Iterator, Callable, TypedDict, TYPE_CHECKING
 from dataclasses import dataclass, field
 
 from .usage import Usage
+from ..context.cache_probe import CacheProbe
 
 if TYPE_CHECKING:
     from ..hooks import HookRunner
     from ..tools.schema import ToolDef
+
+
+# The chat tool-loop's round ceiling: a runaway backstop, NOT a work budget.
+# Real loops are caught by the doom-loop guard (consecutive-identical calls) and
+# the denial limit, both of which fire on behaviour rather than a step count. A
+# lower cap (tried at 50) stopped genuine ports mid-file and forced "continue"
+# every few minutes -- each resume re-sends the whole context, strictly worse
+# than letting the turn finish. The interactive, headless, and sub-agent paths
+# all pass this one value so they behave identically -- the base default of 5 on
+# ``ask_with_tools`` is only for a caller that does not opt into a full turn.
+CHAT_TOOL_MAX_ROUNDS = 400
 
 
 class Message(TypedDict, total=False):
@@ -20,18 +32,44 @@ class Message(TypedDict, total=False):
     role: str       # "user" | "assistant" | "system"
     content: str
     provider: str   # which provider generated this (for cross-model context)
+    # Optional image attachments as provider-agnostic REFERENCES, resolved to
+    # native image parts only at the wire seam (see providers._image_parts).
+    # Each entry: {"kind": "path"|"url", "ref": <abspath-or-url>, "mime": <str>}.
+    # `content` stays a plain string everywhere; images ride alongside it so the
+    # ~10 sites that assume str content are untouched.
+    images: list[dict]
+    wire_turn: dict  # same-model native assistant/tool exchange; never cross-provider
 
 
 @dataclass(frozen=True)
 class ToolEvent:
     """Progress event emitted during tool-calling rounds."""
 
-    kind: str  # "tool_start" | "tool_done"
+    # "assistant_text" carries narration the model produced on a round that
+    # then went on to call tools. It is a turn event rather than a separate
+    # channel so consumers receive one ordered stream: the UI can interleave
+    # prose with tool rows in true order, and history can persist the whole
+    # turn instead of only its final sentence.
+    # "notice" is transient status (a retry, a wait) -- shown, never persisted.
+    # "text_delta" carries a coalesced prose fragment as it streams (same channel
+    # as "assistant_text", but incremental): the UI appends it to one open live
+    # widget rather than mounting a fresh block per fragment.
+    # "tool_pending" fires the moment a streamed tool call's name is known, while
+    # its arguments (for a write, the file body) are still arriving: the UI labels
+    # which tool is being prepared so a long write does not look idle. Pre-tool,
+    # not a result -- it must not seal an open narration widget. The later
+    # "tool_start" overwrites the label when the call actually executes.
+    kind: str  # "tool_start" | "tool_done" | "assistant_text" | "notice" | "text_delta" | "tool_pending"
     tool_name: str
     round_num: int
     max_rounds: int
     tool_input: dict = field(default_factory=dict)
     tool_output: str = ""
+    text: str = ""
+    # Who produced the event: "" for the turn's own model, or the model of a
+    # helper whose progress assign forwards onto its caller's stream. The UI
+    # shows a helper's calls in that helper's own view, never as the turn's.
+    agent: str = ""
 
 
 ToolEventCallback = Optional[Callable[[ToolEvent], None]]
@@ -40,7 +78,7 @@ ToolEventCallback = Optional[Callable[[ToolEvent], None]]
 @dataclass
 class ProviderConfig:
     """Configuration for a provider."""
-    api_key: str
+    api_key: str = field(repr=False)
     model: str
     base_url: Optional[str] = None
     temperature: float = 0.7
@@ -50,11 +88,54 @@ class ProviderConfig:
     # (local/glm ship 32768). None means "unknown" — resolve through
     # cascade.context.budget.window_for, the single accounting authority.
     context_window: Optional[int] = None
+    # Prompt-token count above which this model's price steps up (luna doubles
+    # prompt and cache-read above 272,000). Discovered from OpenRouter endpoint
+    # metadata when unset; None means "prices flat", which is every other lane.
+    price_cliff_tokens: Optional[int] = None
+    # Whether compaction should PREFER to stay under that cliff. Default on: it
+    # silently halves the dominant cost term. Off trades money for context that
+    # is never interrupted before the window itself demands it.
+    respect_price_cliff: bool = True
     # OpenRouter upstream-host routing preferences, passed straight through as
     # the request's "provider" field (e.g. {"order": [...], "allow_fallbacks":
     # True}). Pins good-quant hosts so throughput-sorted routing cannot silently
     # truncate completions. None means send no routing hint.
     provider_preferences: Optional[dict] = None
+    # Transport-level fallback: the provider NAME a request reruns on when this
+    # endpoint has produced nothing (connection failure, or no first token
+    # within first_token_deadline seconds). Wired to a live instance by
+    # CascadeCore after all providers are built.
+    fallback_provider: Optional[str] = None
+    first_token_deadline: Optional[float] = None
+    # Stream the MAIN tool loop over SSE instead of a blocking POST per round.
+    # Default ON: transport equivalence is differential-tested (streaming and
+    # blocking return byte-identical (final_text, tool_log) and payload
+    # sequences), so streaming is the safe default and it closes the 524 window
+    # while putting prose on screen within a second. Only the OpenAI-compatible
+    # lanes read this flag; claude/gemini ignore it in ``ask_with_tools`` (their
+    # native loops always block), so the default is transport-neutral for them.
+    # A live config (~/.config/cascade/config.yaml overrides repo defaults) can
+    # still set it False to force the blocking transport.
+    stream_tool_loop: bool = True
+    auth_mode: str = "auto"
+    auth_file: Optional[str] = None
+    reasoning_effort: str = "low"
+    acp_command: Optional[list[str]] = None
+    acp_home: Optional[str] = None
+    # Seconds an ACP agent may go silent -- no protocol message from it and no
+    # bridged tool call executed for it -- before its turn fails. It bounds
+    # silence, not work: a turn that keeps making progress may run longer.
+    acp_timeout: float = 300.0
+    acp_models: Optional[list[dict]] = None
+
+    @property
+    def effective_price_cliff(self) -> Optional[int]:
+        """The cliff budget accounting should honor, or None when it should not.
+
+        One place resolves the toggle so every call site reads the same answer,
+        whether the cliff came from config or from live endpoint metadata.
+        """
+        return self.price_cliff_tokens if self.respect_price_cliff else None
 
 
 class BaseProvider(ABC):
@@ -64,9 +145,31 @@ class BaseProvider(ABC):
 
     def __init__(self, config: ProviderConfig):
         self.config = config
+        self.last_wire_turn: dict = {}
         self.name = self.__class__.__name__
+        # The operator-configured baseline, captured before any provider
+        # derives metadata into the live config (OpenRouter re-snapshots this
+        # in its own __init__ for the same reason). Every clone site MUST
+        # build from pristine_config, never from config: a derived context
+        # window or price cliff copied onto a clone running a different model
+        # reads as an operator pin for limits that model does not have.
+        self.configured_baseline = config
         self._last_usage: Optional[Usage] = None
         self._last_round_usage: Optional[Usage] = None
+        # How many tool-loop rounds the last call took. A turn-count cost
+        # metric reads this; None until a tool loop has run.
+        self._last_rounds: Optional[int] = None
+        # Spans turns on purpose: the classic prefix-cache break is a tool
+        # description or system edit made BETWEEN turns, invisible within one.
+        # Claude overrides this in its own __init__; the OpenAI family threads
+        # it into openai_ask_with_tools.
+        self._cache_probe = CacheProbe()
+        # Who ACTUALLY served the last request, as (provider name, model).
+        # None means this provider served it itself. A latency fallback sets
+        # this so cost and on-screen attribution follow the endpoint that did
+        # the work -- crediting a paid fallback to a free self-hosted lane
+        # would silently report $0.00 for real spend.
+        self._last_served_by: Optional[tuple[str, str]] = None
         # Wired by CascadeCore after construction so TOOL_CALL/TOOL_RESULT
         # hooks fire inside every provider tool loop. None disables hooks.
         self.hook_runner: Optional["HookRunner"] = None
@@ -79,10 +182,27 @@ class BaseProvider(ABC):
         self._workdir_override: Optional[str] = None
         self._cancellation = threading.local()
 
+    def record_wire_turn(self, messages: list[dict], format: str = "openai", *, model: str | None = None) -> None:
+        """Keep a detached native turn for same-model continuation and persistence."""
+        import json
+        # Never let a partial/failed turn reuse a previous turn's state.
+        self.last_wire_turn = {}
+        if not messages:
+            return
+        encoded = json.dumps(messages, ensure_ascii=False)
+        if len(encoded) <= 2_000_000:
+            self.last_wire_turn = {"model": model or self.config.model, "format": format,
+                                   "messages": json.loads(encoded)}
+
     @property
     def last_usage(self) -> Optional[Usage]:
         """Usage accumulated over the last call (all tool rounds) — spend."""
         return self._last_usage
+
+    @property
+    def last_served_by(self) -> Optional[tuple[str, str]]:
+        """``(provider, model)`` that served the last request, or None for self."""
+        return self._last_served_by
 
     @property
     def last_round_usage(self) -> Optional[Usage]:
@@ -93,6 +213,15 @@ class BaseProvider(ABC):
         ``last_usage`` (which re-counts the prompt once per tool round).
         """
         return self._last_round_usage
+
+    @property
+    def last_rounds(self) -> Optional[int]:
+        """Number of tool-loop rounds the last call took, or None.
+
+        A native single-shot response (no tool calls) is one round. The
+        turn-count cost metric reads this to price a turn by its round trips.
+        """
+        return self._last_rounds
 
     @property
     def last_activity(self) -> Optional[str]:

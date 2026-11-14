@@ -15,6 +15,23 @@ def db(tmp_path):
     hist.close()
 
 
+def test_project_launch_count_is_scoped_and_persistent(tmp_path):
+    path = str(tmp_path / "launches.db")
+    first = tmp_path / "one"
+    second = tmp_path / "two"
+    first.mkdir()
+    second.mkdir()
+    history = HistoryDB(db_path=path)
+    assert history.increment_project_launch(str(first)) == 1
+    assert history.increment_project_launch(str(first)) == 2
+    assert history.increment_project_launch(str(second)) == 1
+    history.close()
+
+    reopened = HistoryDB(db_path=path)
+    assert reopened.increment_project_launch(str(first)) == 3
+    reopened.close()
+
+
 def test_create_session(db):
     session = db.create_session(provider="gemini", model="gemini-2.0-flash", title="Test")
     assert session["provider"] == "gemini"

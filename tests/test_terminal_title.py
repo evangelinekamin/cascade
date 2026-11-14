@@ -126,14 +126,14 @@ def test_repeat_syncs_do_not_rewrite_the_tab(tui_app, stream):
 
 def test_sync_window_title_reaches_the_terminal(tui_app, stream):
     tui_app.state.cwd = "/home/eve/Projects/aqua"
-    tui_app.state.mode = "design"
+    tui_app.state.mode = "build"
     tui_app.state.active_provider = "gemini"
     tui_app.state.set_session_id("cedar-pulse")
 
     tui_app._sync_window_title()
 
     assert stream.written == [
-        "\x1b]0;aqua . design . cascade . gemini . cedar-pulse\x07"
+        "\x1b]0;aqua . build . cascade . gemini . cedar-pulse\x07"
     ]
 
 

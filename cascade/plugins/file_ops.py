@@ -94,7 +94,7 @@ class FileOpsPlugin(BasePlugin):
         return f"{body}\n\n{note}"
 
     @staticmethod
-    def write_file(path: str, content: str) -> bool:
+    def write_file(path: str, content: str) -> Any:
         """Write content to file."""
         try:
             file_path = Path(path).expanduser()
@@ -103,8 +103,9 @@ class FileOpsPlugin(BasePlugin):
                 f.write(content)
             return True
         except Exception as e:
-            print(f"Error writing file: {e}")
-            return False
+            # Return a diagnostic the model can act on rather than printing to
+            # stdout (which corrupts the Textual TUI) and reporting a bare False.
+            return f"Error writing file: {e}"
 
     @staticmethod
     def list_files(path: str = ".") -> list[str]:
@@ -115,12 +116,13 @@ class FileOpsPlugin(BasePlugin):
             return [f"Error: {e}"]
 
     @staticmethod
-    def append_file(path: str, content: str) -> bool:
+    def append_file(path: str, content: str) -> Any:
         """Append content to file."""
         try:
             with open(Path(path).expanduser(), "a") as f:
                 f.write(content)
             return True
         except Exception as e:
-            print(f"Error appending to file: {e}")
-            return False
+            # Same as write_file: a diagnostic string beats a stdout print that
+            # corrupts the TUI plus an undiagnosable bare False.
+            return f"Error appending to file: {e}"

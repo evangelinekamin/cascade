@@ -29,6 +29,13 @@ class TestTokenStore:
         assert data["email"] == "a@b.com"
         assert "saved_at" in data
 
+    def test_saved_tokens_are_private_to_their_owner(self, tmp_path):
+        base = tmp_path / "tokens"
+        TokenStore(base_dir=base).save("gemini", {"access_token": "tok"})
+        assert (base / "gemini.json").stat().st_mode & 0o777 == 0o600
+        assert base.stat().st_mode & 0o777 == 0o700
+        assert [p.name for p in base.iterdir()] == ["gemini.json"]
+
     def test_load_missing(self, tmp_path):
         store = TokenStore(base_dir=tmp_path)
         assert store.load("nonexistent") is None
@@ -211,6 +218,8 @@ class TestOpenAILogin:
         assert result is not None
         assert result.provider == "openai"
         assert result.method == "cli_detected"
+        # The @codex-cli sentinel reads the CLI's file; a copy would only go stale.
+        mock_store.save.assert_not_called()
 
 
 # --- OpenRouter login ---

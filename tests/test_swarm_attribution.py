@@ -32,7 +32,10 @@ def _escalating_app(primary: str, escalation: str):
         side_effect=lambda n, mode_name=None, fast=False: "fast" if fast else "frontier"
     )
     app.config.get_bulk_model.return_value = "bulk"
-    app.config.get_escalation_target.return_value = escalation
+    # Escalation resolves through get_escalation_lane, which returns a
+    # (provider, model) lane; an empty model means that provider's frontier.
+    app.config.get_escalation_lane.return_value = (escalation, "")
+    app.config.get_escalation_target.return_value = (escalation, "")
     app.config.data = {"workflows": {"verify": {"test": "pytest"}}}
     return app
 

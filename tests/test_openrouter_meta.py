@@ -154,15 +154,20 @@ def test_model_meta_is_best_effort_on_failure_and_caches_success():
     assert "deepseek/y" in orm._cache
 
 
-def test_apply_meta_sets_window_and_order_when_unset():
+def test_apply_meta_sets_window_and_leaves_order_to_the_request():
     prov = OpenRouterProvider(ProviderConfig(api_key="k", model="deepseek/x"))
     fake = ModelMeta(128000, ("StreamLake",), ())
     with patch("cascade.providers.openrouter_meta.model_meta", return_value=fake):
         prov._apply_meta()
     assert prov.config.context_window == 128000
     prefs = prov.config.provider_preferences
-    assert prefs["order"] == ["StreamLake"]
     assert prefs["require_parameters"] is True
+    # The order is deliberately NOT baked into the config here: one order
+    # computed for one model is inert for every other model the lane runs.
+    assert "order" not in prefs
+    # It is resolved per request instead, against the model being called.
+    with patch("cascade.providers.openrouter_meta.model_meta", return_value=fake):
+        assert prov._prefs_for("deepseek/x")["order"] == ["StreamLake"]
 
 
 def test_apply_meta_respects_explicit_config():
@@ -196,3 +201,151 @@ def test_apply_meta_runs_once():
         prov._apply_meta()
         prov._apply_meta()
     assert mm.call_count == 1
+
+
+def test_switching_models_re_derives_metadata():
+    """/model changes config.model on a LIVE provider.
+
+    A one-shot latch left every derived fact computed for whichever model came
+    first. Switching from a model that accepts `temperature` to a reasoning
+    model that rejects it kept sending it, and with require_parameters that
+    filters out every endpoint -- a 404 "No endpoints found that can handle
+    the requested parameters", which is exactly what a mid-session switch to
+    terra-pro produced.
+    """
+    prov = OpenRouterProvider(ProviderConfig(api_key="k", model="z-ai/glm-5.2"))
+
+    takes_temp = ModelMeta(128000, ("Decart",), (), supports_temperature=True)
+    with patch("cascade.providers.openrouter_meta.model_meta", return_value=takes_temp):
+        prov._apply_meta()
+    assert prov._temperature_to_send() is not None
+
+    # The user runs /model and lands on a reasoning model.
+    prov.config.model = "openai/gpt-5.6-terra-pro"
+    rejects_temp = ModelMeta(1050000, ("OpenAI",), (), supports_temperature=False)
+    with patch("cascade.providers.openrouter_meta.model_meta", return_value=rejects_temp):
+        prov._apply_meta()
+    assert prov._temperature_to_send() is None, (
+        "temperature must be dropped for a model whose endpoints reject it"
+    )
+
+    # ...and back again: the suppression must not be sticky either.
+    prov.config.model = "z-ai/glm-5.2"
+    with patch("cascade.providers.openrouter_meta.model_meta", return_value=takes_temp):
+        prov._apply_meta()
+    assert prov._temperature_to_send() is not None
+
+
+def test_metadata_is_not_re_fetched_for_the_same_model():
+    """Re-deriving per model must not mean re-deriving per request."""
+    prov = OpenRouterProvider(ProviderConfig(api_key="k", model="z-ai/glm-5.2"))
+    meta = ModelMeta(128000, ("Decart",), (), supports_temperature=True)
+    with patch(
+        "cascade.providers.openrouter_meta.model_meta", return_value=meta,
+    ) as fetch:
+        prov._apply_meta()
+        prov._apply_meta()
+        prov._apply_meta()
+    assert fetch.call_count == 1
+
+
+def test_a_narrow_host_cannot_cap_the_window_for_every_other_host():
+    """The real GLM 5.2 shape: three 1M hosts and one that serves 96k.
+
+    Taking the window as the min across the pinned set let AkashML's 96,890
+    drag GLM's usable window down from 1,024,000 -- a 10x cut -- so compaction
+    fired roughly ten times earlier than the serving host required and turns
+    lost context that was never close to the real limit. A host that cannot
+    hold what the leader holds is a bad fallback, not a reason to shrink
+    everyone.
+    """
+    eps = [
+        _ep("StreamLake", 1_024_000, "fp8", price=0.0000005824, cache_read=0.00000010816),
+        _ep("Novita", 1_048_576, "fp8", price=0.0000005838, cache_read=0.00000010842),
+        _ep("Decart", 1_048_576, "fp4", price=0.0000006, cache_read=0.0000001),
+        _ep("AkashML", 96_890, "fp8", price=0.00000077, cache_read=0.000000143),
+    ]
+    meta = _analyze(eps)
+
+    assert meta.effective_context == 1_024_000
+    assert "AkashML" not in meta.recommended_order
+    # The hosts that can actually serve the window are all still routable.
+    assert set(meta.recommended_order) == {"StreamLake", "Novita", "Decart"}
+
+
+def test_the_leading_host_is_never_dropped_by_the_context_floor():
+    """Whatever the leader serves defines the window, so it always survives."""
+    eps = [
+        _ep("Cheap", 64_000, "unknown", price=0.0000001, cache_read=0.00000001),
+        _ep("Roomy", 1_000_000, "unknown", price=0.001, cache_read=0.001),
+    ]
+    meta = _analyze(eps)
+
+    assert meta.recommended_order[0] == "Cheap"
+    assert meta.effective_context == 64_000
+
+
+def test_comparable_windows_are_all_retained():
+    """The floor targets outliers, not ordinary variation between hosts."""
+    eps = [
+        _ep("A", 200_000, "unknown", price=0.0000001, cache_read=0.00000001),
+        _ep("B", 163_840, "unknown", price=0.0000002, cache_read=0.00000002),
+        _ep("C", 131_072, "unknown", price=0.0000003, cache_read=0.00000003),
+    ]
+    meta = _analyze(eps)
+
+    assert set(meta.recommended_order) == {"A", "B", "C"}
+    assert meta.effective_context == 131_072
+
+
+# -- health and operator pins ---------------------------------------------------
+#
+# 2026-10-22: OpenRouter stopped publishing throughput, so the ranking became
+# cost-only and put GMICloud first for mimo-v2.6-flash while its status was -2
+# (degraded, 64% uptime): 8-10 s to first token and ~38 tok/s at a 25k prompt,
+# against Makora's 1.3 s and ~145 tok/s. A pinned order -- the one way to say
+# "use Makora" -- was discarded per request.
+
+
+def test_parse_endpoints_reads_health_from_status():
+    eps = orm._parse_endpoints({"data": {"endpoints": [
+        {"provider_name": "GMICloud", "context_length": 1000, "status": -2, "pricing": {}},
+        {"provider_name": "Makora", "context_length": 1000, "status": 0, "pricing": {}},
+        {"provider_name": "Quiet", "context_length": 1000, "pricing": {}},
+    ]}})
+    assert [e.healthy for e in eps] == [False, True, True]
+
+
+def test_an_unhealthy_endpoint_ranks_behind_every_healthy_one():
+    degraded = _ep("GMICloud", 1_000_000, "bf16", price=0.1, cache_read=0.001)
+    degraded = Endpoint(**{**degraded.__dict__, "healthy": False})
+    healthy = _ep("Makora", 1_000_000, "fp8", price=0.2, cache_read=0.002)
+
+    assert _analyze([degraded, healthy]).recommended_order == ("Makora", "GMICloud")
+
+
+def _served_by(*names):
+    return ModelMeta(1_000_000, names[:2], tuple(_ep(n, 1_000_000, "fp8") for n in names))
+
+
+def test_a_configured_order_leads_for_the_hosts_that_serve_the_model():
+    prov = OpenRouterProvider(ProviderConfig(
+        api_key="k", model="xiaomi/mimo",
+        provider_preferences={"order": ["Makora", "NotServing"]},
+    ))
+    meta = _served_by("GMICloud", "Io Net", "Makora")
+    with patch("cascade.providers.openrouter_meta.model_meta", return_value=meta):
+        order = prov._prefs_for("xiaomi/mimo")["order"]
+
+    # The pin leads, a host that does not serve this model is dropped, and the
+    # computed ranking fills in behind it without repeating the pin.
+    assert order == ["Makora", "GMICloud", "Io Net"]
+
+
+def test_a_pin_for_another_model_leaves_this_models_ranking_alone():
+    prov = OpenRouterProvider(ProviderConfig(
+        api_key="k", model="openai/sol", provider_preferences={"order": ["Makora"]},
+    ))
+    meta = _served_by("OpenAI", "Azure")
+    with patch("cascade.providers.openrouter_meta.model_meta", return_value=meta):
+        assert prov._prefs_for("openai/sol")["order"] == ["OpenAI", "Azure"]

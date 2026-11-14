@@ -14,7 +14,7 @@ import os
 import shutil
 import time
 import webbrowser
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urlencode
 from urllib.request import urlopen, Request
@@ -22,7 +22,8 @@ from urllib.error import URLError
 
 from .auth import detect_claude, detect_codex, detect_gemini
 from .auth_store import TokenStore
-from .ui.theme import console, CYAN, VIOLET
+from .theme import PALETTE
+from .ui.output import console
 
 
 # Google OAuth2 device-code flow credentials.
@@ -42,7 +43,7 @@ _store = TokenStore()
 class AuthResult:
     """Result of an authentication flow."""
     provider: str
-    token: str
+    token: str = field(repr=False)
     email: str
     method: str  # "oauth", "cli_detected", "api_key"
 
@@ -63,7 +64,7 @@ def login(provider: str) -> Optional[AuthResult]:
 
     handler = handlers.get(provider.lower())
     if handler is None:
-        console.print(f"Unknown provider: {provider}", style="dim red")
+        console.print(f"Unknown provider: {provider}", style=PALETTE.err)
         console.print(
             f"Available: {', '.join(sorted(set(handlers.values().__class__.__name__ for _ in [0])))}"
             f" gemini, claude, openai, openrouter",
@@ -76,7 +77,7 @@ def login(provider: str) -> Optional[AuthResult]:
 
 def show_auth_status() -> None:
     """Display authentication status for all providers."""
-    console.print("\n  Auth Status:", style=f"bold {CYAN}")
+    console.print("\n  Auth Status:", style=f"bold {PALETTE.accent}")
 
     providers_status = [
         ("gemini", detect_gemini, "Gemini CLI"),
@@ -117,7 +118,7 @@ def login_google() -> Optional[AuthResult]:
     # Check for existing CLI credentials first
     cred = detect_gemini()
     if cred:
-        console.print("  Gemini CLI credentials detected.", style=f"dim {CYAN}")
+        console.print("  Gemini CLI credentials detected.", style=PALETTE.accent)
         answer = _prompt("  Use existing credentials? [Y/n]: ", default="y")
         if answer.lower() in ("y", "yes", ""):
             _store.save("gemini", {
@@ -133,12 +134,12 @@ def login_google() -> Optional[AuthResult]:
             )
 
     # Device code flow
-    console.print("\n  Starting Google OAuth2 device authorization...\n", style=f"dim {CYAN}")
+    console.print("\n  Starting Google OAuth2 device authorization...\n", style=PALETTE.accent)
 
     try:
         device_data = _google_device_code_request()
     except Exception as exc:
-        console.print(f"  Failed to initiate device flow: {exc}", style="dim red")
+        console.print(f"  Failed to initiate device flow: {exc}", style=PALETTE.err)
         return _fallback_api_key("gemini")
 
     user_code = device_data.get("user_code", "")
@@ -147,8 +148,8 @@ def login_google() -> Optional[AuthResult]:
     interval = device_data.get("interval", 5)
     expires_in = device_data.get("expires_in", 300)
 
-    console.print(f"  Visit: {verification_url}", style=f"bold {VIOLET}")
-    console.print(f"  Enter code: {user_code}\n", style=f"bold {CYAN}")
+    console.print(f"  Visit: {verification_url}", style=f"bold {PALETTE.text_dim}")
+    console.print(f"  Enter code: {user_code}\n", style=f"bold {PALETTE.accent}")
 
     try:
         webbrowser.open(verification_url)
@@ -159,7 +160,7 @@ def login_google() -> Optional[AuthResult]:
 
     token_data = _google_poll_token(device_code, interval, expires_in)
     if token_data is None:
-        console.print("  Authorization timed out or was denied.", style="dim red")
+        console.print("  Authorization timed out or was denied.", style=PALETTE.err)
         return _fallback_api_key("gemini")
 
     # Extract email from id_token if present
@@ -178,7 +179,7 @@ def login_google() -> Optional[AuthResult]:
     })
 
     access_token = token_data.get("access_token", "")
-    console.print(f"  Authenticated as {email or 'Google user'}.", style=f"dim {CYAN}")
+    console.print(f"  Authenticated as {email or 'Google user'}.", style=PALETTE.accent)
 
     return AuthResult(
         provider="gemini",
@@ -196,7 +197,7 @@ def login_anthropic() -> Optional[AuthResult]:
         label = "Claude Code CLI"
         if cred.plan:
             label += f" [{cred.plan}]"
-        console.print(f"  {label} credentials detected.", style=f"dim {CYAN}")
+        console.print(f"  {label} credentials detected.", style=PALETTE.accent)
         answer = _prompt("  Use existing credentials? [Y/n]: ", default="y")
         if answer.lower() in ("y", "yes", ""):
             _store.save("claude", {
@@ -232,14 +233,11 @@ def login_openai() -> Optional[AuthResult]:
             label += f" ({cred.email})"
         if cred.plan:
             label += f" [{cred.plan}]"
-        console.print(f"  {label} credentials detected.", style=f"dim {CYAN}")
+        console.print(f"  {label} credentials detected.", style=PALETTE.accent)
         answer = _prompt("  Use existing credentials? [Y/n]: ", default="y")
         if answer.lower() in ("y", "yes", ""):
-            _store.save("openai", {
-                "access_token": cred.token,
-                "method": "cli_detected",
-                "email": cred.email,
-            })
+            # No copy: the @codex-cli sentinel reads the CLI's own file, which
+            # it keeps refreshed, while a copy would go stale.
             return AuthResult(
                 provider="openai",
                 token=cred.token,
@@ -247,15 +245,15 @@ def login_openai() -> Optional[AuthResult]:
                 method="cli_detected",
             )
 
-    if shutil.which("codex"):
-        console.print(
-            "  Codex CLI is installed. Run 'codex login' to authenticate,\n"
-            "  then try /login openai again.",
-            style="dim",
-        )
+    from .codex_auth import browser_login
+    console.print("  Sign in with ChatGPT in your browser.")
+    try:
+        tokens = browser_login(on_url=lambda url: console.print(url))
+    except (RuntimeError, OSError) as exc:
+        console.print(str(exc), style="red")
         return None
+    return AuthResult(provider="openai", token=tokens["access_token"], email="", method="oauth")
 
-    return _fallback_api_key("openai", url="https://platform.openai.com/api-keys")
 
 
 def login_openrouter() -> Optional[AuthResult]:

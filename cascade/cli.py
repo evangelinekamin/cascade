@@ -20,13 +20,16 @@ from .prompts.layers import (
     PRIORITY_USER_OVERRIDE,
     PRIORITY_REPL_CONTEXT,
 )
+from .providers.base import CHAT_TOOL_MAX_ROUNDS
 from .providers.registry import discover_providers, get_registry
 from .providers.response import ProviderResponse
 from .providers.usage import Usage
+from .runtime import secure_state_roots
 from .tools import build_tool_registry
 from .ui import render_header, render_response, render_comparison
 from .ui.output import render_error, stream_response
-from .ui.theme import console, CYAN, VIOLET
+from .theme import PALETTE
+from .ui.output import console
 from .plugins import FileOpsPlugin
 from .agents.loader import load_agents_from_dict
 from .agents.runner import AgentRunner
@@ -56,9 +59,51 @@ class CascadeCore:
         self.permission_engine = self._build_permission_engine()
         self._wire_provider_hooks()
         self.tool_registry = self._build_tool_registry()
+        # Read-only, so unconditionally exposed to the chat agent once providers
+        # exist: the sub-agent it spawns can only read, and it keeps the turn's
+        # context clean by investigating in its own. Injected after the registry
+        # because it closes over this app for its providers, which the plugin
+        # tool registry cannot supply. Imported here, not at module load, to
+        # match how the rest of cli.py defers the swarm import chain.
+        from .swarm.delegate import build_delegate_tool
+        self.tool_registry["delegate"] = build_delegate_tool(self)
+        # The write-capable sibling: an approved plan step handed to a helper on
+        # the build lane, working in this folder behind the same permission
+        # engine, so the planner's context keeps the overview, not the detail.
+        from .swarm.assign import build_assign_tool
+        self.tool_registry["assign"] = build_assign_tool(self)
+        # Single-turn task list the chat agent keeps for multi-step work. Lives
+        # here (not on the TUI's CascadeState) because the tool handler is built
+        # in this registry and can only close over CascadeCore, and the system
+        # prompt builder reads the same store to render it every turn. Lazy
+        # import mirrors the delegate one above.
+        from .tools.todo import build_todo_tool
+        self.tool_registry["todo"] = build_todo_tool(self)
+        # User-configured MCP servers, plugged in as tools. Each remote tool
+        # becomes an mcp__<server>__<tool> ToolDef whose handler forwards to the
+        # server subprocess. Injected here (after the builtins, mirroring the
+        # delegate/todo "close over the app" pattern) because the plugin
+        # registry cannot spawn subprocesses. Empty config -> nothing spawned,
+        # so this is inert by default. A bad server is skipped, never fatal.
+        # The permission engine forces every mcp__* tool through review.
+        from .mcp.registry import build_mcp_tools
+        mcp_tools, self.mcp_clients = build_mcp_tools(
+            self.config.get_mcp_servers_config()
+        )
+        self.tool_registry.update(mcp_tools)
+        if self.mcp_clients:
+            # Reap the server subprocesses at interpreter exit. atexit is the
+            # reliable seam here: the TUI teardown lives on the Textual app,
+            # and this guarantees no orphaned servers regardless of how the
+            # process ends. close_mcp() is public so the app may also call it.
+            import atexit
+
+            atexit.register(self.close_mcp)
         self.context_builder = ContextBuilder()
         self.last_response_meta: Optional[ProviderResponse] = None
         self.last_tool_log: tuple[dict, ...] = ()
+        # The agent's in-session task list (whole-list replace via set_todos).
+        self.todos: list[dict] = []
 
         # Agent & workflow system
         self.agents = load_agents_from_dict(self.project.agents)
@@ -69,6 +114,31 @@ class CascadeCore:
         self._workflow_runner = WorkflowRunner(
             self._agent_runner, self.agents,
         )
+
+    def set_todos(self, todos: list[dict]) -> None:
+        """Replace the in-session task list with a normalized copy.
+
+        Whole-list write semantics, like Claude Code's TodoWrite: the caller
+        sends the complete list and it replaces the previous one wholesale.
+        Normalization is applied defensively so the store is always clean.
+        """
+        from .tools.todo import normalize_todos
+
+        self.todos = normalize_todos(todos)
+
+    def close_mcp(self) -> None:
+        """Terminate every spawned MCP server subprocess. Idempotent.
+
+        Registered with atexit when servers are spawned; also safe for the app
+        teardown to call directly. Each client's close() is best-effort so one
+        stuck server cannot block the others from being reaped.
+        """
+        for client in getattr(self, "mcp_clients", ()):
+            try:
+                client.close()
+            except Exception:
+                pass
+        self.mcp_clients = []
 
     def _apply_detected_credentials(self) -> None:
         """Auto-enable providers from detected CLI credentials."""
@@ -88,7 +158,15 @@ class CascadeCore:
                 try:
                     self.providers[provider_name] = provider_class(config)
                 except Exception as e:
-                    console.print(f"Failed to initialize {provider_name}: {e}", style="dim red")
+                    console.print(f"Failed to initialize {provider_name}: {e}", style=PALETTE.err)
+        # Link transport-level fallbacks now that every instance exists: a
+        # provider whose endpoint produces nothing hands the request to its
+        # configured sibling (e.g. self-hosted deepseek -> openrouter).
+        for provider in self.providers.values():
+            target = getattr(provider.config, "fallback_provider", None)
+            if target and target in self.providers:
+                provider.latency_fallback = self.providers[target]
+                provider.latency_fallback_name = target
         self._wire_provider_hooks()
 
     def _build_permission_engine(self):
@@ -120,7 +198,7 @@ class CascadeCore:
         if reviewer_cfg.get("enabled", True):
             review_handler = ModelPermissionReviewer(
                 self._new_permission_reviewer_provider,
-                timeout=float(reviewer_cfg.get("timeout", 10.0)),
+                timeout=float(reviewer_cfg.get("timeout", 25.0)),
             )
 
         return PermissionEngine(
@@ -170,9 +248,12 @@ class CascadeCore:
             base = providers.get(name)
             if base is None:
                 continue
+            # One direct model call: never an agent with native tools of its
+            # own, whether a CLI proxy or an ACP agent.
             if (
                 getattr(base, "_use_cli_proxy", False)
                 or getattr(base, "_use_oauth_cli", False)
+                or getattr(base, "_use_acp", False)
             ):
                 continue
             model = (
@@ -214,11 +295,9 @@ class CascadeCore:
         pipeline = PromptPipeline()
 
         if prompt_config.get("use_default_system_prompt", True):
-            # The base pipeline is mode-agnostic: design.md is mode-specific
-            # content and is injected per-request against the ACTIVE mode by the
-            # TUI assembler (a static default mode here would ride every request
-            # regardless of a later Shift+Tab).
-            default_prompt = build_default_prompt(include_design_language=False)
+            # The base pipeline is mode-agnostic: the mode directive is injected
+            # per-request against the ACTIVE mode by the TUI assembler.
+            default_prompt = build_default_prompt()
             pipeline = pipeline.add_layer("default", default_prompt, PRIORITY_DEFAULT)
 
         if self.project.found:
@@ -266,9 +345,25 @@ class CascadeCore:
 
         return filtered
 
+    def default_provider_name(self) -> str:
+        """Resolve the default provider to one that is actually live this session.
+
+        ``config.get_default_provider()`` can name a provider that is disabled or
+        simply absent from this session (a stale ``defaults.provider: gemini``
+        while gemini is off). Returning that name makes every caller that trusts
+        the default raise on the next ``get_provider``. Fall back to the first
+        available provider instead, so default resolution never points at a lane
+        that does not exist. With no providers at all, the configured name is
+        returned unchanged -- that genuine misconfiguration should still surface.
+        """
+        configured = self.config.get_default_provider()
+        if configured in self.providers:
+            return configured
+        return next(iter(self.providers), configured)
+
     def get_provider(self, name: Optional[str] = None):
         """Get a provider by name or default."""
-        provider_name = name or self.config.get_default_provider()
+        provider_name = name or self.default_provider_name()
 
         if provider_name not in self.providers:
             raise click.ClickException(
@@ -459,7 +554,11 @@ class CascadeCore:
             raise RuntimeError(f"Request blocked by hook: {blocked.get('output', '')}")
 
         # Build messages list (CLI mode uses single-turn by default;
-        # conversation context is already in the system prompt pipeline)
+        # conversation context is already in the system prompt pipeline).
+        # Deliberately no todo reminder here: the todo tool serves the TUI's
+        # multi-step chat loop; this single-turn front-end never reads
+        # self.todos, so the two front-ends differ on purpose (the TUI appends
+        # the list as an ephemeral payload reminder -- see screens/main.py).
         messages = [{"role": "user", "content": prompt}]
         request_hook = self.hook_runner.emit(
             HookEvent.BEFORE_PROVIDER_REQUEST,
@@ -489,8 +588,11 @@ class CascadeCore:
         tool_log = []
         try:
             if self.tool_registry and not stream:
+                # Same full-turn ceiling as the TUI -- a headless task that needs
+                # more than the base default of 5 tool rounds must not be cut off.
                 response, tool_log = prov.ask_with_tools(
                     messages, self.tool_registry, system=final_system,
+                    max_rounds=CHAT_TOOL_MAX_ROUNDS,
                 )
             elif stream:
                 response = stream_response(prov.stream(messages, final_system), prov.name)
@@ -550,7 +652,7 @@ class CascadeCore:
         from .prompts.default import get_mode_directive
         from .swarm.auto import WorkflowKind, execute_auto, select_workflow
 
-        provider_name = provider or self.config.get_default_provider()
+        provider_name = provider or self.default_provider_name()
         prov = self.get_provider(provider_name)
         started = time.perf_counter()
         decision = select_workflow(self, prompt, mode)
@@ -576,7 +678,7 @@ class CascadeCore:
             diff_stat = ""
             try:
                 status = subprocess.run(
-                    ["git", "status", "--short"],
+                    ["git", "--no-optional-locks", "status", "--short"],
                     capture_output=True,
                     text=True,
                     timeout=5,
@@ -691,7 +793,7 @@ class CascadeCore:
         """Interactive chat mode."""
         prov = self.get_provider(provider)
         render_header("CASCADE CHAT", f"Model: {prov.config.model}")
-        console.print("\nType 'quit' or 'exit' to leave\n", style=f"dim {CYAN}")
+        console.print("\nType 'quit' or 'exit' to leave\n", style=PALETTE.accent)
 
         messages = []
 
@@ -700,7 +802,7 @@ class CascadeCore:
                 prompt = click.prompt(f"[{prov.name}]", default="", show_default=False)
 
                 if prompt.lower() in ["quit", "exit"]:
-                    console.print("Goodbye!", style=f"dim {VIOLET}")
+                    console.print("Goodbye!", style=PALETTE.text_dim)
                     break
 
                 if not prompt.strip():
@@ -710,7 +812,7 @@ class CascadeCore:
                 render_response(response, provider=prov.name)
                 messages.append({"prompt": prompt, "response": response})
         except KeyboardInterrupt:
-            console.print("\n\nInterrupted.", style="dim red")
+            console.print("\n\nInterrupted.", style=PALETTE.err)
 
     def analyze(self, file_path: str, prompt: Optional[str] = None, provider: Optional[str] = None) -> str:
         """Analyze a file with AI."""
@@ -746,7 +848,45 @@ def cli():
 
     Ask questions, compare providers, chat interactively, analyze files.
     """
-    pass
+    secure_state_roots()
+
+
+@cli.command(name="login")
+@click.argument("provider", type=click.Choice(["openai", "gemini"]))
+def login_command(provider):
+    """Sign in to native Codex or Google's official Antigravity ACP agent."""
+    if provider == "gemini":
+        from .providers._antigravity_acp import login
+        from .providers.base import ProviderConfig
+        config = ConfigManager()
+        data = config.data.setdefault("providers", {}).setdefault("gemini", {})
+        settings = ProviderConfig(api_key="", model="", acp_command=data.get("acp_command"),
+                                  acp_home=data.get("acp_home"))
+        click.echo("Signing in through Google's official Antigravity ACP server. Complete its browser flow.")
+        try:
+            models = login(settings, on_stderr=lambda line: click.echo(line, err=True, nl=False))
+        except Exception as exc:
+            raise click.ClickException(str(exc)) from exc
+        available = {m["modelId"] for m in models.get("availableModels", [])}
+        model = data.get("model") if data.get("model") in available else None
+        if not model:
+            model = "gemini-3.8-flash-low" if "gemini-3.8-flash-low" in available else models.get("currentModelId", "")
+        if not model:
+            raise click.ClickException("Signed in, but Antigravity returned no available model; configuration was not changed")
+        data.update(enabled=True, requires_key=False, api_key="", auth_mode="antigravity-acp", model=model,
+                    acp_models=models.get("availableModels", []))
+        config.save()
+        click.echo("Signed in. Gemini now uses Antigravity ACP; your planner and worker defaults are unchanged.")
+        return
+    from .auth_flow import login_openai
+    result = login_openai()
+    if result is None:
+        raise click.ClickException("Sign-in did not complete")
+    config = ConfigManager()
+    config.apply_credential(provider, result.token, overwrite=True)
+    config.data["providers"][provider]["auth_mode"] = "codex"
+    config.save()
+    click.echo("Signed in to Codex. Cascade will use native Responses with your subscription.")
 
 
 @cli.command()
@@ -832,7 +972,7 @@ def setup():
 @click.option("--provider", "-p", help="Provider to use for implementation.")
 @click.option(
     "--mode",
-    type=click.Choice(["design", "plan", "build", "test"]),
+    type=click.Choice(["plan", "build", "test"]),
     default="build",
     show_default=True,
 )
@@ -856,7 +996,7 @@ def run_prompt(prompt, provider, mode, as_json):
 @click.option("--json", "as_json", is_flag=True, help="Emit machine-readable diagnostics.")
 @click.option("--refresh", is_flag=True, help="Re-probe CLIs instead of using the cache.")
 def doctor(as_json, refresh):
-    """Check provider CLIs, auth configuration, Git, and permission capabilities."""
+    """Check provider CLIs, live credentials, Git, and permission capabilities."""
     from .capabilities import format_doctor, run_doctor
 
     app = get_app()
@@ -872,7 +1012,7 @@ def doctor(as_json, refresh):
 @click.option("--provider", "-p", default="", help="Provider under evaluation.")
 @click.option(
     "--mode",
-    type=click.Choice(["design", "plan", "build", "test"]),
+    type=click.Choice(["plan", "build", "test"]),
     default="build",
     show_default=True,
 )
@@ -1003,7 +1143,7 @@ def benchmark(
         click.echo(encoded)
         return
 
-    console.print("\n[bold]Local harness benchmark[/bold]", style=CYAN)
+    console.print("\n[bold]Local harness benchmark[/bold]", style=PALETTE.accent)
     console.print(
         f"  tool batch: {report.serial_seconds * 1000:.2f} ms serial → "
         f"{report.parallel_seconds * 1000:.2f} ms parallel "
@@ -1041,11 +1181,11 @@ def init_project(project_type):
     project_dir = Path(".").resolve()
     detected = detect_project_type(project_dir)
 
-    console.print("\n[bold]CASCADE Init[/bold]", style=CYAN)
+    console.print("\n[bold]CASCADE Init[/bold]", style=PALETTE.accent)
     console.print(f"Project directory: {project_dir}\n", style="dim")
 
     if project_type is None:
-        console.print(f"Detected project type: {detected}", style=f"bold {CYAN}")
+        console.print(f"Detected project type: {detected}", style=f"bold {PALETTE.accent}")
         console.print()
         for i, pt in enumerate(PROJECT_TYPES, 1):
             marker = " (detected)" if pt == detected else ""
@@ -1090,7 +1230,7 @@ def init_project(project_type):
         enable_agents=features["agents"],
         enable_context=features["context"],
     )
-    console.print(f"\n{summary}\n", style=f"bold {CYAN}")
+    console.print(f"\n{summary}\n", style=f"bold {PALETTE.accent}")
 
 
 @cli.command()
@@ -1107,7 +1247,7 @@ def history(limit, search):
         console.print("No sessions found.", style="dim")
         return
 
-    console.print(f"\nConversation history ({len(sessions)} sessions):\n", style=f"bold {CYAN}")
+    console.print(f"\nConversation history ({len(sessions)} sessions):\n", style=f"bold {PALETTE.accent}")
     for s in sessions:
         title = s["title"] or "(untitled)"
         console.print(

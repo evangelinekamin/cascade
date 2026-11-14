@@ -176,3 +176,35 @@ def test_stream_cli_raises_on_authentication_failure_payload():
     with patch("cascade.providers._cli_proxy.subprocess.Popen", _FakePopen):
         with pytest.raises(RuntimeError, match="OAuth token has expired"):
             list(provider.stream_single("Say hello"))
+
+
+def test_prefix_cache_control_defaults_to_one_hour(monkeypatch):
+    from cascade.providers.claude import _prefix_cache_control
+
+    monkeypatch.delenv("CASCADE_CACHE_RETENTION", raising=False)
+    assert _prefix_cache_control() == {"type": "ephemeral", "ttl": "1h"}
+    monkeypatch.setenv("CASCADE_CACHE_RETENTION", "short")
+    assert _prefix_cache_control() == {"type": "ephemeral"}
+
+
+def test_long_retention_adds_extended_ttl_beta_header(monkeypatch):
+    from cascade.providers.base import ProviderConfig
+    from cascade.providers.claude import ClaudeProvider
+
+    monkeypatch.delenv("CASCADE_CACHE_RETENTION", raising=False)
+    provider = ClaudeProvider(
+        ProviderConfig(api_key="sk-ant-api03-test", model="claude-opus-5")
+    )
+    assert provider._headers()["anthropic-beta"] == "extended-cache-ttl-2025-04-11"
+    monkeypatch.setenv("CASCADE_CACHE_RETENTION", "short")
+    assert "anthropic-beta" not in provider._headers()
+
+
+def test_rolling_message_breakpoint_stays_five_minute(monkeypatch):
+    # Anthropic requires 1h breakpoints to precede 5m ones; the moving history
+    # breakpoint must never inherit the long TTL.
+    from cascade.providers.claude import _cache_last_message
+
+    monkeypatch.delenv("CASCADE_CACHE_RETENTION", raising=False)
+    out = _cache_last_message([{"role": "user", "content": "hi"}])
+    assert out[-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}

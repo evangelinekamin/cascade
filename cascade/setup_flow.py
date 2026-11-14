@@ -5,9 +5,15 @@ from typing import Optional
 
 from .auth import detect_all
 from .config import ConfigManager
+# Model names live in cascade.models; these aliases keep setup's call sites
+# stable while guaranteeing setup can never drift from the shipped defaults.
+from .models import DEFAULT_MODELS as _DEFAULT_MODELS
+from .models import FALLBACK_MODELS as _DEFAULT_FALLBACK_MODELS
+from .models import FAST_MODELS as _DEFAULT_FAST_MODELS
 from .providers.base import ProviderConfig
 from .providers.registry import discover_providers, get_registry
-from .ui.theme import console, CYAN, VIOLET
+from .theme import PALETTE
+from .ui.output import console
 
 # Map of provider name -> list of env var names to check
 _ENV_VARS = {
@@ -15,23 +21,6 @@ _ENV_VARS = {
     "claude": ["CLAUDE_API_KEY", "ANTHROPIC_API_KEY"],
     "openrouter": ["OPENROUTER_API_KEY"],
     "openai": ["OPENAI_API_KEY"],
-}
-
-# Default models per provider (kept in step with ConfigManager's own defaults).
-_DEFAULT_MODELS = {
-    "gemini": "gemini-3.1-pro-preview",
-    "claude": "claude-opus-4-8",
-    "openrouter": "qwen/qwen3.5-9b",
-    "openai": "gpt-5.6-terra",
-}
-
-_DEFAULT_FALLBACK_MODELS = {
-    "openrouter": "minimax/minimax-m2.5",
-}
-
-# Speed-over-quality one-shot models reachable via /ultrafast and /fast.
-_DEFAULT_FAST_MODELS = {
-    "openrouter": "stepfun/step-3.7-flash",
 }
 
 
@@ -60,14 +49,14 @@ class SetupWizard:
 
     def run(self) -> None:
         """Run the full setup wizard."""
-        console.print("\n[bold]CASCADE Setup[/bold]\n", style=CYAN)
+        console.print("\n[bold]CASCADE Setup[/bold]\n", style=PALETTE.accent)
 
         # 1. Detect CLI credentials first
         console.print("Detecting CLI tool credentials...\n", style="dim")
         cli_creds = detect_all()
         cli_providers = {}
         if cli_creds:
-            console.print("Found CLI credentials:", style=f"bold {CYAN}")
+            console.print("Found CLI credentials:", style=f"bold {PALETTE.accent}")
             for cred in cli_creds:
                 label = f"  {cred.source}"
                 if cred.email:
@@ -82,7 +71,7 @@ class SetupWizard:
         console.print("Detecting API keys from environment...\n", style="dim")
         env_keys = detect_env_keys()
         if env_keys:
-            console.print("Detected env keys:", style=f"bold {CYAN}")
+            console.print("Detected env keys:", style=f"bold {PALETTE.accent}")
             for name, _key in env_keys.items():
                 masked = _key[:4] + "..." + _key[-4:] if len(_key) > 8 else "***"
                 console.print(f"  {name}: {masked}", style="dim")
@@ -114,7 +103,7 @@ class SetupWizard:
             )
 
         self.config.save()
-        console.print("\nSetup complete. Configuration saved.\n", style=f"bold {CYAN}")
+        console.print("\nSetup complete. Configuration saved.\n", style=f"bold {PALETTE.accent}")
 
     def _configure_provider(self, name: str, detected_key: str) -> bool:
         """Configure a single provider. Returns True if enabled."""
@@ -129,7 +118,7 @@ class SetupWizard:
             # Try interactive auth flow first
             try:
                 from .auth_flow import login
-                console.print(f"\n  Authenticate {name}?", style=f"dim {CYAN}")
+                console.print(f"\n  Authenticate {name}?", style=PALETTE.accent)
                 answer = self._prompt(
                     f"  Run interactive login for {name}? [Y/n/key]: ", default="y"
                 )
@@ -217,7 +206,7 @@ class SetupWizard:
             console.print(f"Default provider: {enabled[0]}", style="dim")
             return enabled[0]
 
-        console.print("\nChoose default provider:", style=f"bold {VIOLET}")
+        console.print("\nChoose default provider:", style=f"bold {PALETTE.text_dim}")
         for i, name in enumerate(enabled, 1):
             console.print(f"  {i}. {name}")
 
@@ -229,7 +218,7 @@ class SetupWizard:
                     return enabled[idx]
             except ValueError:
                 pass
-            console.print("Invalid choice.", style="dim red")
+            console.print("Invalid choice.", style=PALETTE.err)
 
     @staticmethod
     def _prompt(message: str, default: str = "") -> str:

@@ -104,3 +104,29 @@ def test_review_timeout_fails_closed_promptly():
     assert not decision.allow
     assert "timed out" in decision.reason
     assert elapsed < 0.2
+
+
+def test_the_reviewer_is_never_an_agent_with_native_tools():
+    # A safety review is one direct model call. An ACP agent (Gemini through
+    # Antigravity) brings native tools of its own, like a CLI proxy, so the
+    # reviewer skips it and takes the next direct lane.
+    from types import SimpleNamespace
+
+    from cascade.cli import CascadeCore
+    from cascade.providers.base import ProviderConfig
+
+    class Direct:
+        def __init__(self, config):
+            self.config = config
+
+    class Agent(Direct):
+        _use_acp = True
+
+    core = SimpleNamespace(
+        _permission_reviewer_config={"provider": "gemini"},
+        config=SimpleNamespace(get_orchestration_config=dict,
+                               get_default_provider=lambda: "gemini"),
+        providers={"gemini": Agent(ProviderConfig(api_key="", model="gemini-3.8-flash-low")),
+                   "openrouter": Direct(ProviderConfig(api_key="k", model="openai/gpt-5.6-luna"))},
+    )
+    assert CascadeCore._new_permission_reviewer_provider(core).name == "openrouter"

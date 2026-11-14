@@ -1,17 +1,26 @@
 """Cascade TUI widgets -- Textual components."""
 
 from .status_bar import StatusBar
-from .odometer import OdometerCounter
 from .code_block import CodeBlock
 from .diff_block import DiffBlock, WriteBlock
-from .message import ChatHistory, MessageWidget, GutterLabel, GutterSeparator, MessageBody, ThinkingIndicator, OverflowIndicator
+from .message import (
+    ChatHistory,
+    GutterLabel,
+    GutterSeparator,
+    MessageBody,
+    MessageMargin,
+    MessageWidget,
+    OverflowIndicator,
+    ThinkingIndicator,
+)
 from .header import WelcomeHeader
-from .input_frame import InputFrame
+from .input_frame import InputFrame, ModeSwitcher
 from .autocomplete import AutocompleteDropdown
+from .odometer import OdometerCounter
+from .run_panel import RunPanel
 
 __all__ = [
     "StatusBar",
-    "OdometerCounter",
     "CodeBlock",
     "DiffBlock",
     "WriteBlock",
@@ -20,9 +29,13 @@ __all__ = [
     "GutterLabel",
     "GutterSeparator",
     "MessageBody",
+    "MessageMargin",
     "ThinkingIndicator",
     "OverflowIndicator",
     "WelcomeHeader",
     "InputFrame",
+    "ModeSwitcher",
+    "OdometerCounter",
+    "RunPanel",
     "AutocompleteDropdown",
 ]

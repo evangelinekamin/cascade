@@ -17,7 +17,7 @@ class TestWindowFor:
     def test_provider_fallbacks(self):
         assert window_for("claude") == 200_000
         assert window_for("gemini") == 1_000_000
-        assert window_for("openai") == 400_000
+        assert window_for("openai") == 280_000  # the input a request may carry
         assert window_for("openrouter") == 128_000
 
     def test_unknown_provider_uses_default(self):

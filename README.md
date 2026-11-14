@@ -18,7 +18,7 @@ This puts a `cascade` command on your PATH. Requires Python 3.10+.
 cascade
 ```
 
-`Shift+Tab` cycles modes (design / plan / build / test), each bound to a
+`Shift+Tab` cycles modes (plan / build / test), each bound to a
 provider. Ordinary prompts are automatically classified in every mode:
 
 - conversation stays on the selected chat model;
@@ -27,15 +27,55 @@ provider. Ordinary prompts are automatically classified in every mode:
 - dependent changes use a sequential verified pipeline; and
 - genuinely independent, disjoint changes may fan out and merge in parallel.
 
-The default control/recon lane is `openai/gpt-oss-120b` through OpenRouter,
-preferring the `cerebras` endpoint and requiring support for every requested
-parameter. Tiny, low-blast-radius solves may start on
-`stepfun/step-3.7-flash`, then escalate to the selected frontier provider if the
-verification gate fails. These defaults only activate when OpenRouter is
-configured; otherwise Cascade falls back to conservative local routing.
+The control and recon lanes both run `openai/gpt-5.6-luna-pro` through
+OpenRouter, requiring support for every requested parameter. They are two
+settings rather than one because the workloads are opposite: the router makes a
+single non-streaming call with no tools, while recon drives a read-only tool loop
+over a growing transcript. Host order is not pinned — it is computed per request
+from live endpoint metadata, ranked on cache-read price, quantization, and
+throughput. Tiny, low-blast-radius solves may start on `stepfun/step-3.7-flash`,
+then escalate to the selected frontier provider if the verification gate fails.
+These defaults only activate when OpenRouter is configured; otherwise Cascade
+falls back to conservative local routing.
+
+### Cascade mode
+
+`/cascade` starts a conversation with the model bound to `plan`. Discuss the
+change, let it inspect the repository, and it launches workers when it has a
+concrete plan. Cohesive changes can use one worker; separate workers help when
+the tasks can be checked independently. Automatic cascade routing uses the same
+planning and execution service.
+
+A run scouts the repository, decomposes the request into a task graph, and
+executes it in waves. Tasks with no unmet dependency run concurrently in
+isolated worktrees; when a wave lands, its verified work becomes the base the
+next wave starts from, so a task can build on one it depends on. A failure
+strands only its dependents — independent work keeps going.
+
+The roles reuse the models you have already tuned, so there is no second set of
+settings to keep in sync: `plan` orchestrates and `build` does the work.
+`orchestration.escalation_provider` and `escalation_model` select recovery;
+without an override, recovery uses the `test` binding. Project checks run
+independently of the models. A dead credential can hand off to a configured
+recovery provider without retrying the dead account.
+
+After each round, the planner can inspect the merged files and request missing
+work. Passing tests alone does not establish that the whole objective is done:
+the supervisor must explicitly accept it. Recovery remains bounded by the run's
+round and spending limits. Merge conflicts retain the complete candidate for
+recovery; source changes are never dropped just to make integration succeed.
+
+While a run is live a checklist sits above the composer showing each task, what
+it is waiting on, and the last action of every running worker. Completed tasks,
+failures with their reasons, and escalations are appended to the transcript as
+they happen; the checklist disappears when the run ends, leaving the summary and
+the result. Eligible changes apply automatically when the project is still on
+the original commit and the patch applies cleanly. Otherwise the saved run stays
+available through `/apply`; application is recorded to prevent applying twice.
 
 The everyday slash surface is intentionally small: `/status`, `/model`, `/mode`,
-`/context`, `/history`, `/resume`, `/export`, `/doctor`, `/apply`, and `/help`.
+`/cascade`, `/context`, `/history`, `/resume`, `/export`, `/doctor`, `/apply`,
+and `/help`.
 Commands such as `/solve`, `/pipeline`, and `/fanout` remain available as
 explicit overrides/debug controls, but normal use should not require remembering
 them. `/help` shows everyday controls; `/help all` shows the complete registry.
@@ -43,7 +83,7 @@ them. `/help` shows everyday controls; `/help all` shows the complete registry.
 `/status` consolidates the active model/mode, context occupancy, permission
 posture, latest route and its reason, historical route tie-breaker, tokens,
 cost, outcome, and retained worktree. `/doctor` fingerprints the installed
-Claude, Gemini, Codex, and Git binaries and reports which noninteractive,
+Claude, Gemini, and Git binaries and reports which noninteractive,
 structured-output, sandbox, permission, resume, and extra-workspace flags are
 actually available. Probe results are cached until a binary changes; use
 `/doctor refresh` after an in-place CLI upgrade.
@@ -67,15 +107,16 @@ Automatic routing can be tuned or disabled in `~/.config/cascade/config.yaml`:
 ```yaml
 orchestration:
   enabled: true
-  modes: [design, plan, build, test]
+  modes: [plan, build, test]
   router_provider: openrouter
-  router_model: openai/gpt-oss-120b
+  router_model: openai/gpt-5.6-luna-pro
   recon_provider: openrouter
-  recon_model: openai/gpt-oss-120b
+  recon_model: openai/gpt-5.6-luna-pro
   fast_provider: openrouter
   fast_model: stepfun/step-3.7-flash
   provider_preferences:
-    order: [cerebras]
+    # No `order`: host ranking is computed per request from live endpoint
+    # metadata, so anything pinned here would be overwritten.
     allow_fallbacks: true
     require_parameters: true
     # Optional privacy filters; stricter filters can reduce endpoint availability.
@@ -165,8 +206,8 @@ provider. A repository's checked-in policy may add denies/reviews or tighten
 the posture, but cannot enable yolo or add trusted allow rules.
 
 OAuth CLI proxies own their internal tool calls, so Cascade maps the same
-postures onto each CLI's native noninteractive boundary: Claude `auto`, Gemini
-sandboxed yolo, and Codex `approval_policy="never"` with a workspace sandbox.
+postures onto each CLI's native noninteractive boundary: Claude `auto` and Gemini
+sandboxed yolo. Native Codex uses Cascade-managed tools and permissions.
 The explicit root/home deletion circuit breaker applies to Cascade-managed
 tools; proxy tools remain bounded by their CLI's sandbox and policy engine.
 
@@ -230,3 +271,26 @@ Lifecycle events are `session_start`, `session_resume`, `input_received`,
 `on_error`, and `on_exit`. Agent/workflow hooks receive `agent_name` and
 `workflow` in structured context (and `CASCADE_AGENT` / `CASCADE_WORKFLOW` as
 compatibility metadata).
+
+## Native Codex planner
+
+OpenAI subscription authentication now uses a native streaming Responses provider;
+no Codex subprocess is required. Run `cascade-cli login openai` to sign in, or reuse
+an existing local Codex login. Set the OpenAI model to `gpt-6-astra`, reasoning
+effort to `low`, and the plan mode provider to `openai`.
+
+Astra can inspect the workspace and launch Cascade workers through the normal
+tool and permission system. Native response state survives subsequent turns;
+other providers receive readable messages and tool evidence, while encrypted
+reasoning remains with the originating model.
+See [native Codex setup and validation](docs/native-codex-provider.md).
+
+## Google subscriptions through Antigravity ACP
+
+Run `cascade-cli login gemini` to sign in through Google's official Antigravity
+ACP agent. Cascade supports streaming, native session resume, and Cascade tools
+through MCP. The tested worker model is `gemini-3.8-flash-low`. The older Gemini
+CLI consumer subscription route was retired by Google; ordinary Gemini API-key
+access remains available.
+
+See [Antigravity setup, limits and live validation](docs/antigravity-acp.md).

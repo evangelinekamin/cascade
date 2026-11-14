@@ -10,7 +10,9 @@ from .executor import ToolExecutor, ConcurrentToolExecutor
 # Safety flags per tool. These are security-load-bearing: the permission
 # engine auto-approves is_read_only tools, so a mutating tool must never
 # appear here as read-only.
-_READ_ONLY_TOOLS = frozenset({"read_file", "list_files", "reflect"})
+_READ_ONLY_TOOLS = frozenset(
+    {"read_file", "list_files", "reflect", "search_code", "glob_files", "search_semantic"}
+)
 _DESTRUCTIVE_TOOLS = frozenset({"run_command"})
 
 

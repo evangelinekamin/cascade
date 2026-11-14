@@ -131,8 +131,11 @@ def test_char_budget_trims_oldest():
     )
     total = sum(len(m["content"]) for m in result)
     assert total <= 2500
-    # Most recent messages should survive
-    assert result[-1]["content"] == "D" * 1000
+    # The oldest output goes first and the user's words survive whole; the
+    # latest output gives what is still needed, keeping its head and tail.
+    contents = [m["content"] for m in result]
+    assert contents[:2] == ["A" * 1000, "C" * 1000]
+    assert contents[-1].startswith("D" * 100) and contents[-1].endswith("D" * 100)
 
 
 def test_empty_messages():
@@ -468,3 +471,102 @@ def test_non_orchestration_system_records_stay_ui_only():
     assert "full /tree dump" not in blob
     assert "something failed in the UI" not in blob
     assert "[System notice]" not in blob  # neither system row was surfaced
+
+
+def test_long_output_preserves_instructions_and_carried_summary():
+    messages = _msgs(("you", "Preserve the public API."),
+                     ("claude", "A" * 80000), ("you", "Continue."))
+    result = state_messages_to_provider(messages, "claude",
+        compaction_summary="Agreed architecture: keep compatibility.")
+    text = "\n".join(m["content"] for m in result)
+    assert "Preserve the public API." in text
+    assert "keep compatibility" in text
+    assert result[-1]["content"] == "Continue."
+    assert sum(len(m["content"]) for m in result) <= 80000
+    assert messages[1].content == "A" * 80000
+
+
+def _projected_text(result):
+    assert sum(len(m["content"]) for m in result) <= 80000
+    return "\n".join(m["content"] for m in result)
+
+
+def test_verbose_output_is_clipped_before_the_carried_summary():
+    summary = "S" * 2786  # a realistic carried summary, not a 40-char stub
+    messages = _msgs(("you", "Preserve the public API."),
+                     ("claude", "A" * 80000), ("you", "Continue."))
+    text = _projected_text(state_messages_to_provider(
+        messages, "claude", compaction_summary=summary, max_chars=80000))
+    assert summary in text
+    assert "Preserve the public API." in text
+
+
+def test_a_constraint_is_never_dropped_to_keep_verbose_output():
+    messages = _msgs(("you", "Build the exporter."), ("claude", "B" * 30000),
+                     ("you", "CONSTRAINT: never change the public schema."),
+                     ("claude", "C" * 90000), ("you", "Continue."))
+    text = _projected_text(state_messages_to_provider(messages, "claude", max_chars=80000))
+    assert "CONSTRAINT: never change the public schema." in text
+    assert "Build the exporter." in text
+    assert text.endswith("Continue.")
+
+
+def test_the_objective_is_the_users_instruction_not_a_relayed_response():
+    messages = _msgs(("codex", "Found 3 failing tests."),
+                     ("you", "Fix the errors codex found."),
+                     ("claude", "X" * 90000), ("you", "Continue."))
+    text = _projected_text(state_messages_to_provider(
+        messages, "claude", policy="summary", max_chars=80000))
+    assert "Fix the errors codex found." in text
+    assert "Found 3 failing tests." in text
+
+
+class _Lane:
+    """A provider as the budget sees it: a class name and a config."""
+
+    def __init__(self, name, **config):
+        from cascade.providers.base import ProviderConfig
+        self.name = name
+        self.config = ProviderConfig(api_key="", **config)
+
+
+def test_history_budget_reads_the_window_by_config_key_not_class_name():
+    from cascade.conversation import history_char_budget
+    budget = history_char_budget(_Lane("GeminiProvider", model="gemini-3.8-flash-low"), "gemini")
+    assert budget == history_char_budget(_Lane("Other", model="gemini-3.8-flash-low"), "gemini")
+    # A 1M-token lane, not the 128k fallback a class name resolves to (~364k chars).
+    assert budget > 3_000_000
+
+
+def test_history_budget_honours_the_price_cliff_compaction_uses():
+    from cascade.conversation import history_char_budget
+    lane = _Lane("OpenRouterProvider", model="vendor/tiered", context_window=1_000_000,
+                 price_cliff_tokens=200_000)
+    assert history_char_budget(lane, "openrouter") <= 200_000 * 4
+
+
+def test_the_codex_lane_compacts_before_its_own_context_guard_refuses():
+    # The Responses lane refuses a payload past its input window, which used
+    # to sit at 0.7x a 400K window while compaction waited for ~371K tokens: a
+    # conversation between the two failed every planning turn until /compact.
+    from cascade.conversation import history_char_budget, should_compact
+    from cascade.providers._responses import payload_ceiling
+    lane = _Lane("OpenAIProvider", model="gpt-6-astra")
+    guard_chars = payload_ceiling(lane.config)
+    assert history_char_budget(lane, "openai") < guard_chars
+    nearly_full = _msgs(*[("you" if i % 2 == 0 else "openai", "x" * 27_000) for i in range(40)])
+    assert sum(len(m.content) for m in nearly_full) < guard_chars
+    assert should_compact(nearly_full, "openai", model="gpt-6-astra")
+
+
+def test_the_current_prompt_outlasts_old_pastes():
+    # A fresh 200K paste is the request; twelve old 10K pastes are history.
+    turns = [("you", "Build the exporter.")]
+    for i in range(12):
+        turns += [("you", f"PASTE {i} " + "p" * 10_000), ("claude", "ok")]
+    current = "NOW " + "q" * 200_000
+    turns.append(("you", current))
+    result = state_messages_to_provider(_msgs(*turns), "claude", max_chars=250_000)
+    assert sum(len(m["content"]) for m in result) <= 250_000
+    assert result[-1]["content"] == current
+    assert result[0]["content"] == "Build the exporter."

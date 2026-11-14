@@ -271,4 +271,4 @@ def test_empty_context_leaves_the_prompt_unchanged():
     worker = _worker(agent, lambda path: ("ok", 0), context="")
     worker.run("plain task")
 
-    assert prompts[0].startswith("Task:")  # no context preamble prepended
+    assert prompts[0].startswith("Brief:")  # no context preamble prepended

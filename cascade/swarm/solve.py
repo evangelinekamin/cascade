@@ -16,8 +16,12 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import Callable, Optional
 
+from ..context.pricing import ESTIMATED, REPORTED, UNKNOWN, priced_cost
+from ..models import is_subscription_lane
+from ..prompts.contract import IN_WORKTREE, worker_contract
+from ..providers.errors import is_fatal_provider_error, is_terminal_provider_error
 from ..providers.usage import Usage
-from ..runtime import portable_python_command
+from ..runtime import portable_python_command, python_invocation_hint
 from .lifecycle import (
     CancellationToken,
     RunCancelled,
@@ -31,18 +35,23 @@ from .workspace import run_agent_in_worktree
 from .worktree import WorktreeManager
 
 ProgressCallback = Optional[Callable[[str, str], None]]
-TokensCallback = Optional[Callable[[int, int], None]]
-CostCallback = Optional[Callable[[float], None]]
+# (input_tokens, output_tokens[, cache_read, cache_write]) -- the cache split is
+# passed positionally where the receiver accepts it.
+TokensCallback = Optional[Callable[..., None]]
+# The second argument is the cost's provenance (see cascade.context.pricing).
+# It is optional on the receiving end: existing callbacks that take only the
+# figure keep working, and gain provenance by adding a defaulted parameter.
+CostCallback = Optional[Callable[..., None]]
+# (turns) -- how many round trips one agent call took, when the provider
+# tracked it. Never called with a count it does not actually know.
+TurnsCallback = Optional[Callable[[int], None]]
 
 DEFAULT_TEST_CMD = "python -m pytest -x -q"
 
-_WORKER_SYSTEM = """\
-You are a coding agent working in an isolated git worktree.
-
-Make the requested change directly in this workspace. The project's test suite
-will be run to verify your work -- your goal is to make it pass. Keep the change
-focused, do not ask for confirmation, and stay inside the workspace.
-"""
+# The shared helper contract (cascade.prompts.contract), placed in a worktree:
+# how to work from a brief, when to stop, and the report its final message is.
+# That report reaches the orchestrator through the task's run-log event.
+_WORKER_SYSTEM = worker_contract(IN_WORKTREE)
 
 
 # --- Per-model behavioral guidance for the verified-build worker ------------------
@@ -56,8 +65,9 @@ focused, do not ask for confirmation, and stay inside the workspace.
 
 _DEEPSEEK_GUIDANCE = """\
 Guidance tuned to this model's known failure modes:
-- Prefer the `replace_in_file` tool for targeted edits; do NOT rewrite whole files
-  with `write_file` unless necessary -- whole-file rewrites drop code and waste tokens.
+- Prefer a targeted, surgical edit over rewriting a whole file with `write_file`
+  unless a full rewrite is truly needed -- whole-file rewrites drop code and waste
+  tokens (use whichever surgical edit tool your tool list offers).
 - Do NOT modify shared helper functions or modules unless the task explicitly requires
   it -- incidental edits to shared code cause collateral test failures elsewhere.
 - When writing ngspice/SPICE decks for analog circuits, model an active regulator as a
@@ -110,6 +120,25 @@ def worker_guidance_for(model: str, available_tools: "Optional[set[str]]" = None
     return guidance
 
 
+def worker_system_for(model: str) -> str:
+    """Assemble the solve worker's system prompt for *model*.
+
+    Layered onto the base worker contract: the environment note (use
+    ``python3`` when this box lacks ``python`` -- so the worker does not waste an
+    iteration on ``python: not found``) and any per-model steering that matches.
+    Each layer is appended only when non-empty, so with neither the result is
+    exactly ``_WORKER_SYSTEM``.
+    """
+    system = _WORKER_SYSTEM
+    hint = python_invocation_hint()
+    if hint:
+        system = f"{system}\n{hint}"
+    guidance = worker_guidance_for(model)
+    if guidance:
+        system = f"{system}\n{guidance}"
+    return system
+
+
 @dataclass(frozen=True)
 class SolveResult:
     """Outcome of a verified solve run."""
@@ -139,6 +168,9 @@ class SolveResult:
     # Full re-appliable binary patch (worktree vs its baseline). Unlike the
     # clipped diff_excerpt, this is what /apply lands on the real tree.
     patch: str = ""
+    # The ref the diffs are against; the apply hint names it because guardrail
+    # baseline commits make a bare `git diff` in the worktree incomplete.
+    apply_ref: str = ""
     error: str = ""
 
 
@@ -378,15 +410,15 @@ def _run_tests_in(
     cancel_token: Optional[CancellationToken] = None,
 ) -> "tuple[str, int]":
     """Run *cmd* inside *cwd*; return (combined output, returncode)."""
-    try:
-        output, returncode, timed_out = run_cancellable_shell(
-            cmd, cwd, timeout, cancel_token,
-        )
+    from .verification import check_candidate
+
+    def run():
+        output, returncode, timed_out = run_cancellable_shell(cmd, cwd, timeout, cancel_token)
         if timed_out:
             return f"[tests timed out after {timeout}s]", -1
         return output.strip(), returncode
-    except RunCancelled:
-        raise
+
+    return check_candidate(cwd, run)
 
 
 # Signatures that mean the verify command never actually ran -- an environment
@@ -412,6 +444,25 @@ def _is_infra_failure(output: str, returncode: int) -> bool:
     return any(signature in low for signature in _INFRA_FAILURE_SIGNATURES)
 
 
+# The subset of infra signatures that mean "the runner started and collected
+# nothing" rather than "the runner could not start". On the PREFLIGHT gate this
+# is the expected state of a greenfield/create task -- the worker is supposed to
+# write the tests -- so it is NOT an abort. Post-work it stays a real fail: the
+# verified loop scores exit != 0 as unpassed, which is the hollow-green guard.
+_NO_TESTS_COLLECTED_SIGNATURES = (
+    "no tests ran",
+    "no tests were collected",
+)
+
+
+def _is_no_tests_collected(output: str, returncode: int) -> bool:
+    """True when the verify command RAN but found no tests to check yet."""
+    if returncode == 5:  # pytest's dedicated "no tests collected" exit code
+        return True
+    low = output.lower()
+    return any(signature in low for signature in _NO_TESTS_COLLECTED_SIGNATURES)
+
+
 def _preflight_gate(
     test_cmd: str,
     cwd: str,
@@ -423,12 +474,19 @@ def _preflight_gate(
     Returns a human-readable error when the command does not run at all (an
     environment/config problem the agent cannot fix); returns None when the gate
     is healthy -- whether or not its tests currently pass.
+
+    A gate that RAN but collected no tests (pytest exit 5) is healthy here: a
+    greenfield/create task starts with no tests, and the worker is supposed to
+    write them. That is distinct from an environment failure and, post-work,
+    from a hollow-green suite -- both of which are handled elsewhere.
     """
     if cancel_token is None:
         output, returncode = _run_tests_in(test_cmd, cwd, timeout)
     else:
         output, returncode = _run_tests_in(test_cmd, cwd, timeout, cancel_token)
-    if _is_infra_failure(output, returncode):
+    if _is_infra_failure(output, returncode) and not _is_no_tests_collected(
+        output, returncode
+    ):
         stripped = output.strip()
         detail = stripped.splitlines()[-1] if stripped else f"exit code {returncode}"
         return f"verify command did not run ({test_cmd!r}): {detail}"
@@ -753,6 +811,165 @@ def _minimize_blast_radius(
     return False
 
 
+class _TransportAborted(RuntimeError):
+    """Raised inside the verify loop when a task's transport keeps failing.
+
+    Carries the last provider error so the abandoned task can still say what
+    killed it. Private to this module: it never escapes ``run_verified_task``,
+    which converts it into a failed WorkerResult like any other dead end.
+    """
+
+    def __init__(self, detail: str, failures: int) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.failures = failures
+
+
+class _FatalProviderError(RuntimeError):
+    """Raised when an iteration dies of something no retry could survive.
+
+    Session limits, dead keys, empty balances, unknown models and over-long
+    prompts fail identically every time, so the verify loop must not spend its
+    retry and escalation budget on them. Carries the rendered reason so the
+    abandoned task can say, in the provider's own words, what stopped it.
+    """
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
+def _snapshot_worktree(path: str) -> Optional[str]:
+    """Capture *path*'s whole diff against HEAD, so the state can be restored.
+
+    New files are marked intent-to-add first, so a file the worker is about to
+    create is part of the snapshot rather than invisible to it. An empty string
+    is a legitimate snapshot (a clean tree); ``None`` means git could not answer,
+    which disables the rewind rather than risking a partial one.
+    """
+    try:
+        if _git_in(path, ["add", "-N", "."]).returncode != 0:
+            return None
+        diff = _git_in(path, ["diff", "--binary", "HEAD"])
+    except Exception:
+        return None
+    return diff.stdout if diff.returncode == 0 else None
+
+
+def _rewind_worktree(path: str, snapshot: str) -> bool:
+    """Put *path* back to the state *snapshot* was taken from. True on success.
+
+    Discards tracked edits and untracked files (ignored files are left alone, so
+    a virtualenv or build cache in the worktree survives), then re-applies the
+    snapshot patch. Best-effort: any git failure returns False and leaves the
+    tree as it was, so the caller can tell the truth about what is on disk.
+    """
+    try:
+        _git_in(path, ["reset", "-q"])  # drop the intent-to-add marks
+        if _git_in(path, ["checkout", "--", "."]).returncode != 0:
+            return False
+        if _git_in(path, ["clean", "-fdq"]).returncode != 0:
+            return False
+        if not snapshot.strip():
+            return True
+        applied = _git_in(
+            path, ["apply", "--whitespace=nowarn", "-"], input_text=snapshot,
+        )
+        return applied.returncode == 0
+    except Exception:
+        return False
+
+
+def _iteration_edits(before: Optional[str], after: Optional[str]) -> "tuple[str, ...]":
+    """Paths whose diff-against-HEAD changed between the two snapshots.
+
+    Scoped to what THIS iteration wrote: a file already edited by an earlier,
+    kept iteration only counts if this one changed it further.
+    """
+    if before is None or after is None:
+        return ()
+
+    def _by_path(patch: str) -> dict[str, tuple[str, ...]]:
+        return {
+            fd.post_path: tuple(h.body for h in fd.hunks)
+            for fd in _parse_file_diffs(patch)
+            if fd.post_path
+        }
+
+    old = _by_path(before)
+    new = _by_path(after)
+    return tuple(sorted(
+        path for path in set(old) | set(new) if old.get(path) != new.get(path)
+    ))
+
+
+def _fatal_failure_text(
+    exc: BaseException,
+    model: str,
+    label: str,
+    edits: "tuple[str, ...]" = (),
+    rewound: bool = False,
+) -> str:
+    """Render a fatal provider error as the task's reason for stopping.
+
+    Read by a human staring at a failed row, not by the next iteration -- there
+    is no next iteration. So it names the lane and model that raised it and then
+    quotes the provider verbatim, because the upstream sentence ("You've hit your
+    session limit - resets 12:50am") is the whole answer and any paraphrase of it
+    is worse.
+    """
+    lane = f"{label} ({model})" if label else model
+    text = f"{lane} raised {type(exc).__name__}: {exc}"
+    text = (
+        f"{text.rstrip('.')}. This cannot succeed on retry, so the task was "
+        "abandoned without another attempt."
+    )
+    if not edits:
+        return f"{text} No edits were made."
+    listed = ", ".join(edits)
+    if rewound:
+        return (
+            f"{text} It died mid-edit after changing {listed}; those partial "
+            "changes were discarded."
+        )
+    return (
+        f"{text} It died mid-edit and left these files partially changed: {listed}."
+    )
+
+
+def _transport_failure_text(
+    exc: BaseException,
+    model: str,
+    edits: "tuple[str, ...]" = (),
+    rewound: bool = False,
+) -> str:
+    """Render a provider exception as feedback the next iteration can read.
+
+    The worker gets up to ``max_rounds`` tool-calling rounds, so a stream that
+    dies late has already written files. Saying "no edits were made" in that case
+    contradicts the changed-files note the verify loop prepends from the live
+    worktree, and hands the next iteration a prompt that argues with itself. So
+    the text reports what actually happened to the half-finished work.
+    """
+    reached = (
+        f"The previous attempt did not reach the model: {model} raised "
+        f"{type(exc).__name__}: {exc}."
+    )
+    if not edits:
+        return f"{reached} No edits were made."
+    listed = ", ".join(edits)
+    if rewound:
+        return (
+            f"{reached} It died mid-edit after changing {listed}; those partial "
+            "changes were discarded, so the worktree is back where this attempt "
+            "started. Begin again from the task."
+        )
+    return (
+        f"{reached} It died mid-edit and left these files partially changed: "
+        f"{listed}. Review them and either finish or revert them."
+    )
+
+
 def run_verified_task(
     provider,
     worktree_path: str,
@@ -773,9 +990,11 @@ def run_verified_task(
     on_progress: ProgressCallback = None,
     on_tokens: TokensCallback = None,
     on_cost: CostCallback = None,
+    on_turns: TurnsCallback = None,
     on_tool_event=None,
     cancel_token: Optional[CancellationToken] = None,
     context: str = "",
+    max_transport_failures: int = 2,
 ) -> "tuple[WorkerResult, list[str], list[str]]":
     """Run the escalating verified loop for one task against an existing worktree.
 
@@ -788,6 +1007,17 @@ def run_verified_task(
     original within-provider behavior). ``provider_label``/``escalation_label``
     name each provider for the returned handoff record.
 
+    A provider or transport error during an iteration is treated as a failed
+    iteration rather than a dead task: the loop retries and escalates exactly as
+    it does for a red suite, because most such errors are transient and the
+    escalation lane is usually a different endpoint. ``max_transport_failures``
+    consecutive ones on the same task abandon it, so a dead key cannot spend the
+    whole retry budget proving it is dead. A worker gets many tool-calling rounds
+    per iteration, so a late failure has already written files: those partial
+    edits are rewound before the retry, which both keeps unverified half-work out
+    of a later green result and makes the retry prompt's account of the worktree
+    true.
+
     Returns (WorkerResult, models used per iteration, providers used per iteration).
     """
     models_used: list[str] = []
@@ -795,6 +1025,9 @@ def run_verified_task(
     tokens_by_provider: dict[str, list[int]] = {}
     cost_by_provider: dict[str, float] = {}
     state = {"iteration": 0}
+    # Feedback from a transport failure, handed to run_tests so the iteration is
+    # scored red without running a suite against an unedited worktree.
+    transport = {"error": "", "consecutive": 0}
 
     def _agent_for(iteration: int) -> "tuple[object, str, str]":
         """Resolve the (provider, model, provider label) that runs *iteration*."""
@@ -816,8 +1049,7 @@ def run_verified_task(
             on_progress("editing", model)
         original_model = agent.config.model
         agent.config.model = model
-        guidance = worker_guidance_for(model)
-        worker_system = f"{_WORKER_SYSTEM}\n{guidance}" if guidance else _WORKER_SYSTEM
+        worker_system = worker_system_for(model)
         try:
             agent_kwargs = {
                 "system": worker_system,
@@ -826,28 +1058,109 @@ def run_verified_task(
             }
             if cancel_token is not None:
                 agent_kwargs["cancel_token"] = cancel_token
-            response = run_agent_in_worktree(agent, prompt, path, **agent_kwargs)
+            # Taken before the call so a transport death can be scoped to what
+            # THIS iteration wrote, and rewound to leave the worktree matching
+            # the prompt the retry is handed.
+            before = _snapshot_worktree(path)
+            try:
+                response = run_agent_in_worktree(agent, prompt, path, **agent_kwargs)
+            except (RunCancelled, KeyboardInterrupt):
+                raise
+            except Exception as exc:  # provider/transport error -> failed iteration
+                edits = _iteration_edits(before, _snapshot_worktree(path))
+                rewound = bool(edits) and _rewind_worktree(path, before or "")
+                if is_fatal_provider_error(exc):
+                    # Retire the failing account, not an independently configured
+                    # healthy fallback. Never retry a fatal error on this lane.
+                    # A terminal error (an exhausted absolute turn ceiling) is
+                    # excluded from the fallback as well: replaying the turn on
+                    # a different provider would replay the same overrun.
+                    if (escalate and escalation_provider is not None
+                            and agent is not escalation_provider
+                            and not is_terminal_provider_error(exc)
+                            and state["iteration"] < max_iterations):
+                        transport["error"] = (
+                            f"{label} ({model}) is unavailable: {exc}. "
+                            "Continuing on the configured escalation provider."
+                        )
+                        state["iteration"] = max(state["iteration"], escalate_after)
+                        if on_progress:
+                            on_progress("provider-unavailable", transport["error"])
+                        return ""
+                    # No retry and no escalation: every further attempt would
+                    # buy the same sentence back at full price.
+                    raise _FatalProviderError(
+                        _fatal_failure_text(exc, model, label, edits, rewound)
+                    ) from exc
+                detail = _transport_failure_text(exc, model, edits, rewound)
+                transport["consecutive"] += 1
+                transport["error"] = detail
+                if on_progress:
+                    on_progress("provider-error", detail)
+                if transport["consecutive"] >= max_transport_failures:
+                    raise _TransportAborted(detail, transport["consecutive"]) from exc
+                return detail
+            transport["consecutive"] = 0
             usage = getattr(agent, "last_usage", None)
             if isinstance(usage, Usage):
                 bucket = tokens_by_provider.setdefault(label, [0, 0])
                 bucket[0] += usage.prompt_total
                 bucket[1] += usage.output
                 if on_tokens is not None:
-                    on_tokens(usage.prompt_total, usage.output)
+                    on_tokens(
+                        usage.prompt_total, usage.output,
+                        usage.cache_read, usage.cache_write,
+                    )
+            # Round trips for THIS call. Read here, beside the usage, because
+            # it is the only point that sees every iteration -- last_rounds is
+            # overwritten by the next one. None means the provider does not
+            # track it, and an untracked turn is credited as nothing.
+            rounds = getattr(agent, "last_rounds", None)
+            if on_turns is not None and isinstance(rounds, int) and rounds > 0:
+                on_turns(rounds)
             cost = getattr(agent, "last_cost", None)
-            if isinstance(cost, (int, float)) and cost:
+            source = REPORTED
+            if not isinstance(cost, (int, float)):
+                # Only OpenRouter reports a real per-request cost. For every
+                # other provider, price the tokens from the rate table -- keyed
+                # on the model that actually produced them (this iteration's
+                # model, not the run's), so a Claude/Gemini escalation is billed
+                # as itself instead of silently contributing $0 to the run. A
+                # real reported cost always wins; this is only the fallback.
+                # A flat-rate CLI lane has no per-token bill at all, so the
+                # table would invent dollars nobody was sent. Only the live
+                # agent knows how its lane authenticates.
+                cost, source = (
+                    priced_cost(
+                        label, model, usage,
+                        subscription=is_subscription_lane(agent),
+                    )
+                    if isinstance(usage, Usage) else (None, UNKNOWN)
+                )
+            if cost:
                 cost_by_provider[label] = cost_by_provider.get(label, 0.0) + float(cost)
                 if on_cost is not None:
-                    on_cost(float(cost))
+                    on_cost(float(cost), source)
             return response
         finally:
             agent.config.model = original_model
 
     def run_tests(path: str) -> "tuple[str, int]":
         # Restore the scaffolded gating tests (snapshotted below, once the
-        # preflight gate passes) before every verification, so any worker edits
+        # preflight gate passes) at EVERY iteration boundary, so any worker edits
         # to them are reverted and cannot weaken the spec that grades the worker.
+        # Above the transport short-circuit on purpose: a worker that weakened a
+        # gating test and then lost its stream must not leave that weakening
+        # behind, and the restore is cheap and idempotent.
         _restore_files(test_snapshot)
+        # An iteration whose transport died was already scored: its edits (if
+        # any) are rewound, so running the suite would only re-measure the
+        # previous state. Let the provider error be the failure the next prompt
+        # reacts to.
+        if transport["error"]:
+            failure = transport["error"]
+            transport["error"] = ""
+            return failure, 1
         if on_progress:
             on_progress("verifying", f"running: {test_cmd}")
         if cancel_token is None:
@@ -893,7 +1206,57 @@ def run_verified_task(
         describe_changes=_worktree_change_summary,
         context=context,
     )
-    result = worker.run(task, on_attempt=on_attempt)
+    seen: list[VerifyAttempt] = []
+
+    def record(attempt: VerifyAttempt) -> None:
+        seen.append(attempt)
+        on_attempt(attempt)
+
+    try:
+        result = worker.run(task, on_attempt=record)
+    except _FatalProviderError as fatal:
+        # The lane said something a retry cannot change. Report it verbatim.
+        if on_progress:
+            on_progress("aborted", fatal.detail)
+        failed = WorkerResult(
+            task=task,
+            passed=False,
+            iterations=state["iteration"],
+            attempts=tuple(seen),
+            worktree_path=worktree_path,
+            error=fatal.detail,
+        )
+        tokens_breakdown = tuple(
+            (prov, ins, outs) for prov, (ins, outs) in tokens_by_provider.items()
+        )
+        return (
+            failed, models_used, providers_used,
+            tokens_breakdown, tuple(cost_by_provider.items()),
+        )
+    except _TransportAborted as aborted:
+        # The lane, not the task, is broken. Report what was seen so far with the
+        # provider's own words, rather than a bare "tests failed".
+        error = (
+            f"abandoned after {aborted.failures} consecutive provider failures. "
+            f"{aborted.detail}"
+        )
+        if on_progress:
+            on_progress("aborted", error)
+        failed = WorkerResult(
+            task=task,
+            passed=False,
+            iterations=state["iteration"],
+            attempts=tuple(seen),
+            worktree_path=worktree_path,
+            error=error,
+        )
+        tokens_breakdown = tuple(
+            (prov, ins, outs) for prov, (ins, outs) in tokens_by_provider.items()
+        )
+        return (
+            failed, models_used, providers_used,
+            tokens_breakdown, tuple(cost_by_provider.items()),
+        )
 
     # Blast-radius guardrail: when the worker leaves the suite red, try dropping
     # just its needless (non-additive) edits to shared code and re-verifying once.
@@ -917,7 +1280,11 @@ def run_verified_task(
     return result, models_used, providers_used, tokens_breakdown, cost_breakdown
 
 
-def _resolve_escalation(app, escalate_to) -> "tuple[Optional[object], str, Optional[str]]":
+def _resolve_escalation(
+    app,
+    escalate_to,
+    current: "Optional[tuple[str, str]]" = None,
+) -> "tuple[Optional[object], str, Optional[str]]":
     """Resolve *escalate_to* into (provider instance, provider name, model).
 
     *escalate_to* is either a provider name (``"glm"``) or a
@@ -927,6 +1294,10 @@ def _resolve_escalation(app, escalate_to) -> "tuple[Optional[object], str, Optio
     *escalate_to* is falsy or names a provider that is not available -- in which
     case escalation stays within the primary provider (within-provider frontier
     lift), a graceful degradation rather than an abort.
+
+    *current* is the ``(provider, model)`` lane that just ran. Escalating into it
+    would re-run the exact model that already failed, so that resolves to no
+    escalation too -- the caller reports the stall honestly instead.
     """
     if not escalate_to:
         return None, "", None
@@ -940,6 +1311,8 @@ def _resolve_escalation(app, escalate_to) -> "tuple[Optional[object], str, Optio
         return None, "", None
     if not model:
         model = app.config.get_model_for(name, fast=False)
+    if current is not None and (name, model) == tuple(current):
+        return None, "", None
     return provider, name, model
 
 
@@ -964,6 +1337,7 @@ def run_solve(
     cancel_token: Optional[CancellationToken] = None,
     run_context: Optional[RunContext] = None,
     context: str = "",
+    max_transport_failures: int = 2,
 ) -> SolveResult:
     """Run *task* to a verified diff in an isolated worktree.
 
@@ -1050,27 +1424,56 @@ def run_solve(
         or (app.config.get_bulk_model(provider_name) if escalate else frontier_model)
     )
     escalation_provider, escalation_name, escalation_model = _resolve_escalation(
-        app, escalate_to
+        # The workers already run this lane, so escalating into it would re-run
+        # the model that just stalled and charge for the same answer twice.
+        app, escalate_to, current=(provider_name, bulk_model),
     )
-    manager = WorktreeManager()
+    # Built here rather than left to raise: a setup failure means the run never
+    # started, and an exception escaping the lane reaches the screen as a raw
+    # `Error: <repr>`. The manager's own message already names the consequence
+    # and the next step, so it is carried through as the blocked reason.
+    try:
+        manager = WorktreeManager()
+    except Exception as exc:
+        if run_context is not None:
+            run_context.task_status("solve", task, TaskStatus.BLOCKED, error=str(exc))
+        return SolveResult(
+            task=task,
+            provider=provider_name,
+            passed=False,
+            iterations=0,
+            attempts=(),
+            worktree_path="",
+            outcome=RunOutcome.BLOCKED,
+            verification_kind=verification_kind,
+            error=str(exc),
+        )
     token_totals = [0, 0]
     cost_total = [0.0]
     path = ""
     models_used: list[str] = []
     providers_used: list[str] = []
 
-    def _accumulate_tokens(in_tokens: int, out_tokens: int) -> None:
+    def _accumulate_tokens(
+        in_tokens: int, out_tokens: int, cache_read: int = 0, cache_write: int = 0,
+    ) -> None:
         token_totals[0] += in_tokens
         token_totals[1] += out_tokens
         if run_context is not None:
-            run_context.add_tokens(in_tokens, out_tokens)
+            run_context.add_tokens(in_tokens, out_tokens, cache_read, cache_write)
         if on_tokens is not None:
+            # The caller's callback is the public two-int contract; the cache
+            # split goes only to the ledger, which has a column for it.
             on_tokens(in_tokens, out_tokens)
 
-    def _accumulate_cost(cost: float) -> None:
+    def _accumulate_turns(turns: int) -> None:
+        if run_context is not None:
+            run_context.add_turns(turns)
+
+    def _accumulate_cost(cost: float, source: str = ESTIMATED) -> None:
         cost_total[0] += cost
         if run_context is not None:
-            run_context.add_cost(cost)
+            run_context.add_cost(cost, source)
 
     try:
         if token is not None:
@@ -1091,6 +1494,7 @@ def run_solve(
             bulk_model=bulk_model,
             frontier_model=frontier_model,
             max_iterations=max_iterations,
+            max_transport_failures=max_transport_failures,
             max_rounds=max_rounds,
             escalate=escalate,
             escalate_after=escalate_after,
@@ -1102,6 +1506,7 @@ def run_solve(
             on_progress=on_progress,
             on_tokens=_accumulate_tokens,
             on_cost=_accumulate_cost,
+            on_turns=_accumulate_turns,
             on_tool_event=on_tool_event,
             cancel_token=token,
             context=context,
@@ -1155,6 +1560,7 @@ def run_solve(
             diff_stat=snapshot.diff_stat,
             diff_excerpt=snapshot.diff_excerpt,
             changed_files=snapshot.changed_files,
+            apply_ref=getattr(snapshot, "baseline_ref", ""),
             models_used=tuple(models_used),
             providers_used=tuple(providers_used),
             input_tokens=token_totals[0],

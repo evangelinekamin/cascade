@@ -2,8 +2,13 @@
 
 import hashlib
 import json
+import re
+import time
+from dataclasses import replace
 from typing import Optional, Iterator, TYPE_CHECKING
 import httpx
+from ._anthropic_cache import apply_cache_breakpoints
+from ._image_parts import content_for_openai
 from .base import BaseProvider, ProviderConfig, Message, ToolEventCallback
 from .registry import register_provider
 from ._openai_tools import openai_ask_with_tools, _http_error_text
@@ -16,6 +21,16 @@ if TYPE_CHECKING:
 # The live endpoint-metadata fetch is disabled wholesale by the test suite (which
 # has no network and asserts on unmutated config); production leaves it on.
 _META_ENABLED = True
+
+# Matches google/gemini-3, gemini-3.7-flash, gemini-3-pro-preview and friends,
+# but never gemini-2.5-*: only the 3.x family carries Google's "leave it at the
+# default" guidance and the encrypted thought signature that goes with it.
+_GEMINI_3_RE = re.compile(r"gemini-3(\.\d+)?\b")
+
+
+def _is_gemini_3(model: str) -> bool:
+    """Whether *model* names a Gemini 3.x model, however the host prefixes it."""
+    return bool(model) and _GEMINI_3_RE.search(model) is not None
 
 
 @register_provider("openrouter")
@@ -30,12 +45,47 @@ class OpenRouterProvider(BaseProvider):
     def __init__(self, config: ProviderConfig):
         super().__init__(config)
         self.base_url = config.base_url or "https://openrouter.ai/api/v1"
-        self.client = httpx.Client(timeout=60.0)
+        # Connect fast, read patiently. A flat 60s killed orchestrator turns
+        # mid-generation: a frontier model reasoning over a 50k-token planning
+        # context routinely takes longer than that to produce its first byte of
+        # a non-streamed response. Each kill then retried from scratch, paying a
+        # full prefill per attempt, and surfaced as provider_unavailable several
+        # minutes later -- a timeout presenting as a network fault.
+        #
+        # A ceiling is not a wait: a fast call still returns fast, so raising it
+        # only changes the behaviour of calls that would otherwise have died.
+        self.client = httpx.Client(
+            timeout=httpx.Timeout(connect=15.0, read=300.0, write=60.0, pool=15.0),
+        )
         self._last_generation_id: Optional[str] = None
-        self._meta_applied = False
+        # Which model the derived metadata below was computed for; None until
+        # the first request. Re-derived whenever config.model changes.
+        self._meta_model: Optional[str] = None
+        # Failed metadata fetches retry, but not before this monotonic time:
+        # an outage costs one attempt a minute, not one per request.
+        self._meta_retry_at: float = 0.0
         # Cleared when the model's endpoints reject `temperature` (a reasoning
         # model): sending it with require_parameters filters out every endpoint.
         self._send_temperature = True
+        # A price cliff pinned by config, kept apart from the one derived from
+        # endpoint metadata: the derived value is per-MODEL, so /model must be
+        # able to clear it (a flat-priced model inheriting luna's 272k cliff
+        # would compact for a cost that no longer exists), while an operator's
+        # pin outlives every switch.
+        self._configured_cliff = config.price_cliff_tokens
+        # Same separation for the context window: the derived value is
+        # per-MODEL, so every /model switch must re-derive from this configured
+        # baseline (None means "discover"), never from the previous model's
+        # derivation -- a small model's window kept for a large one compacts
+        # 4-8x early, and a large one kept for a small model draws hard
+        # context-length 400s.
+        self._configured_window = config.context_window
+        # A pristine copy of the operator-configured settings, captured before
+        # _apply_meta folds any per-model derived facts into self.config. Lane
+        # clones (swarm.auto._lane_provider) build from this so a clone running
+        # a different model never inherits this model's derived window or
+        # cliff -- least of all as an operator pin.
+        self.configured_baseline = replace(config)
 
     def _apply_meta(self) -> None:
         """Once per model, fold live OpenRouter endpoint metadata into the config.
@@ -45,9 +95,28 @@ class OpenRouterProvider(BaseProvider):
         prefers unquantized, fast, cheap endpoints when no order is pinned. Any
         failure leaves the configured defaults untouched.
         """
-        if self._meta_applied or not _META_ENABLED:
+        # Keyed on the MODEL, not a bare "have we run" latch. /model switches
+        # config.model on a live provider, and a one-shot latch left every
+        # derived fact computed for whichever model happened to come first --
+        # so switching from a model that accepts `temperature` to a reasoning
+        # model that rejects it kept sending it, and with require_parameters
+        # that filters out every endpoint: a 404 "No endpoints found that can
+        # handle the requested parameters".
+        if self._meta_model == self.config.model or not _META_ENABLED:
             return
-        self._meta_applied = True
+        if time.monotonic() < self._meta_retry_at:
+            return
+        self._meta_model = self.config.model
+        # Reset ALL derived state to the configured baseline before
+        # re-deriving: a stale False here would silently keep suppressing
+        # temperature for a model that wants it, and a stale window or cliff
+        # belongs to the PREVIOUS model. Restoring first also makes the
+        # failure path below honest -- an early return leaves the configured
+        # defaults, exactly as the docstring promises, not whatever the last
+        # model's metadata happened to derive.
+        self._send_temperature = True
+        self.config.context_window = self._configured_window
+        self.config.price_cliff_tokens = self._configured_cliff
         try:
             from .openrouter_meta import model_meta
 
@@ -55,18 +124,74 @@ class OpenRouterProvider(BaseProvider):
         except Exception:
             meta = None
         if meta is None:
+            # Leave the latch open so a later request retries -- model_meta
+            # deliberately does not cache failures either. Latched-on-failure
+            # meant one transient blip froze this model's derivations (and
+            # kept sending temperature to a reasoning model, which with
+            # require_parameters filters out every endpoint) until restart.
+            self._meta_model = None
+            self._meta_retry_at = time.monotonic() + 60.0
             return
         self._send_temperature = meta.supports_temperature
-        if self.config.context_window is None and meta.effective_context:
+        if self._configured_window is None and meta.effective_context:
             self.config.context_window = meta.effective_context
+        # Live metadata fills in what config left unset, and an operator who
+        # turned the behavior off gets nothing to honor. Only this lane
+        # publishes tiered pricing; every other provider leaves the field None
+        # and behaves exactly as before.
+        if self.config.respect_price_cliff:
+            self.config.price_cliff_tokens = (
+                self._configured_cliff
+                if self._configured_cliff is not None
+                else meta.price_cliff_tokens
+            )
+        # The order is NOT baked in here: it is resolved per request by
+        # _prefs_for, against the model actually being called.
         prefs = dict(self.config.provider_preferences or {})
         prefs.setdefault("require_parameters", True)
         prefs.setdefault("allow_fallbacks", True)
-        # Respect an explicitly pinned order; otherwise route by the quality rank
-        # (unquantized > throughput > price).
-        if not prefs.get("order") and meta.recommended_order:
-            prefs["order"] = list(meta.recommended_order[:6])
         self.config.provider_preferences = prefs
+
+    def _prefs_for(self, model: str) -> Optional[dict]:
+        """Routing preferences for one request, ranked for *this* model.
+
+        The order is computed from OpenRouter's own endpoint metadata --
+        cache-read price dominant, then quantization and throughput -- and
+        cached per model. Per MODEL is the point: the openrouter lane runs
+        several, and a single order computed once for one of them is inert
+        for the rest, which leaves routing free to hop hosts. Hopping is what
+        makes the prompt cache worthless, since cache lives per host.
+
+        A configured ``order`` is the operator's pin and leads, limited to the
+        hosts that actually serve this model: one lane runs several models,
+        and a pin naming a host that serves none of them must not disturb
+        their ranking. The computed ranking fills in behind it.
+        """
+        prefs = dict(self.config.provider_preferences or {})
+        prefs.setdefault("require_parameters", True)
+        prefs.setdefault("allow_fallbacks", True)
+        from .openrouter_meta import model_meta
+
+        meta = (
+            model_meta(model or self.config.model, base_url=self.base_url)
+            if _META_ENABLED else None
+        )
+        if meta is not None and meta.recommended_order:
+            serving = {endpoint.provider_name for endpoint in meta.endpoints}
+            pinned = [
+                host for host in prefs.get("order") or ()
+                if isinstance(host, str) and host in serving
+            ]
+            prefs["order"] = list(dict.fromkeys([*pinned, *meta.recommended_order]))[:6]
+        else:
+            # No metadata: a stale order computed for a DIFFERENT model is
+            # worse than none, because hosts that do not serve this one make
+            # it inert and routing falls back across every endpoint. Sort by
+            # price so the fallback cannot be the dearest host that happens
+            # to serve it.
+            prefs.pop("order", None)
+            prefs.setdefault("sort", "price")
+        return prefs or None
 
     @property
     def last_generation_id(self) -> Optional[str]:
@@ -94,9 +219,19 @@ class OpenRouterProvider(BaseProvider):
         return fallback
 
     def _temperature_to_send(self) -> Optional[float]:
-        """The request temperature, or None to omit it when the model's endpoints
-        reject it (a reasoning model -- sending it would filter out every one)."""
-        return self.config.temperature if self._send_temperature else None
+        """The request temperature, or None to omit it.
+
+        Omitted when the model's endpoints reject it (a reasoning model --
+        sending it would filter out every one), and for the Gemini 3.x family,
+        which Google asks be left at its own default of 1.0. Our configured 0.7
+        is not a considered choice for that family, and a low temperature has
+        empirically made a reasoning model loop on identical tool calls.
+        Omitting is always safe under ``require_parameters``: it constrains
+        routing only when a parameter IS sent.
+        """
+        if not self._send_temperature or _is_gemini_3(self.config.model):
+            return None
+        return self.config.temperature
 
     @staticmethod
     def _session_key(system: Optional[str], messages: list[Message]) -> Optional[str]:
@@ -124,7 +259,7 @@ class OpenRouterProvider(BaseProvider):
         if system:
             api_messages.append({"role": "system", "content": system})
         api_messages.extend(
-            {"role": m["role"], "content": m["content"]}
+            {"role": m["role"], "content": content_for_openai(m)}
             for m in messages
         )
         return api_messages
@@ -142,15 +277,20 @@ class OpenRouterProvider(BaseProvider):
             "stream": True,
             "stream_options": {"include_usage": True},
         }
-        if self._send_temperature:
-            payload["temperature"] = self.config.temperature
+        _temperature = self._temperature_to_send()
+        if _temperature is not None:
+            payload["temperature"] = _temperature
         if self.config.max_tokens:
             payload["max_tokens"] = self.config.max_tokens
-        if self.config.provider_preferences:
-            payload["provider"] = self.config.provider_preferences
+        prefs = self._prefs_for(payload.get("model", ""))
+        if prefs:
+            payload["provider"] = prefs
         session_id = self._session_key(system, messages)
         if session_id:
             payload["session_id"] = session_id
+        # Anthropic caches only the prefix ending at an explicit marker; without
+        # one a claude-* model on this lane pays full input price every turn.
+        payload = apply_cache_breakpoints(payload)
 
         with self.client.stream(
             "POST", url, json=payload, headers=self._headers()
@@ -267,12 +407,14 @@ class OpenRouterProvider(BaseProvider):
                 },
             },
         }
-        if self._send_temperature:
-            payload["temperature"] = self.config.temperature
+        _temperature = self._temperature_to_send()
+        if _temperature is not None:
+            payload["temperature"] = _temperature
         if self.config.max_tokens:
             payload["max_tokens"] = self.config.max_tokens
-        if self.config.provider_preferences:
-            payload["provider"] = self.config.provider_preferences
+        prefs = self._prefs_for(payload.get("model", ""))
+        if prefs:
+            payload["provider"] = prefs
 
         self._last_usage = None
         self._last_round_usage = None
@@ -328,6 +470,7 @@ class OpenRouterProvider(BaseProvider):
         self._apply_meta()
         self._last_usage = None
         self._last_round_usage = None
+        self._last_rounds = None
         session_id = self._session_key(system, messages)
         try:
             return openai_ask_with_tools(
@@ -345,14 +488,18 @@ class OpenRouterProvider(BaseProvider):
                 on_pending_message=on_pending_message,
                 on_usage=lambda usage: setattr(self, "_last_usage", usage),
                 on_round_usage=lambda usage: setattr(self, "_last_round_usage", usage),
+                on_rounds=lambda n: setattr(self, "_last_rounds", n),
+                on_conversation=self.record_wire_turn,
+                cache_probe=self._cache_probe,
                 hook_runner=self.hook_runner,
                 permissions=self.permission_engine,
                 context_window=window_for(
                     "openrouter", self.config.model, self.config.context_window,
                 ),
-                provider_preferences=self.config.provider_preferences,
+                provider_preferences=self._prefs_for(self.config.model),
                 session_id=session_id,
                 check_cancelled=self.raise_if_cancelled,
+                stream=self.config.stream_tool_loop,
             )
         except RuntimeError as exc:
             fallback_model = self.get_fallback_model()
@@ -376,15 +523,18 @@ class OpenRouterProvider(BaseProvider):
                     on_tool_event=on_tool_event,
                     on_pending_message=on_pending_message,
                     on_usage=lambda usage: setattr(self, "_last_usage", usage),
-                on_round_usage=lambda usage: setattr(self, "_last_round_usage", usage),
-                hook_runner=self.hook_runner,
-                permissions=self.permission_engine,
+                    on_round_usage=lambda usage: setattr(self, "_last_round_usage", usage),
+                    on_rounds=lambda n: setattr(self, "_last_rounds", n),
+                    on_conversation=lambda messages: self.record_wire_turn(messages, model=fallback_model),
+                    hook_runner=self.hook_runner,
+                    permissions=self.permission_engine,
                     context_window=window_for(
-                    "openrouter", self.config.model, self.config.context_window,
-                ),
-                    provider_preferences=self.config.provider_preferences,
+                        "openrouter", fallback_model, self.config.context_window,
+                    ),
+                    provider_preferences=self._prefs_for(fallback_model),
                     session_id=session_id,
                     check_cancelled=self.raise_if_cancelled,
+                    stream=self.config.stream_tool_loop,
                 )
             raise
 

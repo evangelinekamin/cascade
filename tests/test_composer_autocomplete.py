@@ -14,6 +14,9 @@ class _Harness(App):
         self.submitted: list[str] = []
 
     def compose(self) -> ComposeResult:
+        # The dropdown is provided by the enclosing screen (in the flow above
+        # the frame), exactly as MainScreen composes it.
+        yield AutocompleteDropdown(id="autocomplete")
         yield InputFrame(active_provider="claude", mode="plan")
 
     def on_chat_text_area_submitted(self, event: ChatTextArea.Submitted) -> None:
@@ -53,7 +56,7 @@ async def test_up_nav_moves_dropdown_not_history_when_open():
 
 
 @pytest.mark.asyncio
-async def test_enter_accepts_completion_when_dropdown_open():
+async def test_tab_accepts_completion_when_dropdown_open():
     app = _Harness()
     async with app.run_test() as pilot:
         ta = app.query_one("#main_input", ChatTextArea)
@@ -70,13 +73,13 @@ async def test_enter_accepts_completion_when_dropdown_open():
         await pilot.pause()
         assert dd.visible
 
-        await pilot.press("enter")
+        await pilot.press("tab")
         await pilot.pause()
 
-        # Enter filled the completion instead of submitting a partial command.
+        # Tab filled the completion instead of submitting a partial command.
         assert ta.text == f"/{matches[0].name} ", ta.text
         assert not dd.visible
-        assert app.submitted == [], "Enter must not submit while the dropdown is open"
+        assert app.submitted == [], "Tab must not submit while the dropdown is open"
 
 
 @pytest.mark.asyncio

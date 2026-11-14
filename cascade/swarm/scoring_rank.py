@@ -87,6 +87,10 @@ class ScoredCompetitor:
     tokens: int
     tok_per_s: Optional[float]
     cache_hit_pct: Optional[float]
+    # Round trips to finish the task. None when the run never recorded them --
+    # a first-class cost term, and the one that best predicts the bill, so an
+    # unknown must stay unknown rather than rank as a suspiciously good zero.
+    turns: Optional[int]
     disqualified: bool
     changed_files: "tuple[str, ...]" = ()
     notes: "tuple[str, ...]" = ()
@@ -107,12 +111,20 @@ def _quality_sort_key(quality_total: Optional[int]) -> "tuple[bool, int]":
     return (False, -quality_total)
 
 
+def _turns_sort_key(turns: Optional[int]) -> "tuple[bool, int]":
+    """Ascending by round trips; None (never measured) always sorts last."""
+    if turns is None:
+        return (True, 0)
+    return (False, turns)
+
+
 def _row_sort_key(row: ScoredCompetitor) -> tuple:
     return (
         row.disqualified,                      # non-disqualified sorts first
         -_GATE_RANK.get(row.gate, 0),           # pass > inconclusive > fail
         _quality_sort_key(row.quality_total),   # quality descending, None last
         row.cost,                               # cost ascending
+        _turns_sort_key(row.turns),             # turns ascending, None last
         -(row.tok_per_s or 0.0),                # tok/s descending (unknown last)
     )
 
@@ -121,7 +133,12 @@ def rank_leaderboard(rows: Sequence[ScoredCompetitor]) -> "tuple[ScoredCompetito
     """Best-first ordering. Pure: no I/O, safe to unit test directly.
 
     Non-disqualified rows sort before disqualified ones; within each group the
-    order is gate outcome, then quality total, then cost, then throughput --
-    the same secondary keys apply on both sides of the disqualified split.
+    order is gate outcome, then quality total, then cost, then turns, then
+    throughput -- the same secondary keys apply on both sides of the
+    disqualified split.
+
+    Turns sit just below cost because they are the same axis measured a
+    different way: where two models cost the same, the one that got there in
+    fewer round trips is the cheaper one to run at any other price point.
     """
     return tuple(sorted(rows, key=_row_sort_key))

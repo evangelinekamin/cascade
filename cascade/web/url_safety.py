@@ -123,7 +123,8 @@ def _allow_private() -> bool:
     return os.getenv(_ALLOW_PRIVATE_ENV, "").strip().lower() in {"true", "1", "yes"}
 
 
-def _is_blocked_ip(ip) -> bool:
+def is_blocked_ip(ip) -> bool:
+    """True for any address that is not the public internet (incl. the tailnet range)."""
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
@@ -165,7 +166,7 @@ def url_safety_error(url: str) -> Optional[str]:
             literal in n for n in _ALWAYS_BLOCKED_NETWORKS
         ):
             return "blocked cloud-metadata address"
-        if not _allow_private() and _is_blocked_ip(literal):
+        if not _allow_private() and is_blocked_ip(literal):
             return f"blocked private/internal address: {hostname}"
         return None
 
@@ -185,7 +186,7 @@ def url_safety_error(url: str) -> Optional[str]:
             return f"unparseable resolved address for {hostname}"
         if ip in _ALWAYS_BLOCKED_IPS or any(ip in n for n in _ALWAYS_BLOCKED_NETWORKS):
             return "blocked cloud-metadata address"
-        if not allow_private and _is_blocked_ip(ip):
+        if not allow_private and is_blocked_ip(ip):
             return f"blocked private/internal address: {hostname} -> {ip_str}"
     return None
 

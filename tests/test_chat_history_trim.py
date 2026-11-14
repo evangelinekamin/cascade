@@ -51,9 +51,9 @@ async def test_trims_tool_widgets_not_only_messages(monkeypatch):
     assert len(removed) == 3
     assert removed == kids[:3]
     # A trimmed tool widget is NOT stored as a recoverable message.
-    assert all(role in ("you", "claude") for role, _ in chat._overflow)
+    assert all(row[0] in ("you", "claude") for row in chat._overflow)
     # Only the one trimmed MessageWidget (kids[0]) is recoverable.
-    assert chat._overflow == [("you", "q1")]
+    assert chat._overflow == [("you", "q1", "", "")]
 
 
 @pytest.mark.asyncio

@@ -88,7 +88,7 @@ def test_tui_thinking_event_updates_window_title_state(tui_app):
     tui_app.state.active_provider = "gemini"
     tui_app.state.set_session_id("cedar-pulse")
     tui_app.state.cwd = "/home/eve/projects/aqua"
-    tui_app.state.mode = "design"
+    tui_app.state.mode = "build"
 
     tui_app.on_thinking_changed(ThinkingChanged("openrouter", True, "routing"))
     title = tui_app._terminal_window_title()
@@ -96,7 +96,7 @@ def test_tui_thinking_event_updates_window_title_state(tui_app):
     assert "openrouter" in title
 
     tui_app.on_thinking_changed(ThinkingChanged("openrouter", False, ""))
-    assert tui_app._terminal_window_title() == "aqua . design . cascade . gemini . cedar-pulse"
+    assert tui_app._terminal_window_title() == "aqua . build . cascade . gemini . cedar-pulse"
 
 
 class _FakeApp:
@@ -257,7 +257,7 @@ def test_main_screen_exit_emits_on_exit_once():
 
     screen = MainScreen()
     screen._active_provider = "claude"
-    screen._mode = "design"
+    screen._mode = "build"
     screen.set_timer = lambda *a, **k: None  # no event loop in this unit test
 
     token = active_app.set(app)
@@ -435,7 +435,7 @@ def test_model_command_rejects_unconfigured_provider():
     app.notify.assert_called_once_with(
         "Provider 'openai' is not configured. Available: claude"
     )
-    assert app.state.active_provider == "gemini"
+    assert app.state.active_provider == "kimi"
 
 
 def test_mode_command_rejects_mode_for_missing_provider():
@@ -450,16 +450,16 @@ def test_mode_command_rejects_mode_for_missing_provider():
     handler._cmd_mode(["build"])
 
     app.notify.assert_called_once_with(
-        "Mode 'build' is unavailable because provider 'openai' is not configured. "
+        "Mode 'build' is unavailable because provider 'openrouter' is not configured. "
         "Available modes: plan"
     )
-    assert app.state.mode == "design"
+    assert app.state.mode == "build"
 
 
 def test_mode_command_uses_configured_mode_provider_and_model(tmp_path):
     config = ConfigManager(str(tmp_path / "config.yaml"))
-    config.data["modes"]["design"]["provider"] = "openrouter"
-    config.data["modes"]["design"]["model"] = "kwaipilot/kat-coder-pro-v2"
+    config.data["modes"]["test"]["provider"] = "openrouter"
+    config.data["modes"]["test"]["model"] = "kwaipilot/kat-coder-pro-v2"
 
     openrouter = MagicMock()
     openrouter.config.model = "qwen/qwen3.5-9b"
@@ -473,12 +473,12 @@ def test_mode_command_uses_configured_mode_provider_and_model(tmp_path):
     app.notify = MagicMock()
 
     handler = CommandHandler(app)
-    handler._cmd_mode(["design"])
+    handler._cmd_mode(["test"])
 
     assert app.state.active_provider == "openrouter"
-    assert app.state.mode == "design"
+    assert app.state.mode == "test"
     assert openrouter.config.model == "kwaipilot/kat-coder-pro-v2"
-    app.notify.assert_called_once_with("Switched to design mode")
+    app.notify.assert_called_once_with("Switched to test mode")
 
 
 def test_mode_provider_command_applies_immediately_for_active_mode(tmp_path):
@@ -588,7 +588,7 @@ def test_ultrafast_command_reports_when_openrouter_missing():
     app.notify.assert_called_once_with(
         "Provider 'openrouter' is not configured. Available: claude"
     )
-    assert app.state.active_provider == "gemini"
+    assert app.state.active_provider == "kimi"
     assert app.state.fast_mode is False
 
 
@@ -604,24 +604,26 @@ def test_cycle_mode_skips_unconfigured_providers():
     app.get_branching_session.return_value = MagicMock()
 
     input_frame = MagicMock()
-    ghost = MagicMock()
-    chat = MagicMock()
+    status = MagicMock()
     screen.query_one = MagicMock(side_effect=lambda selector: {
         InputFrame: input_frame,
-        ProviderGhostTable: ghost,
-        ChatHistory: chat,
+        StatusBar: status,
     }[selector])
 
     token = active_app.set(app)
     try:
         screen.action_cycle_mode()
+        screen.action_cycle_mode()
+        screen._commit_pending_mode()
     finally:
         active_app.reset(token)
 
+    # With claude + openrouter configured the cycle is plan -> build; the
+    # second press stages build, the commit applies it.
     assert screen._active_provider == "openrouter"
-    assert screen._mode == "test"
+    assert screen._mode == "build"
     assert app.state.active_provider == "openrouter"
-    assert app.state.mode == "test"
+    assert app.state.mode == "build"
     app.get_branching_session.return_value.create_branch.assert_called_once_with(
         label="claude->openrouter",
         provider="openrouter",

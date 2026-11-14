@@ -179,12 +179,14 @@ def test_claude_caching_marks_last_tool_and_system_block():
         out, _log = prov.ask_with_tools(_msgs("hi"), tools, system="SYS")
 
     payload = post.call_args.kwargs["json"]
-    # One breakpoint on the last tool only.
-    assert payload["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+    # One breakpoint on the last tool only; stable-prefix breakpoints carry
+    # the 1-hour retention by default (CASCADE_CACHE_RETENTION=short opts out).
+    prefix_cc = {"type": "ephemeral", "ttl": "1h"}
+    assert payload["tools"][-1]["cache_control"] == prefix_cc
     assert "cache_control" not in payload["tools"][0]
     # System is promoted to a cached text block.
     assert payload["system"] == [
-        {"type": "text", "text": "SYS", "cache_control": {"type": "ephemeral"}}
+        {"type": "text", "text": "SYS", "cache_control": prefix_cc}
     ]
     assert out == "done"
 
@@ -251,7 +253,7 @@ def _read_tools(calls: list[str]) -> dict:
     return {"read_file": callable_to_tool_def("read_file", read_file, "read", read_only=True)}
 
 
-def test_claude_dedup_repeat_read_returns_stub():
+def test_claude_dedup_repeat_read_refetches_and_retires_the_old_copy():
     calls: list[str] = []
     tools = _read_tools(calls)
     prov = _api_provider()
@@ -263,8 +265,10 @@ def test_claude_dedup_repeat_read_returns_stub():
     with patch.object(prov.client, "post", side_effect=responses):
         out, log = prov.ask_with_tools(_msgs("read a"), tools, max_rounds=5)
 
-    assert calls == ["a.py"]  # actually read only once
-    assert log[1]["output"] == "[already read above: a.py]"
+    # Newest-wins: the repeat read executes so the model's view is current,
+    # and the OLDER copy is retired to keep one full body in the payload.
+    assert calls == ["a.py", "a.py"]
+    assert "already read above" not in log[1]["output"]
     assert out == "done"
 
 

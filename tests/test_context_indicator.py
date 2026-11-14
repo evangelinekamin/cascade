@@ -39,14 +39,14 @@ class TestStatusBarContext:
         bar = StatusBar(cwd="~", branch="")
         bar._ctx = (17_100, 171_000, 151_000, 0)
         out = self._render(bar)
-        assert "ctx 10%" in out
+        assert "10%" in out
         assert "⟳" not in out
 
     def test_unknown_state_renders_question_mark(self):
         bar = StatusBar(cwd="~", branch="")
         bar._ctx = (None, 171_000, 151_000, 2)
         out = self._render(bar)
-        assert "ctx ?" in out
+        assert "?" in out
         assert "⟳2" in out
 
     def test_warn_and_error_bands_style(self):
@@ -55,14 +55,14 @@ class TestStatusBarContext:
         bar = StatusBar(cwd="~", branch="")
         bar._ctx = (160_000, 171_000, 151_000, 0)
         rendered = bar.render()
-        assert "ctx 93%" in rendered.plain
+        assert "93%" in rendered.plain
         styles = [str(span.style) for span in rendered.spans]
-        assert any(PALETTE.amber in s for s in styles)
+        assert any(PALETTE.warn in s for s in styles)
 
         bar._ctx = (180_000, 171_000, 151_000, 1)
         rendered = bar.render()
         styles = [str(span.style) for span in rendered.spans]
-        assert any(PALETTE.error in s for s in styles)
+        assert any(PALETTE.err in s for s in styles)
 
 
 class TestContextCommandOccupancy:
