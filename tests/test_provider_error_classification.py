@@ -56,6 +56,8 @@ TRANSIENT_MESSAGES = [
     "stream ended before the response was complete",
     "truncated stream: no stop reason received",
     "429 Too Many Requests: rate limit exceeded, please retry",
+    "429 Rate limit reached for requests",
+    "Rate limit reached for tokens per minute",
     "Overloaded",
     "boom",
 ]

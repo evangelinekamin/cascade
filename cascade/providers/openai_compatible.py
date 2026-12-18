@@ -19,6 +19,7 @@ import json
 import time
 from typing import Optional, Iterator, TYPE_CHECKING
 
+from ._interruptible_http import interruptible_stream
 import httpx
 
 from ._image_parts import content_for_openai
@@ -89,6 +90,14 @@ class OpenAICompatibleProvider(BaseProvider):
         mutates ``config.model`` in place takes effect immediately.
         """
         return self.config.model or self._DEFAULT_MODEL
+
+    def model_choices(self) -> list[tuple[str, str]]:
+        from ._model_catalog import fetch_model_rows, model_pairs
+
+        rows = fetch_model_rows(
+            self.client, f"{self.base_url.rstrip('/')}/models", self._headers(),
+        ).get("data")
+        return model_pairs(rows)
 
     def _headers(self) -> dict:
         """Build request headers, sending auth only when a key is configured."""
@@ -213,7 +222,7 @@ class OpenAICompatibleProvider(BaseProvider):
             payload.update(extra)
 
         try:
-            with self.client.stream(
+            with interruptible_stream(self.client, self.raise_if_cancelled,
                 "POST", url, json=payload, headers=self._headers()
             ) as response, self.cancellation_callback(
                 getattr(response, "close", lambda: None)

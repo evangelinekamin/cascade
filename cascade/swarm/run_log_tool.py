@@ -75,6 +75,15 @@ def _digest(run_id: str) -> str:
             "since, confirm the current HEAD before continuing."
         )
 
+    for record in reversed(records):
+        if record.get("kind") == "run_checkpoint":
+            import shlex
+            path = record.get("data", {}).get("path", "")
+            lines.append("Graph checkpoint: " + path)
+            lines.append("Resume with cascade-cli resume-run " + shlex.quote(path)
+                         + " --provider NAME --orchestrator NAME (if used). This preserves saved limits.")
+            break
+
     lines.append("")
     lines.append("Landed:")
     landed_rows = [
@@ -110,6 +119,13 @@ def _digest(run_id: str) -> str:
     else:
         lines.append("No integration patch was recorded for this run.")
 
+    candidates = [record for record in records if record.get("kind") == "candidate"]
+    if candidates:
+        lines.append("Unverified candidates retained for inspection (not applied):")
+        for record in candidates:
+            patch = (record.get("data") or {}).get("patch_path")
+            if patch:
+                lines.append(f"  {record.get('task', '')}: {runs_root() / resolved / patch}")
     return "\n".join(lines)
 
 

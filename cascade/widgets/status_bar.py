@@ -170,7 +170,7 @@ class StatusBar(Static):
         grid = fit(width)
         lead = grid.gutter + grid.spine
         lead_w = take(lead if width - lead >= self._data_floor() else 0)
-        mode_w = take(6)
+        mode_w = take(max(6, len(self._mode) + 1))
         # Identity is funded in two passes. The first buys the MODEL only: the
         # allocator is greedy in slot order, and funding the whole identity up
         # front bought the lane -- a constant across modes bound to one gateway
@@ -198,7 +198,7 @@ class StatusBar(Static):
 
     def _data_floor(self) -> int:
         """Cells the row's measurements need before any of them is clipped."""
-        return 6 + self._identity_width(with_lane=False) + 18 + 12 + 10
+        return max(6, len(self._mode) + 1) + self._identity_width(with_lane=False) + 18 + 12 + 10
 
     def _identity_width(self, with_lane: bool = True) -> int:
         """Cells the identity slot wants, capped at the old fixed 26.

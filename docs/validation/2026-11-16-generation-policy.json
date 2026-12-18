@@ -1,0 +1,450 @@
+{
+  "probes": [
+    {
+      "task": "etchant-drc-summary-formats",
+      "source_commit": "a97f921cabf0c6f38f0a15796ecc10e6146eba2d",
+      "planner_model": "gpt-6-astra",
+      "planner_brief": "### Implementation brief\n\nModify only `etchant/kicad/drc_report.py`. The parser and authorized tests in `tests/test_drc_summary_formats.py` have been read. Do not change tests, configuration, or public APIs.\n\nUpdate `_COUNT_LINE` and summary handling in `parse_drc_text` to:\n\n- Accept `DRC violation`/`DRC violations`, `unconnected pad`/`unconnected pads`, and `Footprint error`/`Footprint errors`.\n- Allow one or more spaces/tabs between `Found` and the count, between the count and label, and between label words.\n- Accept unsigned decimal counts, including zero, and comma-grouped thousands with an initial 1\u20133 digits followed by one or more groups of exactly three digits.\n- Ignore malformed counts such as `1,23`, `12,34,567`, `1,,234`, `-1`, and `+2`; never accept a partial numeric match.\n- Remove commas before integer conversion. Dispatch labels independently of whitespace and pluralization.\n\nPreserve existing summary search behavior, category counting, defaults, repeated-summary handling, and `DRCReport` properties.\n\nAcceptance: all singular/plural labels work with mixed tabs/spaces, CRLF, counts `0`, `1`, `1,234`, and `12,345,678`; accompanying `[clearance]:` still counts once.\n\nVerify with:\n```sh\npython3 -m pytest -q tests/test_drc_report.py tests/test_drc_summary_formats.py\n```\nDo not read additional files.",
+      "error_type": "RunCancelled",
+      "response_observations": [
+        {
+          "finish_reasons": [
+            "tool_calls"
+          ],
+          "usage": {
+            "prompt_tokens": 1683,
+            "completion_tokens": 57,
+            "total_tokens": 1740,
+            "cost": 0.000201264,
+            "is_byok": false,
+            "prompt_tokens_details": {
+              "cached_tokens": 0,
+              "cache_write_tokens": 0,
+              "audio_tokens": 0,
+              "video_tokens": 0
+            },
+            "cost_details": {
+              "upstream_inference_cost": 0.000201264,
+              "upstream_inference_prompt_cost": 0.000188496,
+              "upstream_inference_completions_cost": 1.2768e-05
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 9,
+              "image_tokens": 0,
+              "audio_tokens": 0
+            }
+          },
+          "status": 200
+        }
+      ],
+      "attempts": [],
+      "reasoning_effort": "low",
+      "max_output_tokens": 8192,
+      "worker_model": "xiaomi/mimo-v2.6-flash",
+      "reported_openrouter_cost": 0.000201264,
+      "unsettled_reservation_plus_reported_cost": 0.260297264,
+      "requests": 2,
+      "seconds": 120.06,
+      "profile": "low_effort",
+      "known_cost_from_response_receipts": 0.000201264,
+      "unresolved_request_reservations": 0.260096
+    },
+    {
+      "task": "etchant-drc-summary-formats",
+      "source_commit": "a97f921cabf0c6f38f0a15796ecc10e6146eba2d",
+      "planner_model": "gpt-6-astra",
+      "planner_brief": "### Implementation brief\n\nModify only `etchant/kicad/drc_report.py`. The parser and authorized tests in `tests/test_drc_summary_formats.py` have been read. Do not change tests, configuration, or public APIs.\n\nUpdate `_COUNT_LINE` and summary handling in `parse_drc_text` to:\n\n- Accept `DRC violation`/`DRC violations`, `unconnected pad`/`unconnected pads`, and `Footprint error`/`Footprint errors`.\n- Allow one or more spaces/tabs between `Found` and the count, between the count and label, and between label words.\n- Accept unsigned decimal counts, including zero, and comma-grouped thousands with an initial 1\u20133 digits followed by one or more groups of exactly three digits.\n- Ignore malformed counts such as `1,23`, `12,34,567`, `1,,234`, `-1`, and `+2`; never accept a partial numeric match.\n- Remove commas before integer conversion. Dispatch labels independently of whitespace and pluralization.\n\nPreserve existing summary search behavior, category counting, defaults, repeated-summary handling, and `DRCReport` properties.\n\nAcceptance: all singular/plural labels work with mixed tabs/spaces, CRLF, counts `0`, `1`, `1,234`, and `12,345,678`; accompanying `[clearance]:` still counts once.\n\nVerify with:\n```sh\npython3 -m pytest -q tests/test_drc_report.py tests/test_drc_summary_formats.py\n```\nDo not read additional files.",
+      "error_type": "RunCancelled",
+      "response_observations": [
+        {
+          "finish_reasons": [
+            "tool_calls"
+          ],
+          "usage": {
+            "prompt_tokens": 1685,
+            "completion_tokens": 47,
+            "total_tokens": 1732,
+            "cost": 1.68736e-05,
+            "is_byok": false,
+            "prompt_tokens_details": {
+              "cached_tokens": 1664,
+              "cache_write_tokens": 0,
+              "audio_tokens": 0,
+              "video_tokens": 0
+            },
+            "cost_details": {
+              "upstream_inference_cost": 1.68736e-05,
+              "upstream_inference_prompt_cost": 6.3456e-06,
+              "upstream_inference_completions_cost": 1.0528e-05
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0,
+              "image_tokens": 0,
+              "audio_tokens": 0
+            }
+          },
+          "status": 200
+        },
+        {
+          "finish_reasons": [
+            "tool_calls"
+          ],
+          "usage": {
+            "prompt_tokens": 3060,
+            "completion_tokens": 336,
+            "total_tokens": 3396,
+            "cost": 0.0002356096,
+            "is_byok": false,
+            "prompt_tokens_details": {
+              "cached_tokens": 1664,
+              "cache_write_tokens": 0,
+              "audio_tokens": 0,
+              "video_tokens": 0
+            },
+            "cost_details": {
+              "upstream_inference_cost": 0.0002356096,
+              "upstream_inference_prompt_cost": 0.0001603456,
+              "upstream_inference_completions_cost": 7.5264e-05
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0,
+              "image_tokens": 0,
+              "audio_tokens": 0
+            }
+          },
+          "status": 200
+        },
+        {
+          "finish_reasons": [
+            "tool_calls"
+          ],
+          "usage": {
+            "prompt_tokens": 3451,
+            "completion_tokens": 25,
+            "total_tokens": 3476,
+            "cost": 6.24352e-05,
+            "is_byok": false,
+            "prompt_tokens_details": {
+              "cached_tokens": 3008,
+              "cache_write_tokens": 0,
+              "audio_tokens": 0,
+              "video_tokens": 0
+            },
+            "cost_details": {
+              "upstream_inference_cost": 6.24352e-05,
+              "upstream_inference_prompt_cost": 5.68352e-05,
+              "upstream_inference_completions_cost": 5.6e-06
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0,
+              "image_tokens": 0,
+              "audio_tokens": 0
+            }
+          },
+          "status": 200
+        },
+        {
+          "finish_reasons": [
+            "tool_calls"
+          ],
+          "usage": {
+            "prompt_tokens": 4536,
+            "completion_tokens": 627,
+            "total_tokens": 5163,
+            "cost": 0.0002767168,
+            "is_byok": false,
+            "prompt_tokens_details": {
+              "cached_tokens": 3392,
+              "cache_write_tokens": 0,
+              "audio_tokens": 0,
+              "video_tokens": 0
+            },
+            "cost_details": {
+              "upstream_inference_cost": 0.0002767168,
+              "upstream_inference_prompt_cost": 0.0001362688,
+              "upstream_inference_completions_cost": 0.000140448
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0,
+              "image_tokens": 0,
+              "audio_tokens": 0
+            }
+          },
+          "status": 200
+        },
+        {
+          "finish_reasons": [
+            "tool_calls"
+          ],
+          "usage": {
+            "prompt_tokens": 5192,
+            "completion_tokens": 582,
+            "total_tokens": 5774,
+            "cost": 0.000220864,
+            "is_byok": false,
+            "prompt_tokens_details": {
+              "cached_tokens": 4480,
+              "cache_write_tokens": 0,
+              "audio_tokens": 0,
+              "video_tokens": 0
+            },
+            "cost_details": {
+              "upstream_inference_cost": 0.000220864,
+              "upstream_inference_prompt_cost": 9.0496e-05,
+              "upstream_inference_completions_cost": 0.000130368
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0,
+              "image_tokens": 0,
+              "audio_tokens": 0
+            }
+          },
+          "status": 200
+        }
+      ],
+      "attempts": [],
+      "reasoning_enabled": false,
+      "max_output_tokens": 8192,
+      "worker_model": "xiaomi/mimo-v2.6-flash",
+      "reported_openrouter_cost": 0,
+      "unsettled_reservation_plus_reported_cost": 0.30286849920000003,
+      "requests": 6,
+      "seconds": 90.04,
+      "profile": "disabled_before_summary_fix",
+      "known_cost_from_response_receipts": 0.0008124992,
+      "unresolved_request_reservations": 0.30205600000000005
+    },
+    {
+      "task": "etchant-drc-summary-formats",
+      "source_commit": "a97f921cabf0c6f38f0a15796ecc10e6146eba2d",
+      "planner_model": "previously saved brief; no planner calls in this replay",
+      "planner_brief": "### Implementation brief\n\nModify only `etchant/kicad/drc_report.py`. The parser and authorized tests in `tests/test_drc_summary_formats.py` have been read. Do not change tests, configuration, or public APIs.\n\nUpdate `_COUNT_LINE` and summary handling in `parse_drc_text` to:\n\n- Accept `DRC violation`/`DRC violations`, `unconnected pad`/`unconnected pads`, and `Footprint error`/`Footprint errors`.\n- Allow one or more spaces/tabs between `Found` and the count, between the count and label, and between label words.\n- Accept unsigned decimal counts, including zero, and comma-grouped thousands with an initial 1\u20133 digits followed by one or more groups of exactly three digits.\n- Ignore malformed counts such as `1,23`, `12,34,567`, `1,,234`, `-1`, and `+2`; never accept a partial numeric match.\n- Remove commas before integer conversion. Dispatch labels independently of whitespace and pluralization.\n\nPreserve existing summary search behavior, category counting, defaults, repeated-summary handling, and `DRCReport` properties.\n\nAcceptance: all singular/plural labels work with mixed tabs/spaces, CRLF, counts `0`, `1`, `1,234`, and `12,345,678`; accompanying `[clearance]:` still counts once.\n\nVerify with:\n```sh\npython3 -m pytest -q tests/test_drc_report.py tests/test_drc_summary_formats.py\n```\nDo not read additional files.",
+      "error_type": "RunCancelled",
+      "response_observations": [
+        {
+          "finish_reasons": [
+            "tool_calls"
+          ],
+          "usage": {
+            "prompt_tokens": 1685,
+            "completion_tokens": 59,
+            "total_tokens": 1744,
+            "cost": 1.95616e-05,
+            "is_byok": false,
+            "prompt_tokens_details": {
+              "cached_tokens": 1664,
+              "cache_write_tokens": 0,
+              "audio_tokens": 0,
+              "video_tokens": 0
+            },
+            "cost_details": {
+              "upstream_inference_cost": 1.95616e-05,
+              "upstream_inference_prompt_cost": 6.3456e-06,
+              "upstream_inference_completions_cost": 1.3216e-05
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0,
+              "image_tokens": 0,
+              "audio_tokens": 0
+            }
+          },
+          "status": 200
+        },
+        {
+          "finish_reasons": [
+            "tool_calls"
+          ],
+          "usage": {
+            "prompt_tokens": 3072,
+            "completion_tokens": 338,
+            "total_tokens": 3410,
+            "cost": 0.0002374016,
+            "is_byok": false,
+            "prompt_tokens_details": {
+              "cached_tokens": 1664,
+              "cache_write_tokens": 0,
+              "audio_tokens": 0,
+              "video_tokens": 0
+            },
+            "cost_details": {
+              "upstream_inference_cost": 0.0002374016,
+              "upstream_inference_prompt_cost": 0.0001616896,
+              "upstream_inference_completions_cost": 7.5712e-05
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0,
+              "image_tokens": 0,
+              "audio_tokens": 0
+            }
+          },
+          "status": 200
+        },
+        {
+          "finish_reasons": [
+            "tool_calls"
+          ],
+          "usage": {
+            "prompt_tokens": 3465,
+            "completion_tokens": 25,
+            "total_tokens": 3490,
+            "cost": 6.40032e-05,
+            "is_byok": false,
+            "prompt_tokens_details": {
+              "cached_tokens": 3008,
+              "cache_write_tokens": 0,
+              "audio_tokens": 0,
+              "video_tokens": 0
+            },
+            "cost_details": {
+              "upstream_inference_cost": 6.40032e-05,
+              "upstream_inference_prompt_cost": 5.84032e-05,
+              "upstream_inference_completions_cost": 5.6e-06
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0,
+              "image_tokens": 0,
+              "audio_tokens": 0
+            }
+          },
+          "status": 200
+        },
+        {
+          "finish_reasons": [
+            "stop"
+          ],
+          "usage": {
+            "prompt_tokens": 4214,
+            "completion_tokens": 631,
+            "total_tokens": 4845,
+            "cost": 0.0005010816,
+            "is_byok": false,
+            "prompt_tokens_details": {
+              "cached_tokens": 1024,
+              "cache_write_tokens": 0,
+              "audio_tokens": 0,
+              "video_tokens": 0
+            },
+            "cost_details": {
+              "upstream_inference_cost": 0.0005010816,
+              "upstream_inference_prompt_cost": 0.0003597376,
+              "upstream_inference_completions_cost": 0.000141344
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0,
+              "image_tokens": 0,
+              "audio_tokens": 0
+            }
+          },
+          "status": 200
+        },
+        {
+          "finish_reasons": [
+            "tool_calls"
+          ],
+          "usage": {
+            "prompt_tokens": 5698,
+            "completion_tokens": 189,
+            "total_tokens": 5887,
+            "cost": 0.0003017344,
+            "is_byok": false,
+            "prompt_tokens_details": {
+              "cached_tokens": 3456,
+              "cache_write_tokens": 0,
+              "audio_tokens": 0,
+              "video_tokens": 0
+            },
+            "cost_details": {
+              "upstream_inference_cost": 0.0003017344,
+              "upstream_inference_prompt_cost": 0.0002593984,
+              "upstream_inference_completions_cost": 4.2336e-05
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0,
+              "image_tokens": 0,
+              "audio_tokens": 0
+            }
+          },
+          "status": 200
+        },
+        {
+          "finish_reasons": [
+            "tool_calls"
+          ],
+          "usage": {
+            "prompt_tokens": 5917,
+            "completion_tokens": 884,
+            "total_tokens": 6801,
+            "cost": 0.0002434528,
+            "is_byok": false,
+            "prompt_tokens_details": {
+              "cached_tokens": 5632,
+              "cache_write_tokens": 0,
+              "audio_tokens": 0,
+              "video_tokens": 0
+            },
+            "cost_details": {
+              "upstream_inference_cost": 0.0002434528,
+              "upstream_inference_prompt_cost": 4.54368e-05,
+              "upstream_inference_completions_cost": 0.000198016
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0,
+              "image_tokens": 0,
+              "audio_tokens": 0
+            }
+          },
+          "status": 200
+        },
+        {
+          "finish_reasons": [
+            "tool_calls"
+          ],
+          "usage": {
+            "prompt_tokens": 6830,
+            "completion_tokens": 284,
+            "total_tokens": 7114,
+            "cost": 0.0001832512,
+            "is_byok": false,
+            "prompt_tokens_details": {
+              "cached_tokens": 5888,
+              "cache_write_tokens": 0,
+              "audio_tokens": 0,
+              "video_tokens": 0
+            },
+            "cost_details": {
+              "upstream_inference_cost": 0.0001832512,
+              "upstream_inference_prompt_cost": 0.0001196352,
+              "upstream_inference_completions_cost": 6.3616e-05
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0,
+              "image_tokens": 0,
+              "audio_tokens": 0
+            }
+          },
+          "status": 200
+        }
+      ],
+      "attempts": [],
+      "reasoning_enabled": false,
+      "max_output_tokens": 8192,
+      "worker_model": "xiaomi/mimo-v2.6-flash",
+      "reported_openrouter_cost": 0.0015504864,
+      "unsettled_reservation_plus_reported_cost": 0.3246744864,
+      "requests": 8,
+      "seconds": 120.03,
+      "profile": "disabled_after_summary_fix",
+      "known_cost_from_response_receipts": 0.0015504864,
+      "unresolved_request_reservations": 0.323124,
+      "external_verification_exit_code": 1,
+      "external_verification_output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.1.1, pluggy-1.6.0\nrootdir: /tmp/cascade-etchant-replay-20261115/fixture\nconfigfile: pyproject.toml\nplugins: anyio-4.15.1, cov-7.1.0, asyncio-1.4.0\nasyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function\ncollected 28 items\n\ntests/test_drc_report.py ...........                                     [ 39%]\ntests/test_drc_summary_formats.py FFF...FFFFFF.....                      [100%]\n\n=========================== short test summary info ============================\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[1-1-DRC violation-total_violations]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[1-1-unconnected pad-unconnected_pads]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[1-1-Footprint error-footprint_errors]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[1,234-1234-DRC violation-total_violations]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[1,234-1234-unconnected pad-unconnected_pads]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[1,234-1234-Footprint error-footprint_errors]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[12,345,678-12345678-DRC violation-total_violations]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[12,345,678-12345678-unconnected pad-unconnected_pads]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[12,345,678-12345678-Footprint error-footprint_errors]\n========================= 9 failed, 19 passed in 0.03s =========================\n",
+      "protected_files_unchanged": true
+    }
+  ],
+  "previous_known_cost": 0.0059044984,
+  "cumulative_known_cost": 0.008468748,
+  "unresolved_reservations": 0.8852760000000001,
+  "cumulative_upper_bound": 0.893744748,
+  "authorization": 1.0,
+  "original_checkout_modified": false
+}

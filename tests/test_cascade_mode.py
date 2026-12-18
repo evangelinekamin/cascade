@@ -1,11 +1,4 @@
-"""Cascade mode: one visible mode, an explicit toggle, and a bottom-rule sweep.
-
-The mode strip is the affordance that tells the user what they can switch
-between. In cascade mode the answer is "nothing" -- planning and testing happen
-inside the run -- so the strip must still open on Shift+Tab and visibly offer a
-single option, rather than vanishing (which reads as a bug) or continuing to
-offer four (which is a lie).
-"""
+"""Cascade workflow selection, planning and feedback."""
 
 import pytest
 from textual.app import App, ComposeResult
@@ -14,8 +7,10 @@ from cascade.theme import CASCADE_MODE, MODE_CYCLE, MODES
 from cascade.widgets.input_frame import ComposerRule
 
 
-def test_cascade_is_reachable_only_by_the_toggle():
-    """It must never turn up in the ordinary rotation."""
+def test_cascade_workflow_is_separate_from_model_bindings():
+    from cascade.theme import WORK_MODES
+
+    assert CASCADE_MODE in WORK_MODES
     assert CASCADE_MODE in MODES
     assert CASCADE_MODE not in MODE_CYCLE
 
@@ -126,9 +121,10 @@ def _handler():
     handler = CommandHandler.__new__(CommandHandler)
     app = MagicMock()
     app.cli_app.config = ConfigManager()
+    from cascade.state import CascadeState
+    app.state = CascadeState()
     app.state.mode = "build"
-    app.state.cascade_mode = False
-    app.state.mode_before_cascade = ""
+    app.screen._apply_mode.side_effect = lambda mode: app.state.set_provider("openai", mode)
     handler.app = app
     handler._posted = []
     handler._post_system = handler._posted.append
@@ -140,7 +136,7 @@ def test_cascade_toggles_on_and_reports_the_roles():
 
     handler._cmd_cascade([])
 
-    assert handler.app.state.cascade_mode is True
+    assert handler.app.state.mode == "cascade"
     out = handler._posted[-1]
     assert "cascade mode ON" in out
     for role in ("orchestrator", "worker", "verifier", "recon"):
@@ -155,8 +151,30 @@ def test_cascade_toggles_back_to_the_previous_mode():
     assert handler.app.state.mode_before_cascade == "build"
 
     handler._cmd_cascade([])
-    assert handler.app.state.cascade_mode is False
+    assert handler.app.state.mode == "build"
     assert "back to build" in handler._posted[-1]
+
+
+@pytest.mark.parametrize("name", ["general", "regular"])
+def test_general_mode_uses_the_canonical_name(name):
+    handler = _handler()
+
+    handler._cmd_mode([name])
+
+    handler.app.screen._apply_mode.assert_called_once_with("general")
+    assert handler.app.state.mode == "general"
+    assert handler._posted[-1] == "Switched to general mode"
+
+
+def test_cascade_toggles_back_to_general_from_legacy_state():
+    handler = _handler()
+    handler.app.state.mode = "regular"
+
+    handler._cmd_cascade([])
+    handler._cmd_cascade([])
+
+    assert handler.app.state.mode == "general"
+    assert "back to general" in handler._posted[-1]
 
 
 def test_the_toggle_takes_no_arguments_and_ignores_any():
@@ -165,7 +183,7 @@ def test_the_toggle_takes_no_arguments_and_ignores_any():
 
     handler._cmd_cascade(["on", "please"])
 
-    assert handler.app.state.cascade_mode is True
+    assert handler.app.state.mode == "cascade"
 
 
 def test_cascade_is_a_listed_command():
@@ -196,11 +214,10 @@ def _dispatch_screen(monkeypatch, *, cascade_on: bool):
     app.state.messages = []
     app.state.episodes = []
     app.state.compaction_summary = ""
-    app.state.cascade_mode = cascade_on
     app.call_from_thread.side_effect = lambda fn, *args: fn(*args)
 
     screen = MainScreen(
-        active_provider="openai", mode="build", providers=cli_app.providers,
+        active_provider="openai", mode="cascade" if cascade_on else "general", providers=cli_app.providers,
     )
     screen._cascade_worker = MagicMock()
     screen._auto_orchestration_worker = MagicMock()
@@ -231,6 +248,35 @@ def test_cascade_mode_off_leaves_the_ordinary_path_alone(monkeypatch):
         active_app.reset(token)
 
     screen._cascade_worker.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["general", "goal"])
+def test_explicit_workflow_dispatch_skips_router(monkeypatch, mode):
+    from unittest.mock import MagicMock
+
+    screen, app, active_app = _dispatch_screen(monkeypatch, cascade_on=False)
+    screen._mode = mode
+    screen._tool_worker = MagicMock()
+    screen._should_use_tools = lambda provider: True
+    app.cli_app.tool_registry = {k: object() for k in ("read_file", "assign", "delegate")}
+    router = MagicMock(side_effect=AssertionError("unexpected router invocation"))
+    monkeypatch.setattr("cascade.swarm.auto.select_workflow", router)
+    token = active_app.set(app)
+    try:
+        screen._provider_worker("work on this", "openai")
+    finally:
+        active_app.reset(token)
+
+    router.assert_not_called()
+    screen._cascade_worker.assert_not_called()
+    if mode == "general":
+        screen._auto_orchestration_worker.assert_not_called()
+        assert set(screen._tool_worker.call_args.args[5]) == {"read_file"}
+    else:
+        screen._tool_worker.assert_not_called()
+        decision = screen._auto_orchestration_worker.call_args.args[3]
+        assert decision.workflow.value == "solve"
+        assert decision.worker_tier == "selected"
 
 
 def test_a_stand_in_state_object_never_triggers_a_run(monkeypatch):
@@ -614,6 +660,20 @@ def test_an_explicit_cascade_mode_block_still_wins(tmp_path):
     cm = ConfigManager(str(config_path))
 
     assert cm.get_mode_config("cascade")["model"] == "openai/gpt-5.6-luna"
+
+
+def test_general_mode_reads_legacy_config_until_explicitly_overridden(tmp_path):
+    from cascade.config import ConfigManager
+
+    config = ConfigManager(str(tmp_path / "config.yaml"))
+    modes = config.data["modes"]
+    modes["regular"] = {"provider": "openai", "model": "legacy-model"}
+
+    assert config.get_model_for("openai", "general") == "legacy-model"
+
+    modes["general"] = {"provider": "openai", "model": "general-model"}
+
+    assert config.get_model_for("openai", "regular") == "general-model"
 
 
 # -- planning: what the screen shows is what history keeps ------------------

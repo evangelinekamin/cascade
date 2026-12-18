@@ -33,6 +33,32 @@ def tool(fn, readonly=True):
     return {'work': callable_to_tool_def('work', fn, 'Perform work', read_only=readonly)}
 
 
+def test_model_discovery_reads_session_metadata_without_prompt(tmp_path):
+    p, log = provider(tmp_path, model='old-selection')
+    p.last_acp_models = [{'modelId': 'retired'}]
+    assert p.model_choices() == [('flash-test', 'Flash')]
+    assert p.last_acp_models == [{'modelId': 'flash-test', 'name': 'Flash'}]
+    assert p.config.model == 'old-selection'
+    assert [json.loads(line)['method'] for line in log.read_text().splitlines()] == [
+        'initialize', 'session/new',
+    ]
+
+
+def test_missing_model_metadata_keeps_the_last_known_catalog(tmp_path):
+    p, _ = provider(tmp_path, mode='missing-models')
+    p.last_acp_models = [{'modelId': 'cached'}]
+    with pytest.raises(AcpError, match='did not return an account model catalog'):
+        p.model_choices()
+    assert p.last_acp_models == [{'modelId': 'cached'}]
+
+
+def test_explicitly_empty_model_catalog_replaces_cached_models(tmp_path):
+    p, _ = provider(tmp_path, mode='empty-models')
+    p.last_acp_models = [{'modelId': 'retired'}]
+    assert p.model_choices() == []
+    assert p.last_acp_models == []
+
+
 def test_tools_stream_permissions_and_native_session_resume(tmp_path, monkeypatch):
     monkeypatch.setenv('OPENROUTER_API_KEY', 'not-for-the-child')
     p, log = provider(tmp_path)

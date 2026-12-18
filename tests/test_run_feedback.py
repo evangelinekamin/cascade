@@ -203,6 +203,7 @@ async def test_the_route_is_announced_before_the_work_is_done(app, monkeypatch):
     async with app.run_test(size=(140, 50)) as pilot:
         await pilot.pause()
         screen = app.screen
+        screen._mode = "build"  # explicit legacy profile uses the router
         seen: dict = {}
 
         def _fake_orchestration(*args, **kwargs):

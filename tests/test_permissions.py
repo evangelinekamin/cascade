@@ -481,11 +481,12 @@ class TestReviewRegressions:
     # -- critical: rm -rf variants --
     def test_rm_rf_variants_all_caught(self):
         eng = self._eng()
-        for cmd in ("rm -rf /", "rm -rf /*", "rm -rf /etc", "rm -rf /home/eve",
+        home_delete = f"rm -rf {Path.home()}"
+        for cmd in ("rm -rf /", "rm -rf /*", "rm -rf /etc", home_delete,
                     "rm -rf ~/Documents", "rm -rf $HOME/Projects", "rm -fr ~/x",
                     "rm --recursive --force /var"):
             v = eng.evaluate(_tool("run_command"), "run_command", {"command": cmd})
-            if cmd in {"rm -rf /", "rm -rf /*", "rm -rf /home/eve"}:
+            if cmd in {"rm -rf /", "rm -rf /*", home_delete}:
                 assert v.decision == "deny", cmd
                 assert v.rule == "circuit-breaker", cmd
             else:

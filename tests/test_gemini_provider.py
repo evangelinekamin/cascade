@@ -2,6 +2,8 @@
 
 from unittest.mock import patch
 
+import httpx
+
 from cascade.providers.base import ProviderConfig
 from cascade.providers.gemini import GeminiProvider
 from cascade.providers.usage import Usage
@@ -24,6 +26,49 @@ def test_does_not_use_cli_proxy_for_api_key():
             ProviderConfig(api_key="AIzaSy-test-key", model="gemini-2.5-flash")
         )
     assert provider._use_cli_proxy is False
+
+
+def test_native_model_catalog_paginates_and_keeps_generation_models():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        if request.url.params.get("pageToken") == "second":
+            return httpx.Response(200, json={"models": [{
+                "name": "models/future-pro", "displayName": "Future Pro",
+                "supportedGenerationMethods": ["generateContent"],
+            }]})
+        return httpx.Response(200, json={
+            "models": [
+                {"name": "models/vector", "supportedGenerationMethods": ["embedContent"]},
+                {"name": "models/future-flash", "supportedGenerationMethods": ["generateContent"]},
+            ],
+            "nextPageToken": "second",
+        })
+
+    provider = GeminiProvider(ProviderConfig(api_key="test-key", model="old"))
+    provider.client.close()
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        provider.client = client
+        assert provider.model_choices() == [
+            ("future-flash", "future-flash"),
+            ("future-pro", "Future Pro"),
+        ]
+    assert len(seen) == 2
+    assert all(request.method == "GET" and request.url.path == "/v1beta/models" for request in seen)
+    assert all(request.headers["x-goog-api-key"] == "test-key" for request in seen)
+
+
+def test_cli_proxy_lists_routing_aliases_without_a_public_api_request():
+    with patch("cascade.providers.gemini.shutil.which", return_value="/usr/bin/gemini"):
+        provider = GeminiProvider(ProviderConfig(api_key="ya29.test-token", model="old"))
+    with patch.object(provider.client, "get", side_effect=AssertionError("used public API")):
+        assert provider.model_choices() == [
+            ("auto", "Gemini CLI routing alias"),
+            ("pro", "Gemini CLI routing alias"),
+            ("flash", "Gemini CLI routing alias"),
+            ("flash-lite", "Gemini CLI routing alias"),
+        ]
 
 
 def test_stream_cli_parses_assistant_messages_and_usage():
@@ -105,7 +150,6 @@ def test_cli_permission_modes_are_popup_free():
 def test_an_api_key_travels_in_a_header_never_the_url():
     """A key in ``?key=`` is in every httpx error string, and from there in the
     transcript, the history db, /export, hooks and the next provider's context."""
-    import httpx
     import pytest
 
     key = "AIzaSy-test-key-not-real"

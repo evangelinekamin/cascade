@@ -298,7 +298,7 @@ def test_recon_lane_exposes_only_read_only_tools():
     provider = _FakeOpenRouter.last_instance
     assert result.outcome == RunOutcome.SUCCEEDED
     assert result.execution_provider == "openrouter"
-    assert set(provider.tools) == {"read_file", "list_files", "search_files"}
+    assert set(provider.tools) == {"read_file", "list_files", "search_files", "read_command_output"}
     assert "write_file" not in provider.tools and "run_command" not in provider.tools
     assert "Found it" in result.text
 

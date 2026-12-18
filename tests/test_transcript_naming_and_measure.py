@@ -137,6 +137,10 @@ async def test_a_live_answer_names_its_model_from_the_first_frame(tui, monkeypat
         monkeypatch.setattr(screen, "run_worker", lambda *a, **k: None)
         monkeypatch.setattr(screen, "_start_activity_poll", lambda *a, **k: None)
 
+        from types import SimpleNamespace
+        screen._providers[screen._active_provider] = SimpleNamespace(
+            config=SimpleNamespace(model="selected-chat-model"),
+        )
         screen._send_to_provider("hello")
         await pilot.pause()
 

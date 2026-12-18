@@ -18,6 +18,7 @@ from .context.cost_source import (
 from .history.wordid import generate_word_id
 from .episodes import Episode
 from .providers.usage import Usage
+from .theme import normalize_work_mode
 
 from textual.message import Message
 
@@ -128,7 +129,7 @@ class CascadeState:
         self.session_id: str = generate_word_id()
         self.start_time: float = time.monotonic()
         self.active_provider: str = "kimi"
-        self.mode: str = "build"
+        self.mode: str = "general"
         self.messages: List[ChatMessage] = []
         self.total_tokens: int = 0
         self.total_cost: float = 0.0
@@ -147,11 +148,6 @@ class CascadeState:
         self.is_thinking: bool = False
         self.current_thought: str = ""
         self.fast_mode: bool = False
-        # Cascade mode is manual and explicit: /cascade turns it on, and every
-        # prompt is then a run rather than a chat turn. Never inferred from the
-        # prompt -- a run costs several times a normal turn, so it is the user's
-        # decision to make, not ours to guess.
-        self.cascade_mode: bool = False
         # The mode to return to when cascade is switched back off.
         self.mode_before_cascade: str = ""
         # A saved plan queued by `/cascade replay`. Set, the next prompt skips
@@ -185,11 +181,16 @@ class CascadeState:
     # -- Mutators ----------------------------------------------------------
 
     def set_provider(self, provider: str, mode: str) -> None:
+        mode = normalize_work_mode(mode)
         if provider != self.active_provider:
             # Occupancy is per-provider: pricing one provider's usage
             # against another's window lies. Unknown until it responds.
             self.context_anchor = None
         self.active_provider = provider
+        if mode == "cascade" and self.mode != mode:
+            self.mode_before_cascade = normalize_work_mode(self.mode)
+        elif mode != "cascade":
+            self.mode_before_cascade = ""
         self.mode = mode
         self._post(ProviderChanged(provider, mode))
 

@@ -1,0 +1,285 @@
+{
+  "source_repository": "Etchant",
+  "source_commit": "a97f921cabf0c6f38f0a15796ecc10e6146eba2d",
+  "original_checkout_modified": false,
+  "baseline": {
+    "passed": 19,
+    "failed": 9
+  },
+  "protected_files": 50,
+  "scope": "Production verified-worker loop with a live OpenAI implementation brief and parser-only tools; not the full task graph.",
+  "preliminary_probes": [
+    {
+      "task": "etchant-drc-summary-formats",
+      "source_commit": "a97f921cabf0c6f38f0a15796ecc10e6146eba2d",
+      "planner_model": "gpt-6-astra",
+      "planner_brief": "### Implementation brief\n\nModify only `etchant/kicad/drc_report.py`. The parser and authorized tests in `tests/test_drc_summary_formats.py` have been read. Do not change tests, configuration, or public APIs.\n\nUpdate `_COUNT_LINE` and summary handling in `parse_drc_text` to:\n\n- Accept `DRC violation`/`DRC violations`, `unconnected pad`/`unconnected pads`, and `Footprint error`/`Footprint errors`.\n- Allow one or more spaces/tabs between `Found` and the count, between the count and label, and between label words.\n- Accept unsigned decimal counts, including zero, and comma-grouped thousands with an initial 1\u20133 digits followed by one or more groups of exactly three digits.\n- Ignore malformed counts such as `1,23`, `12,34,567`, `1,,234`, `-1`, and `+2`; never accept a partial numeric match.\n- Remove commas before integer conversion. Dispatch labels independently of whitespace and pluralization.\n\nPreserve existing summary search behavior, category counting, defaults, repeated-summary handling, and `DRCReport` properties.\n\nAcceptance: all singular/plural labels work with mixed tabs/spaces, CRLF, counts `0`, `1`, `1,234`, and `12,345,678`; accompanying `[clearance]:` still counts once.\n\nVerify with:\n```sh\npython3 -m pytest -q tests/test_drc_report.py tests/test_drc_summary_formats.py\n```\nDo not read additional files.",
+      "passed": false,
+      "iterations": 2,
+      "verification": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.1.1, pluggy-1.6.0\nrootdir: /tmp/cascade-etchant-replay-20261115/fixture\nconfigfile: pyproject.toml\nplugins: anyio-4.15.1, cov-7.1.0, asyncio-1.4.0\nasyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function\ncollected 28 items\n\ntests/test_drc_report.py ...........                                     [ 39%]\ntests/test_drc_summary_formats.py FFF...FFFFFF.....                      [100%]\n\n=========================== short test summary info ============================\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[1-1-DRC violation-total_violations]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[1-1-unconnected pad-unconnected_pads]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[1-1-Footprint error-footprint_errors]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[1,234-1234-DRC violation-total_violations]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[1,234-1234-unconnected pad-unconnected_pads]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[1,234-1234-Footprint error-footprint_errors]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[12,345,678-12345678-DRC violation-total_violations]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[12,345,678-12345678-unconnected pad-unconnected_pads]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[12,345,678-12345678-Footprint error-footprint_errors]\n========================= 9 failed, 19 passed in 0.03s =========================\n",
+      "protected_files_unchanged": true,
+      "changed_files": [],
+      "worker_model": "xiaomi/mimo-v2.6-flash",
+      "reported_openrouter_cost": 0.0009935264,
+      "reserved_upper_bound": 0.448092,
+      "requests": 5,
+      "seconds": 98.3
+    },
+    {
+      "task": "etchant-drc-summary-formats",
+      "source_commit": "a97f921cabf0c6f38f0a15796ecc10e6146eba2d",
+      "planner_model": "gpt-6-astra",
+      "planner_brief": "### Implementation brief\n\nModify only `etchant/kicad/drc_report.py`. The parser and authorized tests in `tests/test_drc_summary_formats.py` have been read. Do not change tests, configuration, or public APIs.\n\nUpdate `_COUNT_LINE` and summary handling in `parse_drc_text` to:\n\n- Accept `DRC violation`/`DRC violations`, `unconnected pad`/`unconnected pads`, and `Footprint error`/`Footprint errors`.\n- Allow one or more spaces/tabs between `Found` and the count, between the count and label, and between label words.\n- Accept unsigned decimal counts, including zero, and comma-grouped thousands with an initial 1\u20133 digits followed by one or more groups of exactly three digits.\n- Ignore malformed counts such as `1,23`, `12,34,567`, `1,,234`, `-1`, and `+2`; never accept a partial numeric match.\n- Remove commas before integer conversion. Dispatch labels independently of whitespace and pluralization.\n\nPreserve existing summary search behavior, category counting, defaults, repeated-summary handling, and `DRCReport` properties.\n\nAcceptance: all singular/plural labels work with mixed tabs/spaces, CRLF, counts `0`, `1`, `1,234`, and `12,345,678`; accompanying `[clearance]:` still counts once.\n\nVerify with:\n```sh\npython3 -m pytest -q tests/test_drc_report.py tests/test_drc_summary_formats.py\n```\nDo not read additional files.",
+      "passed": false,
+      "iterations": 2,
+      "error": "abandoned after 2 consecutive provider failures. The previous attempt was interrupted: xiaomi/mimo-v2.6-flash raised RuntimeError: Local probe budget exhausted. No edits were made.",
+      "verification": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.1.1, pluggy-1.6.0\nrootdir: /tmp/cascade-etchant-replay-20261115/fixture\nconfigfile: pyproject.toml\nplugins: anyio-4.15.1, cov-7.1.0, asyncio-1.4.0\nasyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function\ncollected 28 items\n\ntests/test_drc_report.py ...........                                     [ 39%]\ntests/test_drc_summary_formats.py .................                      [100%]\n\n============================== 28 passed in 0.48s ==============================\n",
+      "protected_files_unchanged": true,
+      "changed_files": [
+        "etchant/kicad/drc_report.py"
+      ],
+      "response_observations": [
+        {
+          "finish_reasons": [
+            "tool_calls"
+          ],
+          "usage": {
+            "prompt_tokens": 1658,
+            "completion_tokens": 58,
+            "total_tokens": 1716,
+            "cost": 8.64576e-05,
+            "is_byok": false,
+            "prompt_tokens_details": {
+              "cached_tokens": 1024,
+              "cache_write_tokens": 0,
+              "audio_tokens": 0,
+              "video_tokens": 0
+            },
+            "cost_details": {
+              "upstream_inference_cost": 8.64576e-05,
+              "upstream_inference_prompt_cost": 7.34656e-05,
+              "upstream_inference_completions_cost": 1.2992e-05
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 10,
+              "image_tokens": 0,
+              "audio_tokens": 0
+            }
+          },
+          "status": 200
+        },
+        {
+          "finish_reasons": [
+            "tool_calls"
+          ],
+          "usage": {
+            "prompt_tokens": 2967,
+            "completion_tokens": 2542,
+            "total_tokens": 5509,
+            "cost": 0.00100846,
+            "is_byok": false,
+            "prompt_tokens_details": {
+              "cached_tokens": 0,
+              "cache_write_tokens": 0,
+              "audio_tokens": 0,
+              "video_tokens": 0
+            },
+            "cost_details": {
+              "upstream_inference_cost": 0.00100846,
+              "upstream_inference_prompt_cost": 0.0002967,
+              "upstream_inference_completions_cost": 0.00071176
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 2317,
+              "image_tokens": 0,
+              "audio_tokens": 0
+            }
+          },
+          "status": 200
+        },
+        {
+          "finish_reasons": [
+            "tool_calls"
+          ],
+          "usage": {
+            "prompt_tokens": 5612,
+            "completion_tokens": 204,
+            "total_tokens": 5816,
+            "cost": 0.00049888,
+            "is_byok": false,
+            "prompt_tokens_details": {
+              "cached_tokens": 1600,
+              "cache_write_tokens": 0,
+              "audio_tokens": 0,
+              "video_tokens": 0
+            },
+            "cost_details": {
+              "upstream_inference_cost": 0.00049888,
+              "upstream_inference_prompt_cost": 0.000453184,
+              "upstream_inference_completions_cost": 4.5696e-05
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 18,
+              "image_tokens": 0,
+              "audio_tokens": 0
+            }
+          },
+          "status": 200
+        },
+        {
+          "finish_reasons": [
+            "tool_calls"
+          ],
+          "usage": {
+            "prompt_tokens": 3527,
+            "completion_tokens": 1287,
+            "total_tokens": 4814,
+            "cost": 0.0004588512,
+            "is_byok": false,
+            "prompt_tokens_details": {
+              "cached_tokens": 2048,
+              "cache_write_tokens": 0,
+              "audio_tokens": 0,
+              "video_tokens": 0
+            },
+            "cost_details": {
+              "upstream_inference_cost": 0.0004588512,
+              "upstream_inference_prompt_cost": 0.0001705632,
+              "upstream_inference_completions_cost": 0.000288288
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 1137,
+              "image_tokens": 0,
+              "audio_tokens": 0
+            }
+          },
+          "status": 200
+        }
+      ],
+      "attempts": [
+        {
+          "passed": false,
+          "feedback": "VerifyAttempt(iteration=1, passed=False, test_output='The previous attempt was interrupted: xiaomi/mimo-v2.6-flash raised RuntimeError: Local probe budget exhausted. It died mid-edit and left these files partially changed: etchant/kicad/drc_report.py. Review them and either finish or revert them.', agent_response='The previous attempt was interrupted: xiaomi/mimo-v2.6-flash raised RuntimeError: Local probe budget exhausted. It died mid-edit and left these files partially changed: etchant/kicad/drc_report.py. Review them and either finish or revert them.')"
+        }
+      ],
+      "max_output_tokens": 4096,
+      "worker_model": "xiaomi/mimo-v2.6-flash",
+      "reported_openrouter_cost": 0.0020526488,
+      "reserved_upper_bound": 0.6979520000000001,
+      "requests": 4,
+      "seconds": 131.57
+    }
+  ],
+  "final_probe": {
+    "task": "etchant-drc-summary-formats",
+    "source_commit": "a97f921cabf0c6f38f0a15796ecc10e6146eba2d",
+    "planner_model": "gpt-6-astra",
+    "planner_brief": "### Implementation brief\n\nModify only `etchant/kicad/drc_report.py`. The parser and authorized tests in `tests/test_drc_summary_formats.py` have been read. Do not change tests, configuration, or public APIs.\n\nUpdate `_COUNT_LINE` and summary handling in `parse_drc_text` to:\n\n- Accept `DRC violation`/`DRC violations`, `unconnected pad`/`unconnected pads`, and `Footprint error`/`Footprint errors`.\n- Allow one or more spaces/tabs between `Found` and the count, between the count and label, and between label words.\n- Accept unsigned decimal counts, including zero, and comma-grouped thousands with an initial 1\u20133 digits followed by one or more groups of exactly three digits.\n- Ignore malformed counts such as `1,23`, `12,34,567`, `1,,234`, `-1`, and `+2`; never accept a partial numeric match.\n- Remove commas before integer conversion. Dispatch labels independently of whitespace and pluralization.\n\nPreserve existing summary search behavior, category counting, defaults, repeated-summary handling, and `DRCReport` properties.\n\nAcceptance: all singular/plural labels work with mixed tabs/spaces, CRLF, counts `0`, `1`, `1,234`, and `12,345,678`; accompanying `[clearance]:` still counts once.\n\nVerify with:\n```sh\npython3 -m pytest -q tests/test_drc_report.py tests/test_drc_summary_formats.py\n```\nDo not read additional files.",
+    "error_type": "RunCancelled",
+    "response_observations": [
+      {
+        "finish_reasons": [
+          "tool_calls"
+        ],
+        "usage": {
+          "prompt_tokens": 1683,
+          "completion_tokens": 81,
+          "total_tokens": 1764,
+          "cost": 3.128e-05,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 1600,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 3.128e-05,
+            "upstream_inference_prompt_cost": 1.3136e-05,
+            "upstream_inference_completions_cost": 1.8144e-05
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 33,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        },
+        "status": 200
+      },
+      {
+        "finish_reasons": [
+          "length"
+        ],
+        "usage": {
+          "prompt_tokens": 3090,
+          "completion_tokens": 4096,
+          "total_tokens": 7186,
+          "cost": 0.0010812096,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 1664,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0.0010812096,
+            "upstream_inference_prompt_cost": 0.0001637056,
+            "upstream_inference_completions_cost": 0.000917504
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 4098,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        },
+        "status": 200
+      },
+      {
+        "finish_reasons": [
+          "tool_calls"
+        ],
+        "usage": {
+          "prompt_tokens": 8281,
+          "completion_tokens": 3087,
+          "total_tokens": 11368,
+          "cost": 0.0012822688,
+          "is_byok": false,
+          "prompt_tokens_details": {
+            "cached_tokens": 3072,
+            "cache_write_tokens": 0,
+            "audio_tokens": 0,
+            "video_tokens": 0
+          },
+          "cost_details": {
+            "upstream_inference_cost": 0.0012822688,
+            "upstream_inference_prompt_cost": 0.0005907808,
+            "upstream_inference_completions_cost": 0.000691488
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 2697,
+            "image_tokens": 0,
+            "audio_tokens": 0
+          }
+        },
+        "status": 200
+      }
+    ],
+    "attempts": [],
+    "max_output_tokens": 4096,
+    "worker_model": "xiaomi/mimo-v2.6-flash",
+    "reported_openrouter_cost": 0.0023947584000000004,
+    "unsettled_reservation_plus_reported_cost": 0.0023947583999999883,
+    "requests": 3,
+    "seconds": 240.69,
+    "passed": false,
+    "verification": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.1.1, pluggy-1.6.0\nrootdir: /tmp/cascade-etchant-replay-20261115/fixture\nconfigfile: pyproject.toml\nplugins: anyio-4.15.1, cov-7.1.0, asyncio-1.4.0\nasyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function\ncollected 28 items\n\ntests/test_drc_report.py ...........                                     [ 39%]\ntests/test_drc_summary_formats.py FFF...FFFFFF.....                      [100%]\n\n=========================== short test summary info ============================\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[1-1-DRC violation-total_violations]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[1-1-unconnected pad-unconnected_pads]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[1-1-Footprint error-footprint_errors]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[1,234-1234-DRC violation-total_violations]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[1,234-1234-unconnected pad-unconnected_pads]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[1,234-1234-Footprint error-footprint_errors]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[12,345,678-12345678-DRC violation-total_violations]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[12,345,678-12345678-unconnected pad-unconnected_pads]\nFAILED tests/test_drc_summary_formats.py::test_summary_formats[12,345,678-12345678-Footprint error-footprint_errors]\n========================= 9 failed, 19 passed in 0.03s =========================\n",
+    "protected_files_unchanged": true,
+    "changed_files": [],
+    "deadline_seconds": 200,
+    "deadline_enforcement": "cooperative; an in-flight blocking HTTP request completed after cancellation was requested",
+    "verification_exit_code": 1
+  },
+  "reported_project_cost_usd": 0.0054409336,
+  "reported_total_openrouter_cost_usd": 0.0059044984
+}

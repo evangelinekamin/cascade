@@ -200,7 +200,7 @@ def test_mid_edit_transport_failure_does_not_claim_no_edits_were_made(tmp_path, 
     assert "half.py" in retry
 
 
-def test_mid_edit_transport_failure_rewinds_the_worktree(tmp_path, monkeypatch):
+def test_mid_edit_transport_failure_preserves_work_for_recovery(tmp_path, monkeypatch):
     root = _repo(tmp_path)
     seen_at_second_call: dict[str, bool] = {}
 
@@ -225,11 +225,10 @@ def test_mid_edit_transport_failure_rewinds_the_worktree(tmp_path, monkeypatch):
     )
 
     assert result.passed is True
-    # the abandoned partial edits are gone before the retry starts, so they can
-    # never ride into an integrated, "verified" task
-    assert seen_at_second_call == {"half": False, "keep": True}
-    assert not (root / "half.py").exists()
-    assert (root / "keep.py").read_text() == "original\n"
+    # Partial edits remain available to the retry; verification gates integration.
+    assert seen_at_second_call == {"half": True, "keep": False}
+    assert (root / "half.py").exists()
+    assert (root / "keep.py").read_text() == "clobbered\n"
     assert (root / "done.py").read_text() == "real work\n"
 
 

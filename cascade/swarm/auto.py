@@ -18,6 +18,7 @@ from enum import Enum
 from typing import Callable, Optional
 
 from .events import apply_command, landing_lines
+from .goal_benchmark import project_benchmark
 from .fanout import NOT_A_DECOMPOSITION, run_fanout
 from .lifecycle import CancellationToken, RunCancelled, RunContext, TaskStatus
 from ..context.cost_source import REPORTED
@@ -679,11 +680,19 @@ def _route_header(decision: RouteDecision, actual: WorkflowKind | None = None) -
     return route_decision_line(decision, actual=actual)
 
 
-def _format_solve(decision: RouteDecision, result) -> str:
+def _format_solve(decision: RouteDecision, result, *, goal: bool = False) -> str:
+    label = "Goal" if goal else "Solve"
     lines = [
-        _route_header(decision),
-        f"Solve {result.outcome.value.upper()} after {result.iterations} iteration(s) on {result.provider}",
+        "Isolated worktree" if goal else _route_header(decision),
+        f"{label} {result.outcome.value.upper()} after {result.iterations} iteration(s) on {result.provider}",
     ]
+    if goal and result.test_command:
+        lines.append(f"Verification command: {result.test_command}")
+        if result.attempts and not result.measurements:
+            outcomes = ("passed" if attempt.passed else "failed" for attempt in result.attempts)
+            lines.append("Attempts: " + " → ".join(outcomes))
+    if goal:
+        lines.extend(result.measurements)
     if result.models_used:
         lines.append("Models: " + " -> ".join(dict.fromkeys(result.models_used)))
     cost = float(getattr(result, "cost", 0.0) or 0.0)
@@ -1258,11 +1267,19 @@ def _execute_auto_impl(
 
     if decision.workflow == WorkflowKind.SOLVE:
         solve_provider = active_provider
-        escalation_target = app.config.get_escalation_target(active_provider)
+        escalation_target = None if mode == "goal" else app.config.get_escalation_target(active_provider)
         bulk_model_override = None
         provider_preferences_override = None
         escalate = True
-        if decision.worker_tier == "fast":
+        benchmark = None
+        if mode == "goal":
+            try:
+                benchmark = project_benchmark()
+            except (ValueError, OSError) as exc:
+                return AutoResult(decision, RunOutcome.BLOCKED, str(exc), active_provider)
+            bulk_model_override = app.providers[active_provider].config.model
+            escalate = False
+        elif decision.worker_tier == "fast":
             config = app.config.get_orchestration_config()
             configured_fast_provider = config["fast_provider"]
             if configured_fast_provider in app.providers:
@@ -1298,6 +1315,8 @@ def _execute_auto_impl(
             app,
             prompt,
             provider_name=solve_provider,
+            max_iterations=app.config.goal_attempt_limit() if mode == "goal" else 3,
+            benchmark=benchmark,
             escalate=escalate,
             escalate_to=escalation_target,
             bulk_model_override=bulk_model_override,
@@ -1313,7 +1332,7 @@ def _execute_auto_impl(
         return AutoResult(
             decision,
             result.outcome,
-            _format_solve(decision, result),
+            _format_solve(decision, result, goal=mode == "goal"),
             result.provider,
             route_in + result.input_tokens,
             route_out + result.output_tokens,

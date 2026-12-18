@@ -93,6 +93,7 @@ from cascade.widgets.tool_call import (
 from cascade.screens.exit import ExitScreen
 from cascade.screens.log_viewer import LogViewerScreen
 from cascade.screens.main import MainScreen
+from cascade.screens.model_picker import ModelPickerScreen
 from cascade.screens.session_picker import SessionPickerScreen
 
 
@@ -177,6 +178,7 @@ WIDGET_FACTORY: dict[str, Callable[[], Widget]] = {
 }
 
 SCREEN_FACTORY: dict[str, Callable[[], Screen]] = {
+    "ModelPickerScreen": lambda: ModelPickerScreen({}, "", {}, cascade_mode=False),
     "ExitScreen": lambda: ExitScreen("sess-abc123", "2m 14s", 4, 4, {"gemini": 1200, "claude": 800}),
     "LogViewerScreen": lambda: LogViewerScreen(
         "/solve log",

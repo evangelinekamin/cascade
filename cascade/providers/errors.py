@@ -70,7 +70,6 @@ _FATAL_PHRASES = (
     # session / usage limits
     r"session limit",
     r"usage limit",
-    r"limit reached",
     r"hit your limit",
     # authentication
     r"unauthoriz",

@@ -57,7 +57,9 @@ def _configured_model_ids() -> set[str]:
         if isinstance(node, dict):
             for key, value in node.items():
                 if isinstance(value, str) and key.endswith("model"):
-                    ids.add(value)
+                    # Empty overrides inherit a model; they are not model ids.
+                    if value.strip():
+                        ids.add(value.strip())
                 else:
                     _collect(value)
         elif isinstance(node, list):

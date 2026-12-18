@@ -951,7 +951,10 @@ class PermissionEngine:
         them only teaches the model to write scratch data into the repo.
         """
         try:
-            resolved = Path(path).expanduser().resolve()
+            candidate = Path(path).expanduser()
+            if not candidate.is_absolute():
+                candidate = self._workspace_root / candidate
+            resolved = candidate.resolve()
         except (OSError, ValueError):
             return False
         root = self._workspace_root

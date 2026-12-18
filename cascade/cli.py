@@ -992,6 +992,81 @@ def run_prompt(prompt, provider, mode, as_json):
         console.print(result["text"])
 
 
+@cli.command(name="resume-run")
+@click.argument("checkpoint", type=click.Path(exists=True, dir_okay=False))
+@click.option("--provider", "-p", required=True, help="Configured worker provider.")
+@click.option("--orchestrator", default=None, help="Configured supervisor provider, if the saved run used one.")
+@click.option("--escalation-provider", default=None)
+@click.option("--json", "as_json", is_flag=True)
+def resume_run(checkpoint, provider, orchestrator, escalation_provider, as_json):
+    """Resume an interrupted task graph with its saved limits; retain the result for review."""
+    from .swarm.run_checkpoint import RunCheckpoint, plan_from
+    from .swarm.cascade_run import run_cascade
+
+    saved = None
+    try:
+        saved = RunCheckpoint.load(checkpoint)
+        meta = saved.metadata
+        app = get_app()
+        result = run_cascade(app, meta["objective"], checkpoint=saved,
+            worker_provider=app.get_provider(provider), worker_model=meta["worker_model"],
+            orchestrator_plan=plan_from(meta["initial_plan"]),
+            orchestrator=app.get_provider(orchestrator) if orchestrator else None,
+            escalation_provider=app.get_provider(escalation_provider) if escalation_provider else None,
+            escalation_model=meta["escalation_model"])
+        receipt = {"passed": result.passed, "error": result.error, "applied": False,
+                   "checkpoint": str(saved.path), "worktree_path": result.worktree_path,
+                   "reported_and_estimated_cost": result.spend.cost, "rounds": result.rounds,
+                   "completed_tasks": [o.task.id for o in result.outcomes if o.integrated],
+                   "usage_note": "Saved receipts retained; in-flight usage lost at a crash is unknown."}
+        click.echo(json.dumps(receipt, indent=2) if as_json else
+                   f"Run {'passed verification' if result.passed else 'stopped'}; "
+                   f"candidate retained at {result.worktree_path}. {result.error}")
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        if saved is not None:
+            saved.release()
+
+
+@cli.command(name="resume-worker")
+@click.argument("checkpoint", type=click.Path(exists=True, dir_okay=False))
+@click.option("--provider", "-p", required=True, help="Configured provider for this recovery attempt.")
+@click.option("--json", "as_json", is_flag=True)
+def resume_worker(checkpoint, provider, as_json):
+    """Recover one interrupted worker; retain its candidate for review, without applying it."""
+    from .swarm.worker_session import WorkerSession
+    from .swarm.solve import run_verified_task
+
+    session = None
+    try:
+        session = WorkerSession.load(checkpoint)
+        meta = session.metadata
+        session.validate(meta["workspace"], meta["task"], meta["test_cmd"],
+                         meta["max_iterations"], meta["max_rounds"])
+        selected = get_app().get_provider(provider)
+        result, models, _, tokens, costs = run_verified_task(
+            selected, meta["workspace"], meta["task"], meta["test_cmd"],
+            bulk_model=selected.config.model, frontier_model=selected.config.model,
+            max_iterations=meta["max_iterations"], max_rounds=meta["max_rounds"],
+            timeout=meta["timeout"], context=meta.get("context", ""),
+            escalate=False, provider_label=provider, worker_session=session,
+        )
+        receipt = {"passed": result.passed, "error": result.error,
+                   "checkpoint": str(session.path), "worktree_path": result.worktree_path,
+                   "attempts_used": session.attempts_used, "models": models,
+                   "resume_tokens_by_provider": tokens, "resume_cost_by_provider": costs,
+                   "applied": False}
+        click.echo(json.dumps(receipt, indent=2) if as_json else
+                   f"Worker {'passed verification' if result.passed else 'failed'}; "
+                   f"candidate retained at {result.worktree_path}. {result.error}")
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        if session is not None:
+            session.release()
+
+
 @cli.command()
 @click.option("--json", "as_json", is_flag=True, help="Emit machine-readable diagnostics.")
 @click.option("--refresh", is_flag=True, help="Re-probe CLIs instead of using the cache.")

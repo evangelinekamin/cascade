@@ -15,7 +15,7 @@ from textual.binding import Binding
 from .history import BranchingSession, HistoryDB
 from .state import CascadeState, ProviderChanged, ThinkingChanged
 from .swarm.lifecycle import RunLedger
-from .theme import MODES, get_default_mode, theme_variables
+from .theme import theme_variables
 
 _TITLE_SPINNER_FRAMES = "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f"
 _OSC_TITLE = "\x1b]0;{title}\x07"
@@ -98,18 +98,6 @@ class CascadeTUI(App):
             if available_providers and default_provider not in cli_app.providers:
                 default_provider = available_providers[0]
             self.state.active_provider = default_provider
-            configured_mode = cli_app.config.get_default_mode_for_provider(default_provider)
-            if isinstance(configured_mode, str) and configured_mode in MODES:
-                self.state.mode = configured_mode
-            else:
-                self.state.mode = get_default_mode(default_provider)
-
-            prov = cli_app.providers.get(default_provider)
-            if prov is not None:
-                model = cli_app.config.get_model_for(default_provider, self.state.mode, fast=False)
-                if isinstance(model, str) and model:
-                    prov.config.model = model
-
             # Initialize provider token counters for all known providers
             for name in cli_app.providers:
                 if name not in self.state.provider_tokens:
@@ -518,16 +506,15 @@ class CascadeTUI(App):
         if parts:
             self.db.add_message_parts(message_id, list(parts))
 
-        # Persist the model that actually produced this provider turn, so
-        # /resume lands back on the last-used model (not the mode default).
-        # This is the one chokepoint every turn passes through, regardless of
-        # how the model was selected (command or Shift+Tab).
-        if provider:
-            cli_app = getattr(self, "cli_app", None)
-            prov = cli_app.providers.get(provider) if cli_app else None
-            model = getattr(getattr(prov, "config", None), "model", "") or ""
-            if model:
-                self.db.update_session_model(session["id"], model)
+        # Resume the user's selected model even after a tool turn or a swarm
+        # response served by a different role. The model ID belongs to its lane.
+        if role == "user" and self.cli_app is not None:
+            lane = self.state.active_provider
+            prov = self.cli_app.providers.get(lane)
+            model = getattr(getattr(prov, "config", None), "model", "")
+            if isinstance(model, str) and model and (session.get("provider"), session.get("model")) != (lane, model):
+                self.db.update_session_model(session["id"], model, provider=lane)
+                session.update(provider=lane, model=model)
 
         # Auto-title from first user message
         if role == "user" and not session.get("title"):

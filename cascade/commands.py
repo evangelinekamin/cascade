@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 from .context.cost_source import format_ledger_cost
 from .models import DEFAULT_MODELS, FAST_MODELS, display_name
-from .theme import MODES, PALETTE, PROVIDER_TINT
+from .theme import MODES, PALETTE, PROVIDER_TINT, WORK_MODES, normalize_work_mode
 
 if TYPE_CHECKING:
     from .swarm.scoring import Leaderboard
@@ -154,11 +154,11 @@ COMMANDS: tuple[CommandDef, ...] = (
     CommandDef("exit", "/exit", "Exit cascade"),
     CommandDef("rewind", "/rewind [turn]", "List pre-turn snapshots, or restore one"),
     CommandDef("quit", "/quit", "Exit cascade"),
-    CommandDef("cascade", "/cascade", "Toggle cascade mode: every prompt becomes an orchestrated run"),
+    CommandDef("cascade", "/cascade", "Toggle the orchestrator and its workers"),
     CommandDef("fast", "/fast", "Toggle fast model for current provider"),
     CommandDef("ultrafast", "/ultrafast", "Switch to the ultrafast model (step-3.7-flash via openrouter)"),
-    CommandDef("model", "/model [name|reset]", "Show or switch the active provider and model"),
-    CommandDef("mode", "/mode <name>", "Switch mode (plan, build, test)"),
+    CommandDef("model", "/model [list|pick|set|name|reset]", "Search models or switch the active provider"),
+    CommandDef("mode", "/mode <name>", "Switch workflow (general, cascade, goal)"),
     CommandDef("mode-provider", "/mode-provider <mode> <provider>", "Assign a provider to a mode"),
     CommandDef("mode-model", "/mode-model <mode> <model|reset>", "Set or clear a mode-specific model"),
     CommandDef("providers", "/providers", "List available providers"),
@@ -711,7 +711,9 @@ class CommandHandler:
         prov = cli_app.providers.get(provider_name)
         if prov is None:
             return ""
-        model = cli_app.config.get_model_for(provider_name, mode_name, fast=fast)
+        model = cli_app.config.get_model_for(
+            provider_name, None if mode_name in WORK_MODES else mode_name, fast=fast,
+        )
         if isinstance(model, str) and model:
             prov.config.model = model
         return model or str(getattr(getattr(prov, "config", None), "model", "") or "")
@@ -728,6 +730,8 @@ class CommandHandler:
             inp = screen.query_one("InputFrame")
             inp.active_provider = provider_name
             inp.mode = mode_name
+            inp.set_cascade(mode_name == "cascade")
+            screen._restore_committed_mode_view()
         except Exception:
             pass
         try:
@@ -998,37 +1002,15 @@ class CommandHandler:
         if args and args[0] == "replay":
             self._cascade_replay(args[1:])
             return
-        turning_on = not state.cascade_mode
-
+        turning_on = state.mode != CASCADE_MODE
+        previous = normalize_work_mode(state.mode_before_cascade or "general")
+        target = CASCADE_MODE if turning_on else previous
+        self.app.screen._apply_mode(target)
         if turning_on:
-            state.mode_before_cascade = state.mode
-            state.cascade_mode = True
-            # The LIVE plan binding, not the MODES table: the table is frozen
-            # at import from repo defaults, and using it stamped the default
-            # plan model onto the wrong provider for every cascade session.
-            self._set_active_mode_and_provider(
-                cli_app.config.get_mode_provider(CASCADE_MODE), CASCADE_MODE,
-            )
             roles = "\n".join(f"  {line}" for line in describe_roles(cli_app.config))
-            self._post_system(
-                "cascade mode ON -- every prompt is now an orchestrated run.\n\n"
-                f"{roles}\n\n"
-                "Roles follow your plan/build/test bindings, so retuning a mode "
-                "retunes its role. /cascade again to go back."
-            )
+            self._post_system(f"cascade mode ON -- plan with your orchestrator.\n{roles}")
         else:
-            state.cascade_mode = False
-            previous = state.mode_before_cascade or "build"
-            state.mode_before_cascade = ""
-            self._set_active_mode_and_provider(
-                self.app.cli_app.config.get_mode_provider(previous), previous,
-            )
-            self._post_system(f"cascade mode OFF -- back to {previous}.")
-
-        try:
-            self.app.screen.set_cascade_mode(state.cascade_mode)
-        except Exception:
-            pass
+            self._post_system(f"cascade mode OFF -- back to {target}.")
 
     def _cascade_replay(self, args: list[str]) -> None:
         """Queue a previously saved plan, so the next prompt runs it directly.
@@ -1064,7 +1046,7 @@ class CommandHandler:
 
         state = self.app.state
         state.pending_plan_path = session.saved_path
-        if not state.cascade_mode:
+        if state.mode != "cascade":
             self._cmd_cascade([])
         plan = session.request.plan
         self._post_system(
@@ -1122,25 +1104,60 @@ class CommandHandler:
         self._post_system(f"{provider_name}: {label} ({mode_label})")
 
     def _cmd_model(self, args: list[str]) -> None:
-        """Show what is running, or switch it -- provider first, then model.
+        """Browse configured lanes, show bindings, or select a model by ID."""
+        from textual.app import App
 
-        Bare /model used to be a usage error, and the argument only ever meant
-        a provider, so the one question the command is named after ("what am I
-        running?") was answered nowhere and the model lived behind
-        /mode-model. It answers now, and an argument is resolved as a provider
-        and then as a model for the active lane (Universal Principles,
-        Recognition over Recall p.17).
-        """
         cli_app = getattr(self.app, "cli_app", None)
-        if not args:
+        providers = getattr(cli_app, "providers", {})
+        configured = self._configured_providers(cli_app)
+        name = args[0].lower() if args else ""
+        interactive = isinstance(self.app, App) and self.app.is_running
+        if name == "list" or (not name and not interactive):
             self._post_system(self._model_ledger_text(cli_app))
             return
+        if name in {"", "pick"}:
+            if not interactive:
+                self._post_system(self._model_ledger_text(cli_app))
+                return
+            scope = args[1].lower() if len(args) == 2 else None
+            if len(args) > 2 or (scope is not None and scope not in providers):
+                self._post_system(f"Usage: /model pick [provider] · providers: {', '.join(configured)}")
+                return
+            if not configured:
+                self._post_system("No configured providers available")
+                return
+            from .screens.model_picker import ModelPickerScreen
+
+            lanes = {scope: providers[scope]} if scope else dict(providers)
+
+            def select(choice):
+                if choice is None:
+                    return
+                if getattr(cli_app, "providers", {}).get(choice.provider) is not lanes[choice.provider]:
+                    self._post_system("Provider changed while the picker was open. Reopen /model.")
+                    return
+                self._set_active_model(cli_app, choice.model, provider_name=choice.provider)
+
+            self.app.push_screen(ModelPickerScreen(
+                lanes, self.app.state.active_provider, live_mode_bindings(cli_app),
+                cascade_mode=self.app.state.mode == "cascade",
+            ), select)
+            return
+        if name == "set":
+            if len(args) not in (2, 3):
+                self._post_system("Usage: /model set [provider] <model-id>")
+                return
+            provider_name = args[1].lower() if len(args) == 3 else None
+            if provider_name is not None and provider_name not in providers:
+                self._post_system(f"Provider '{provider_name}' is not configured. Available: {', '.join(configured)}")
+                return
+            self._set_active_model(cli_app, args[-1], provider_name=provider_name)
+            return
         raw = args[0]
-        name = raw.lower()
-        configured = self._configured_providers(cli_app)
         if name == "reset":
             mode_name = self.app.state.mode
-            provider_name = self._mode_provider(cli_app, mode_name)
+            provider_name = (self.app.state.active_provider if mode_name in WORK_MODES
+                             else self._mode_provider(cli_app, mode_name))
             if configured and provider_name not in configured:
                 available_modes = self._available_modes(cli_app)
                 if not available_modes:
@@ -1153,7 +1170,9 @@ class CommandHandler:
             return
         lanes = configured or list(PROVIDER_TINT)
         if name in lanes:
-            mode_name = self._mode_for_provider(cli_app, name)
+            mode_name = self.app.state.mode
+            if mode_name not in WORK_MODES:
+                mode_name = self._mode_for_provider(cli_app, name)
             self._set_active_mode_and_provider(name, mode_name, fast=False)
             self._post_system(f"Switched to {name} ({mode_name} mode)")
             return
@@ -1175,12 +1194,7 @@ class CommandHandler:
         )
 
     def _model_ledger_text(self, cli_app) -> str:
-        """What is running now, and what each mode is bound to.
-
-        The active pair and the bindings are the same three facts in the same
-        column order used by /status and /providers, so this reads as another
-        view of one table rather than a fourth spelling of it.
-        """
+        """Show the selected model and persistent mode bindings."""
         from .swarm.roles import format_participant_line
 
         state = self.app.state
@@ -1206,7 +1220,8 @@ class CommandHandler:
                 mode, binding["model"], binding["provider"],
             ))
         lines.append(
-            "  /model <provider|model-id> switches"
+            "  /model pick [provider] opens the picker"
+            " · /model set [provider] <model-id> switches"
             " · /mode-model <mode> <model-id> rebinds a mode"
         )
         return "\n".join(lines)
@@ -1244,25 +1259,37 @@ class CommandHandler:
                 known.update(m["modelId"] for m in catalog if isinstance(m, dict) and m.get("modelId"))
         return candidate in known
 
-    def _set_active_model(self, cli_app, model: str) -> None:
-        """Point the active provider at *model* for the rest of this session."""
-        provider_name = str(getattr(self.app.state, "active_provider", "") or "")
+    def _set_active_model(self, cli_app, model: str, *, provider_name: str | None = None) -> None:
+        """Select an exact model ID for the session."""
+        state = self.app.state
+        active = str(getattr(state, "active_provider", "") or "")
+        provider_name = provider_name or active
         prov = getattr(cli_app, "providers", {}).get(provider_name) if cli_app else None
         if prov is None or getattr(prov, "config", None) is None:
-            self._post_system(
-                f"no active provider to run '{model}' · /model <provider> first"
-            )
+            self._post_system(f"no active provider to run '{model}' · /model <provider> first")
             return
+        if provider_name != active:
+            mode_name = state.mode
+            if mode_name not in WORK_MODES:
+                mode_name = self._mode_for_provider(cli_app, provider_name)
+            self._set_active_mode_and_provider(provider_name, mode_name, fast=False)
         prov.config.model = model
-        # The status bar is the one surface a trained hand glances at. Leaving
-        # it on the previous model made the persistent chrome contradict the
-        # run that /model had just changed.
-        self._refresh_model_chrome(provider_name, model)
+        state.fast_mode = False
+        if state.mode == "cascade":
+            # The status bar shows the orchestrator while Cascade is active.
+            try:
+                from .widgets.header import ProviderGhostTable
+
+                self.app.screen.query_one(ProviderGhostTable).refresh()
+            except Exception:
+                pass
+        else:
+            self._refresh_model_chrome(provider_name, model)
+        usage = "General / Goal model · " if state.mode == "cascade" else ""
         self._post_system(
-            f"{provider_name}: {display_name(model)}"
+            f"{usage}{provider_name}: {display_name(model)}"
             f" · {model}"
-            " · until the next /mode, /model <provider> or shift+tab"
-            " (/mode-model <mode> <model-id> to persist)"
+            " · until the next provider or model switch"
         )
 
     def _refresh_model_chrome(self, provider_name: str, model: str) -> None:
@@ -1298,7 +1325,9 @@ class CommandHandler:
                 f"Available: {', '.join(configured)}"
             )
             return
-        mode_name = self._mode_for_provider(cli_app, provider_name)
+        mode_name = self.app.state.mode
+        if mode_name not in WORK_MODES:
+            mode_name = self._mode_for_provider(cli_app, provider_name)
         self._set_active_mode_and_provider(provider_name, mode_name, fast=True)
         model = ""
         if cli_app is not None and hasattr(cli_app, "config"):
@@ -1307,10 +1336,14 @@ class CommandHandler:
 
     def _cmd_mode(self, args: list[str]) -> None:
         if not args:
-            self._post_system("Usage: /mode <name>")
+            self._post_system("Usage: /mode general|cascade|goal")
             return
-        mode_name = args[0].lower()
+        mode_name = normalize_work_mode(args[0].lower())
         cli_app = getattr(self.app, "cli_app", None)
+        if mode_name in WORK_MODES:
+            self.app.screen._apply_mode(mode_name)
+            self._post_system(f"Switched to {mode_name} mode")
+            return
         configured = self._configured_providers(cli_app)
         available_modes = self._available_modes(cli_app)
         if mode_name not in MODES:
@@ -1925,6 +1958,9 @@ class CommandHandler:
         prov = cli_app.providers.get(provider_name) if cli_app else None
         model = str(getattr(getattr(prov, "config", None), "model", "") or "")
         mode = str(getattr(state, "mode", "") or "unknown")
+        if mode == "cascade" and cli_app is not None:
+            provider_name = cli_app.config.get_mode_provider("plan")
+            model = cli_app.config.get_model_for(provider_name, "plan")
         lines = [
             "Status:",
             "  " + format_participant_line(
@@ -1987,6 +2023,9 @@ class CommandHandler:
                     lines.append(f"    ran: {crew}")
                 if run.get("worktree_path"):
                     lines.append(f"    worktree: {run['worktree_path']}")
+                    receipt = Path(run["worktree_path"]).parent / "goal-results" / "best.json"
+                    if receipt.is_file():
+                        lines.append(f"    saved benchmark winner: {receipt}")
                 if run.get("error"):
                     lines.append(f"    error: {run['error']}")
         self._post_system("\n".join(lines))
@@ -2589,7 +2628,7 @@ class CommandHandler:
         self.app.state.reset_session(session_id=session["id"])
         cli_app = getattr(self.app, "cli_app", None)
         if session_provider in getattr(cli_app, "providers", {}):
-            restored_mode = self._mode_for_provider(cli_app, session_provider)
+            restored_mode = "general"
             self._apply_provider_model(self.app, session_provider, restored_mode, fast=False)
             # Pick up the session's last-used model, not just the mode default,
             # so resuming a session lands you back on the exact model you left.
@@ -2732,6 +2771,8 @@ class CommandHandler:
             frame = self.app.screen.query_one(InputFrame)
             frame.active_provider = self.app.state.active_provider
             frame.mode = self.app.state.mode
+            frame.set_cascade(frame.mode == "cascade")
+            self.app.screen._restore_committed_mode_view()
             try:
                 self.app.screen.query_one(ProviderGhostTable).set_active(self.app.state.active_provider)
             except Exception:

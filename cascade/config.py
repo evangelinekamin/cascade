@@ -16,7 +16,7 @@ from .models import (
 )
 from .dotenv import load_dotenv
 from .providers.base import ProviderConfig
-from .theme import MODE_CYCLE, MODES
+from .theme import MODE_CYCLE, MODES, normalize_work_mode
 
 
 def _open_owner_only(path: Path):
@@ -404,6 +404,7 @@ class ConfigManager:
             base_url=provider_data.get("base_url"),
             temperature=provider_data.get("temperature", 0.7),
             max_tokens=provider_data.get("max_tokens"),
+            reasoning=provider_data.get("reasoning"),
             fallback_model=provider_data.get("fallback_model"),
             context_window=provider_data.get("context_window"),
             price_cliff_tokens=provider_data.get("price_cliff_tokens"),
@@ -419,6 +420,8 @@ class ConfigManager:
             acp_home=provider_data.get("acp_home"),
             acp_timeout=provider_data.get("acp_timeout", 300.0),
             acp_models=provider_data.get("acp_models"),
+            models=provider_data.get("models"),
+            discover_models=provider_data.get("discover_models", True),
         )
 
     def _resolve_api_key(self, value: str) -> str:
@@ -472,18 +475,20 @@ class ConfigManager:
         openrouter's "deepseek/..." id to a self-hosted endpoint). With no
         explicit mode model, the new provider's own configured model applies.
         """
+        mode_name = normalize_work_mode(mode_name)
+        modes = self.data.get("modes", {})
         # Cascade mode is DEFINED as "the plan binding" -- the orchestrator is
         # the participant the user addresses in a run. Deriving it live (unless
         # the user writes an explicit `cascade:` block) keeps it in lockstep
         # with plan; the static MODES copy is frozen at import from repo
         # defaults, and reading it stamped the default plan model onto the
         # active provider whenever /cascade was toggled on.
-        if mode_name == "cascade" and not isinstance(
-            self.data.get("modes", {}).get("cascade"), dict
-        ):
+        if mode_name == "cascade" and not isinstance(modes.get("cascade"), dict):
             return self.get_mode_config("plan")
         base = dict(_DEFAULT_MODE_CONFIG.get(mode_name, {}))
-        raw = self.data.get("modes", {}).get(mode_name, {})
+        raw = modes.get(mode_name, {})
+        if mode_name == "general" and mode_name not in modes:
+            raw = modes.get("regular", {})
         if isinstance(raw, dict):
             provider = raw.get("provider")
             model = raw.get("model")
@@ -711,6 +716,14 @@ class ConfigManager:
         }
         config = self.data.get("workflows", {})
         return {**defaults, **config} if config else defaults
+
+    def goal_attempt_limit(self) -> int:
+        """Maximum verified attempts per Goal prompt."""
+        section = self.get_workflows_config().get("goal", {})
+        value = section.get("max_attempts", 3) if isinstance(section, dict) else None
+        if type(value) is not int or value < 1:
+            raise ValueError("workflows.goal.max_attempts must be a positive integer")
+        return value
 
     def get_orchestration_config(self) -> Dict[str, Any]:
         """Return sanitized automatic workflow-routing configuration."""

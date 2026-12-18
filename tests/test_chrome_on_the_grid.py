@@ -207,7 +207,7 @@ async def _stack_columns(size) -> dict[str, int]:
         return {
             "queue": _column_of(rows, "× " + QUEUED),
             "menu": _column_of(rows, "/model"),
-            "mode": _column_of(rows, "plan"),
+            "mode": _column_of(rows, "general"),
             "composer": _column_of(rows, TYPED),
         }
 

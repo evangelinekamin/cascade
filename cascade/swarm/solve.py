@@ -16,6 +16,8 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import Callable, Optional
 
+from .goal_benchmark import GoalBenchmark, project_config_paths
+from ._measured_optimization import MeasuredOptimization, EvaluationFailed, SearchStopped
 from ..context.pricing import ESTIMATED, REPORTED, UNKNOWN, priced_cost
 from ..models import is_subscription_lane
 from ..prompts.contract import IN_WORKTREE, worker_contract
@@ -172,18 +174,8 @@ class SolveResult:
     # baseline commits make a bare `git diff` in the worktree incomplete.
     apply_ref: str = ""
     error: str = ""
-
-
-def _find_project_config(start: Optional[str] = None) -> Optional[Path]:
-    """Find a project-local .cascade.yml, walking up to (and not past) the git root."""
-    current = Path(start or os.getcwd()).resolve()
-    for directory in (current, *current.parents):
-        candidate = directory / ".cascade.yml"
-        if candidate.is_file():
-            return candidate
-        if (directory / ".git").exists():
-            break  # stay inside the repo
-    return None
+    test_command: str = ""
+    measurements: tuple[str, ...] = ()
 
 
 def _verify_test_from(data: dict) -> Optional[str]:
@@ -209,15 +201,7 @@ def _project_verify_test(start: Optional[str] = None) -> Optional[str]:
     """
     import yaml
 
-    root = Path(start or os.getcwd()).resolve()
-    candidates = [_find_project_config(str(root))]
-    for directory in (root, *root.parents):
-        candidates.append(directory / ".cascade" / "agents.yaml")
-        if (directory / ".git").exists():
-            break
-    for path in candidates:
-        if path is None or not path.is_file():
-            continue
+    for path in project_config_paths(start):
         try:
             data = yaml.safe_load(path.read_text()) or {}
         except Exception:
@@ -436,12 +420,28 @@ _INFRA_FAILURE_SIGNATURES = (
 
 def _is_infra_failure(output: str, returncode: int) -> bool:
     """True when the verify command failed to RUN, not merely failed its tests."""
+    if returncode == 0:
+        return False
     if returncode in (126, 127):  # shell: not executable / command not found
         return True
     if returncode == 5:  # pytest exit code for "no tests collected"
         return True
     low = output.lower()
-    return any(signature in low for signature in _INFRA_FAILURE_SIGNATURES)
+    # Missing application imports can be the bug being repaired. Only identify
+    # missing test/build tooling here, rather than every MODULE_NOT_FOUND error.
+    missing_node_runner = re.search(
+        r"cannot find (?:module|package) ['\"](?:vitest|jest|mocha|"
+        r"@playwright/test|playwright|typescript|ts-node|tsx)(?:/[^'\"]*)?['\"]",
+        low,
+    )
+    missing_node_binary = re.search(
+        r"cannot find module ['\"][^'\"]*/node_modules/"
+        r"(?:vitest|jest|mocha|@playwright/test|playwright|typescript|ts-node|tsx)/",
+        low,
+    )
+    return bool(missing_node_runner or missing_node_binary) or any(
+        signature in low for signature in _INFRA_FAILURE_SIGNATURES
+    )
 
 
 # The subset of infra signatures that mean "the runner started and collected
@@ -539,9 +539,11 @@ def _restore_files(mapping: dict[str, str]) -> None:
     """
     for path, content in mapping.items():
         try:
-            Path(path).write_text(content)
-        except OSError:
-            continue
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+        except OSError as exc:
+            raise RuntimeError(f"Could not restore verification file {path}") from exc
 
 
 # --- Fix 3: blast-radius guardrail (drop a careless model's needless edits) -------
@@ -840,12 +842,12 @@ class _FatalProviderError(RuntimeError):
 
 
 def _snapshot_worktree(path: str) -> Optional[str]:
-    """Capture *path*'s whole diff against HEAD, so the state can be restored.
+    """Capture *path*'s whole diff against HEAD to identify this attempt's edits.
 
     New files are marked intent-to-add first, so a file the worker is about to
     create is part of the snapshot rather than invisible to it. An empty string
     is a legitimate snapshot (a clean tree); ``None`` means git could not answer,
-    which disables the rewind rather than risking a partial one.
+    which leaves the changed-file diagnostic unavailable.
     """
     try:
         if _git_in(path, ["add", "-N", "."]).returncode != 0:
@@ -854,30 +856,6 @@ def _snapshot_worktree(path: str) -> Optional[str]:
     except Exception:
         return None
     return diff.stdout if diff.returncode == 0 else None
-
-
-def _rewind_worktree(path: str, snapshot: str) -> bool:
-    """Put *path* back to the state *snapshot* was taken from. True on success.
-
-    Discards tracked edits and untracked files (ignored files are left alone, so
-    a virtualenv or build cache in the worktree survives), then re-applies the
-    snapshot patch. Best-effort: any git failure returns False and leaves the
-    tree as it was, so the caller can tell the truth about what is on disk.
-    """
-    try:
-        _git_in(path, ["reset", "-q"])  # drop the intent-to-add marks
-        if _git_in(path, ["checkout", "--", "."]).returncode != 0:
-            return False
-        if _git_in(path, ["clean", "-fdq"]).returncode != 0:
-            return False
-        if not snapshot.strip():
-            return True
-        applied = _git_in(
-            path, ["apply", "--whitespace=nowarn", "-"], input_text=snapshot,
-        )
-        return applied.returncode == 0
-    except Exception:
-        return False
 
 
 def _iteration_edits(before: Optional[str], after: Optional[str]) -> "tuple[str, ...]":
@@ -908,7 +886,6 @@ def _fatal_failure_text(
     model: str,
     label: str,
     edits: "tuple[str, ...]" = (),
-    rewound: bool = False,
 ) -> str:
     """Render a fatal provider error as the task's reason for stopping.
 
@@ -927,11 +904,6 @@ def _fatal_failure_text(
     if not edits:
         return f"{text} No edits were made."
     listed = ", ".join(edits)
-    if rewound:
-        return (
-            f"{text} It died mid-edit after changing {listed}; those partial "
-            "changes were discarded."
-        )
     return (
         f"{text} It died mid-edit and left these files partially changed: {listed}."
     )
@@ -941,7 +913,6 @@ def _transport_failure_text(
     exc: BaseException,
     model: str,
     edits: "tuple[str, ...]" = (),
-    rewound: bool = False,
 ) -> str:
     """Render a provider exception as feedback the next iteration can read.
 
@@ -952,18 +923,12 @@ def _transport_failure_text(
     the text reports what actually happened to the half-finished work.
     """
     reached = (
-        f"The previous attempt did not reach the model: {model} raised "
+        f"The previous attempt was interrupted: {model} raised "
         f"{type(exc).__name__}: {exc}."
     )
     if not edits:
         return f"{reached} No edits were made."
     listed = ", ".join(edits)
-    if rewound:
-        return (
-            f"{reached} It died mid-edit after changing {listed}; those partial "
-            "changes were discarded, so the worktree is back where this attempt "
-            "started. Begin again from the task."
-        )
     return (
         f"{reached} It died mid-edit and left these files partially changed: "
         f"{listed}. Review them and either finish or revert them."
@@ -995,6 +960,8 @@ def run_verified_task(
     cancel_token: Optional[CancellationToken] = None,
     context: str = "",
     max_transport_failures: int = 2,
+    worker_session=None,
+    measured: Optional[MeasuredOptimization] = None,
 ) -> "tuple[WorkerResult, list[str], list[str]]":
     """Run the escalating verified loop for one task against an existing worktree.
 
@@ -1014,9 +981,8 @@ def run_verified_task(
     consecutive ones on the same task abandon it, so a dead key cannot spend the
     whole retry budget proving it is dead. A worker gets many tool-calling rounds
     per iteration, so a late failure has already written files: those partial
-    edits are rewound before the retry, which both keeps unverified half-work out
-    of a later green result and makes the retry prompt's account of the worktree
-    true.
+    edits are retained for inspection and recovery. Gating tests are restored,
+    and the next attempt must pass verification before integration.
 
     Returns (WorkerResult, models used per iteration, providers used per iteration).
     """
@@ -1025,6 +991,14 @@ def run_verified_task(
     tokens_by_provider: dict[str, list[int]] = {}
     cost_by_provider: dict[str, float] = {}
     state = {"iteration": 0}
+    from ..providers.base import BaseProvider
+    from .worker_session import WorkerSession
+
+    session = worker_session or WorkerSession()
+    if worker_session is not None:
+        session.validate(worktree_path, task, test_cmd, max_iterations, max_rounds)
+        state["iteration"] = session.attempts_used
+        _restore_files(session.metadata["test_snapshot"])
     # Feedback from a transport failure, handed to run_tests so the iteration is
     # scored red without running a suite against an unedited worktree.
     transport = {"error": "", "consecutive": 0}
@@ -1056,11 +1030,12 @@ def run_verified_task(
                 "max_rounds": max_rounds,
                 "on_tool_event": on_tool_event,
             }
+            if issubclass(type(agent), BaseProvider):
+                agent_kwargs["session"] = session
             if cancel_token is not None:
                 agent_kwargs["cancel_token"] = cancel_token
             # Taken before the call so a transport death can be scoped to what
-            # THIS iteration wrote, and rewound to leave the worktree matching
-            # the prompt the retry is handed.
+            # THIS iteration wrote, so recovery receives accurate change evidence.
             before = _snapshot_worktree(path)
             try:
                 response = run_agent_in_worktree(agent, prompt, path, **agent_kwargs)
@@ -1068,7 +1043,10 @@ def run_verified_task(
                 raise
             except Exception as exc:  # provider/transport error -> failed iteration
                 edits = _iteration_edits(before, _snapshot_worktree(path))
-                rewound = bool(edits) and _rewind_worktree(path, before or "")
+                # Completed edits are recovery evidence, even if a later HTTP
+                # request failed. Keep them; gating tests are restored below and
+                # no candidate can integrate without subsequent verification.
+                _restore_files(test_snapshot)
                 if is_fatal_provider_error(exc):
                     # Retire the failing account, not an independently configured
                     # healthy fallback. Never retry a fatal error on this lane.
@@ -1090,9 +1068,9 @@ def run_verified_task(
                     # No retry and no escalation: every further attempt would
                     # buy the same sentence back at full price.
                     raise _FatalProviderError(
-                        _fatal_failure_text(exc, model, label, edits, rewound)
+                        _fatal_failure_text(exc, model, label, edits)
                     ) from exc
-                detail = _transport_failure_text(exc, model, edits, rewound)
+                detail = _transport_failure_text(exc, model, edits)
                 transport["consecutive"] += 1
                 transport["error"] = detail
                 if on_progress:
@@ -1101,6 +1079,8 @@ def run_verified_task(
                     raise _TransportAborted(detail, transport["consecutive"]) from exc
                 return detail
             transport["consecutive"] = 0
+            return response
+        finally:
             usage = getattr(agent, "last_usage", None)
             if isinstance(usage, Usage):
                 bucket = tokens_by_provider.setdefault(label, [0, 0])
@@ -1141,8 +1121,6 @@ def run_verified_task(
                 cost_by_provider[label] = cost_by_provider.get(label, 0.0) + float(cost)
                 if on_cost is not None:
                     on_cost(float(cost), source)
-            return response
-        finally:
             agent.config.model = original_model
 
     def run_tests(path: str) -> "tuple[str, int]":
@@ -1154,9 +1132,8 @@ def run_verified_task(
         # behind, and the restore is cheap and idempotent.
         _restore_files(test_snapshot)
         # An iteration whose transport died was already scored: its edits (if
-        # any) are rewound, so running the suite would only re-measure the
-        # previous state. Let the provider error be the failure the next prompt
-        # reacts to.
+        # any) remain unfinished. The next attempt must inspect them before
+        # verification can certify the candidate.
         if transport["error"]:
             failure = transport["error"]
             transport["error"] = ""
@@ -1171,6 +1148,31 @@ def run_verified_task(
         if on_progress:
             outcome = "passed" if attempt.passed else "failed"
             on_progress("verified", f"iteration {attempt.iteration}: tests {outcome}")
+
+    if measured is not None:
+        # Score exactly the patch we could land, in a fresh checkout each time.
+        # The measured loop keeps its own durable winning patch; the ordinary
+        # worker checkpoint has no benchmark contract and cannot resume it.
+        test_snapshot = {}
+        def edit(prompt, path):
+            transport["error"] = ""
+            try:
+                reply = run_agent(prompt, path)
+            except (_TransportAborted, _FatalProviderError) as exc:
+                raise SearchStopped(str(exc)) from exc
+            if transport["error"]:
+                raise EvaluationFailed(transport["error"])
+            return reply
+
+        def check(checkout):
+            return _run_tests_in(test_cmd, checkout, timeout, cancel_token)
+
+        result = measured.run(
+            task, context, max_iterations, edit, check,
+            protected=measured.protected_paths(_is_test_file), on_progress=on_progress,
+        )
+        breakdown = tuple((label, *counts) for label, counts in tokens_by_provider.items())
+        return result, models_used, providers_used, breakdown, tuple(cost_by_provider.items())
 
     gate_error = _preflight_gate(
         test_cmd, worktree_path, timeout, cancel_token,
@@ -1191,18 +1193,29 @@ def run_verified_task(
     # Snapshot the scaffolded tests now -- after the gate proves them healthy and
     # before the worker touches anything -- so run_tests can restore them each
     # cycle, making the contract immutable to the worker.
-    test_snapshot = _snapshot_test_files(worktree_path)
+    test_snapshot = (session.metadata["test_snapshot"] if worker_session is not None
+                     else _snapshot_test_files(worktree_path))
 
     # Baseline the worktree at the same instant -- before the worker's first edit
     # -- so the blast-radius guardrail can diff the worker's work against a true
     # "before" state should the suite end red.
-    guardrail_baseline = _establish_guardrail_baseline(worktree_path)
+    guardrail_baseline = (session.metadata["guardrail_baseline"] if worker_session is not None
+                          else _establish_guardrail_baseline(worktree_path))
+    if worker_session is None and issubclass(type(provider), BaseProvider):
+        session = WorkerSession.create({
+            "workspace": str(Path(worktree_path).resolve()), "head": WorkerSession.head(worktree_path),
+            "task": task, "test_cmd": test_cmd, "test_snapshot": test_snapshot,
+            "guardrail_baseline": guardrail_baseline, "max_iterations": max_iterations,
+            "max_rounds": max_rounds, "timeout": timeout, "context": context,
+        })
+    if session.path is not None and on_progress:
+        on_progress("checkpoint", str(session.path))
 
     worker = VerifiedWorker(
         run_agent,
         run_tests,
         lambda: worktree_path,
-        max_iterations=max_iterations,
+        max_iterations=max_iterations - session.attempts_used,
         describe_changes=_worktree_change_summary,
         context=context,
     )
@@ -1214,6 +1227,9 @@ def run_verified_task(
 
     try:
         result = worker.run(task, on_attempt=record)
+    except (RunCancelled, KeyboardInterrupt):
+        session.release()
+        raise
     except _FatalProviderError as fatal:
         # The lane said something a retry cannot change. Report it verbatim.
         if on_progress:
@@ -1229,6 +1245,7 @@ def run_verified_task(
         tokens_breakdown = tuple(
             (prov, ins, outs) for prov, (ins, outs) in tokens_by_provider.items()
         )
+        session.finish(False)
         return (
             failed, models_used, providers_used,
             tokens_breakdown, tuple(cost_by_provider.items()),
@@ -1253,31 +1270,39 @@ def run_verified_task(
         tokens_breakdown = tuple(
             (prov, ins, outs) for prov, (ins, outs) in tokens_by_provider.items()
         )
+        session.finish(False)
         return (
             failed, models_used, providers_used,
             tokens_breakdown, tuple(cost_by_provider.items()),
         )
+    except Exception:
+        session.release()
+        raise
 
-    # Blast-radius guardrail: when the worker leaves the suite red, try dropping
-    # just its needless (non-additive) edits to shared code and re-verifying once.
-    if not result.passed and guardrail_baseline is not None:
-        _restore_files(test_snapshot)  # re-verify against the true contract
-        if _minimize_blast_radius(
-            worktree_path,
-            guardrail_baseline,
-            test_cmd,
-            timeout,
-            cancel_token,
-        ):
-            if on_progress:
-                on_progress("guardrail", "reverted needless edits to shared code; suite green")
-            result = replace(result, passed=True, guardrail_fired=True)
+    try:
+        # Blast-radius guardrail: when the worker leaves the suite red, try dropping
+        # just its needless (non-additive) edits to shared code and re-verifying once.
+        if not result.passed and guardrail_baseline is not None:
+            _restore_files(test_snapshot)  # re-verify against the true contract
+            if _minimize_blast_radius(
+                worktree_path,
+                guardrail_baseline,
+                test_cmd,
+                timeout,
+                cancel_token,
+            ):
+                if on_progress:
+                    on_progress("guardrail", "reverted needless edits to shared code; suite green")
+                result = replace(result, passed=True, guardrail_fired=True)
 
-    tokens_breakdown = tuple(
-        (prov, ins, outs) for prov, (ins, outs) in tokens_by_provider.items()
-    )
-    cost_breakdown = tuple(cost_by_provider.items())
-    return result, models_used, providers_used, tokens_breakdown, cost_breakdown
+        tokens_breakdown = tuple(
+            (prov, ins, outs) for prov, (ins, outs) in tokens_by_provider.items()
+        )
+        cost_breakdown = tuple(cost_by_provider.items())
+        session.finish(result.passed)
+        return result, models_used, providers_used, tokens_breakdown, cost_breakdown
+    finally:
+        session.release()
 
 
 def _resolve_escalation(
@@ -1322,6 +1347,7 @@ def run_solve(
     provider_name: Optional[str] = None,
     *,
     max_iterations: int = 3,
+    benchmark: Optional[GoalBenchmark] = None,
     max_rounds: int = 15,
     escalate: bool = True,
     escalate_after: int = 1,
@@ -1367,7 +1393,8 @@ def run_solve(
     if token is not None:
         token.checkpoint()
     if run_context is not None:
-        run_context.start(workflow="solve", provider=provider_name)
+        run_context.start(workflow="goal" if run_context.workflow == "goal" else "solve",
+                          provider=provider_name)
         run_context.declare_task("solve", task)
     provider = app.providers.get(provider_name)
     if provider is None:
@@ -1416,6 +1443,7 @@ def run_solve(
                 error=f"Could not isolate provider routing preferences: {exc}",
             )
 
+    measurements = []
     test_cmd = _test_command(app)
     verification_kind = classify_verification(test_cmd)
     frontier_model = app.config.get_model_for(provider_name, fast=False)
@@ -1446,6 +1474,8 @@ def run_solve(
             worktree_path="",
             outcome=RunOutcome.BLOCKED,
             verification_kind=verification_kind,
+            test_command=test_cmd,
+            measurements=tuple(measurements),
             error=str(exc),
         )
     token_totals = [0, 0]
@@ -1486,6 +1516,11 @@ def run_solve(
             )
         if on_progress:
             on_progress("workspace", path)
+        measured = None
+        if benchmark is not None:
+            if verification_kind in ("proxy", "sentinel", "syntactic"):
+                raise ValueError(f"Measured goals require a correctness test; configured check is {verification_kind}")
+            measured = MeasuredOptimization(path, benchmark, timeout, token, measurements)
         result, models_used, providers_used, tokens_by_provider, cost_by_provider = run_verified_task(
             provider,
             path,
@@ -1495,6 +1530,7 @@ def run_solve(
             frontier_model=frontier_model,
             max_iterations=max_iterations,
             max_transport_failures=max_transport_failures,
+            measured=measured,
             max_rounds=max_rounds,
             escalate=escalate,
             escalate_after=escalate_after,
@@ -1517,7 +1553,11 @@ def run_solve(
         # Full patch for /apply -- captured only when there is something to
         # apply, so a failed/noop solve carries no patch.
         full_patch = ""
-        if snapshot.changed_files:
+        if measured is not None:
+            # Return the exact bytes evaluated; a fresh Git diff can be encoded
+            # differently or include generated files outside the winning patch.
+            full_patch = measured.best_patch.decode("utf-8")
+        elif snapshot.changed_files:
             try:
                 full_patch = manager.diff_patch(path)
             except Exception:
@@ -1570,6 +1610,8 @@ def run_solve(
             cost_by_provider=cost_by_provider,
             guardrail_fired=result.guardrail_fired,
             verification_kind=verification_kind,
+            test_command=test_cmd,
+            measurements=tuple(measurements),
             patch=full_patch,
             error=error,
         )
@@ -1606,6 +1648,8 @@ def run_solve(
             output_tokens=token_totals[1],
             cost=cost_total[0],
             verification_kind=verification_kind,
+            test_command=test_cmd,
+            measurements=tuple(measurements),
             error=str(exc),
         )
     except Exception as exc:
@@ -1626,5 +1670,7 @@ def run_solve(
             output_tokens=token_totals[1],
             cost=cost_total[0],
             verification_kind=verification_kind,
+            test_command=test_cmd,
+            measurements=tuple(measurements),
             error=str(exc),
         )

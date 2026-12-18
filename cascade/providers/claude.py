@@ -4,11 +4,16 @@ from typing import Optional, Iterator, TYPE_CHECKING
 import json
 import os
 import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+from ._interruptible_http import interruptible_stream
 import httpx
 from dataclasses import replace
+from pathlib import Path
 from .base import BaseProvider, ProviderConfig, Message, ToolEvent, ToolEventCallback
 from ._cli_proxy import CLIProxyConfig, ClaudeEventHandler, stream_cli_proxy
 from ._image_parts import content_for_anthropic
+from ._model_catalog import fetch_model_rows, model_pairs
 from ._openai_tools import (
     _CHARS_PER_TOKEN,
     _post_with_retry,
@@ -58,8 +63,14 @@ class _AccumulatingClaudeEventHandler(ClaudeEventHandler):
         super().__init__()
         self.total_usage: Optional[Usage] = None
         self._turn_usage: Optional[Usage] = None
+        self.session_id = ""
+        self.on_session = None
 
     def on_json_event(self, event: dict) -> Iterator[tuple[str, str]]:
+        if isinstance(event.get("session_id"), str):
+            self.session_id = event["session_id"]
+            if self.on_session:
+                self.on_session(self.session_id)
         inner = event.get("event") if event.get("type") == "stream_event" else None
         inner_type = inner.get("type") if isinstance(inner, dict) else None
         if inner_type == "message_start":
@@ -313,6 +324,70 @@ class ClaudeProvider(BaseProvider):
             return "claude-sonnet-5"
         return None
 
+    def model_choices(self) -> list[tuple[str, str]]:
+        if self._use_oauth_cli:
+            if not self._use_cli_proxy:
+                return []
+            choices = self._cli_model_choices()
+            if choices is not None:
+                return choices
+            return [
+                ("opus", "Opus (Claude Code alias)"),
+                ("sonnet", "Sonnet (Claude Code alias)"),
+                ("haiku", "Haiku (Claude Code alias)"),
+            ]
+        catalog = fetch_model_rows(
+            self.client, f"{self.base_url.rstrip('/')}/models", self._headers(), params={"limit": 1000},
+        )
+        return model_pairs(catalog.get("data"), label_key="display_name")
+
+    def _cli_model_choices(self) -> list[tuple[str, str]] | None:
+        """Read Claude Code's model menu without starting an inference turn."""
+        request = {"type": "control_request", "request_id": "cascade-models",
+                   "request": {"subtype": "initialize"}}
+        try:
+            with TemporaryDirectory(prefix="cascade-claude-models-") as workdir:
+                result = subprocess.run(
+                    [self._claude_bin, "-p", "--input-format", "stream-json", "--output-format",
+                     "stream-json", "--verbose", "--no-session-persistence", "--safe-mode",
+                     "--strict-mcp-config", "--tools", ""],
+                    cwd=workdir, input=json.dumps(request) + "\n",
+                    env={**os.environ, "DISABLE_AUTOUPDATER": "1", "DISABLE_TELEMETRY": "1"},
+                    capture_output=True, encoding="utf-8", errors="replace", timeout=6.0,
+                )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode:
+            return None
+        for line in result.stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict) or event.get("type") != "control_response":
+                continue
+            response = event.get("response")
+            if not isinstance(response, dict) or response.get("request_id") != request["request_id"]:
+                continue
+            payload = response.get("response")
+            if response.get("subtype") != "success" or not isinstance(payload, dict):
+                return None
+            rows = payload.get("models")
+            if not isinstance(rows, list):
+                return None
+            labels = {}
+            for row in rows:
+                if not isinstance(row, dict) or not isinstance(row.get("value"), str):
+                    continue
+                model, resolved = row["value"], row.get("resolvedModel")
+                label = row.get("displayName")
+                label = label if isinstance(label, str) and label else model
+                if isinstance(resolved, str) and resolved and resolved not in f"{model} {label}":
+                    label = f"{label} ({resolved})"
+                labels[model] = label
+            return model_pairs(labels)
+        return None
+
     def _headers(self) -> dict:
         headers = {
             "x-api-key": self.config.api_key,
@@ -333,8 +408,18 @@ class ClaudeProvider(BaseProvider):
             yield "Error: claude CLI not found in PATH for OAuth mode."
             return
 
-        prompt = self._condense_for_cli(messages)
         workdir = self.get_working_directory()
+        scope = str(Path(workdir).resolve())
+        previous = next((
+            (index, message["wire_turn"])
+            for index, message in reversed(list(enumerate(messages)))
+            if message.get("wire_turn", {}).get("format") == "claude-cli"
+            and message["wire_turn"].get("model") == self.config.model
+            and message["wire_turn"].get("cwd") == scope
+            and message["wire_turn"].get("session_id")
+        ), None)
+        prompt = self._condense_for_cli(messages[previous[0] + 1:] if previous else messages)
+        self.last_wire_turn = {}
         # A CLI proxy owns its tools internally, so map Cascade's popup-free
         # posture to Claude's native modes. Auto uses Claude's background
         # classifier; yolo is the explicit unchecked escape hatch.
@@ -354,6 +439,8 @@ class ClaudeProvider(BaseProvider):
             "--add-dir", workdir,
             "--permission-mode", proxy_mode,
         ]
+        if previous:
+            cmd.extend(["--resume", previous[1]["session_id"]])
         if proxy_mode == "auto":
             # Prefer Claude's OS sandbox when available, but keep the classifier
             # usable on machines without bubblewrap/Seatbelt support.
@@ -374,6 +461,15 @@ class ClaudeProvider(BaseProvider):
             cmd.extend(["--system-prompt", system])
 
         handler = _AccumulatingClaudeEventHandler()
+
+        def checkpoint_session(session_id):
+            self.last_wire_turn = {"format": "claude-cli", "model": self.config.model,
+                                   "cwd": scope, "session_id": session_id, "messages": []}
+            callback = getattr(self, "wire_checkpoint_callback", None)
+            if callback:
+                callback()
+
+        handler.on_session = checkpoint_session
         cfg = CLIProxyConfig(
             binary=self._claude_bin,
             cli_name="claude",
@@ -381,12 +477,15 @@ class ClaudeProvider(BaseProvider):
             cwd=workdir,
         )
         cancel_token = self.cancellation_token()
-        if cancel_token is None:
-            yield from stream_cli_proxy(cfg, handler, self._emit_activity)
-        else:
-            yield from stream_cli_proxy(
-                cfg, handler, self._emit_activity, cancel_token,
-            )
+        try:
+            if cancel_token is None:
+                yield from stream_cli_proxy(cfg, handler, self._emit_activity)
+            else:
+                yield from stream_cli_proxy(cfg, handler, self._emit_activity, cancel_token)
+        finally:
+            if handler.session_id:
+                self.last_wire_turn = {"format": "claude-cli", "model": self.config.model,
+                                       "cwd": scope, "session_id": handler.session_id, "messages": []}
         handler.bank_final_turn()
         if handler.total_usage is not None:
             # Accumulated spend across every internal turn; the base handler's
@@ -445,7 +544,7 @@ class ClaudeProvider(BaseProvider):
                      "cache_control": _prefix_cache_control()},
                 ]
 
-            with self.client.stream(
+            with interruptible_stream(self.client, self.raise_if_cancelled,
                 "POST", url, json=payload, headers=self._headers()
             ) as response, self.cancellation_callback(
                 getattr(response, "close", lambda: None)

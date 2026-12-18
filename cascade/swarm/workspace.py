@@ -15,21 +15,10 @@ from pathlib import Path
 from typing import Optional
 
 from ..tools.schema import ToolDef, ToolError, callable_to_tool_def
+from ..tools.command_output import CommandOutputStore
 from ..tools.textedit import _post_edit_check, _replace_in_text, search_literal
 from .lifecycle import CancellationToken, RunCancelled, run_cancellable_shell
-
-
-# Command output is capped to its tail: errors and test summaries live at the
-# end, and an uncapped dump would blow a small local model's context window.
-_OUTPUT_CAP = 4000
-_TRUNCATION_MARKER = "[...truncated...]"
-
-
-def _truncate_tail(text: str, cap: int = _OUTPUT_CAP) -> str:
-    """Cap *text* to its last *cap* chars, marking that the head was dropped."""
-    if len(text) <= cap:
-        return text
-    return f"{_TRUNCATION_MARKER}\n{text[-cap:]}"
+from .worker_session import WorkerSession
 
 
 class WorkspaceTools:
@@ -43,6 +32,7 @@ class WorkspaceTools:
         source_root: str = "",
     ):
         self._root = Path(root).resolve()
+        self._outputs = CommandOutputStore(str(self._root))
         self._command_timeout = command_timeout
         self._cancel_token = cancel_token
         # The project the worktree was cut from, readable but never writable.
@@ -77,6 +67,7 @@ class WorkspaceTools:
                 "run_command", self.run_command,
                 description="Run a shell command in the workspace root",
             ),
+            "read_command_output": self._output_tool(),
         }
 
     def build_read_only(self) -> dict[str, ToolDef]:
@@ -87,6 +78,7 @@ class WorkspaceTools:
         "read-only" executable rather than a prompt instruction a model can ignore.
         """
         return {
+            "read_command_output": self._output_tool(),
             "read_file": callable_to_tool_def(
                 "read_file",
                 self.read_file,
@@ -281,7 +273,7 @@ class WorkspaceTools:
         directory and returns the exit code followed by the combined
         stdout+stderr. Use it to run tests (e.g. ``uv run pytest tests/test_x.py
         -q``), grep the tree, or run throwaway Python -- then read the output and
-        iterate instead of editing blind. Long output is truncated to its tail.
+        iterate instead of editing blind. Long output is saved for paged retrieval.
 
         Args:
             command: The shell command to run in the workspace root.
@@ -302,8 +294,21 @@ class WorkspaceTools:
         except Exception as exc:
             return f"Error running command: {exc}"
         if timed_out:
-            return f"Command timed out after {self._command_timeout:g}s"
-        return f"Exit code: {returncode}\n{_truncate_tail(combined)}"
+            return (f"Command timed out after {self._command_timeout:g}s\n"
+                    + self._outputs.preview(combined))
+        return f"Exit code: {returncode}\n{self._outputs.preview(combined)}"
+
+    def _output_tool(self) -> ToolDef:
+        return callable_to_tool_def(
+            "read_command_output", self.read_command_output,
+            description="Read saved command output by id; offset and limit are characters (max 4000).",
+            read_only=True,
+        )
+
+    def read_command_output(self, artifact_id: str, offset: int = 0, limit: int = 4000) -> str:
+        """Page through full command output saved in this workspace."""
+        self._checkpoint()
+        return self._outputs.read(artifact_id, offset, limit)
 
 
 def _source_repo_of(worktree_path: str) -> str:
@@ -337,6 +342,7 @@ def run_agent_in_worktree(
     max_rounds: int = 15,
     on_tool_event=None,
     cancel_token: Optional[CancellationToken] = None,
+    session: Optional[WorkerSession] = None,
 ) -> str:
     """Run *provider* as a tool-using agent rooted at *worktree_path*.
 
@@ -368,16 +374,34 @@ def run_agent_in_worktree(
     with ctx, cancel_ctx:
         if cancel_token is not None:
             cancel_token.checkpoint()
-        if getattr(provider, "_use_cli_proxy", False):
+        if getattr(provider, "_use_cli_proxy", False) and session is None:
             response = provider.ask_single(prompt, system=system)
             if cancel_token is not None:
                 cancel_token.checkpoint()
             return response
         if scoped is not None:
             provider.permission_engine = scoped
+        messages = session.messages(provider, prompt) if session else [{"role": "user", "content": prompt}]
+        events = []
+        response = "[Attempt interrupted; inspect retained workspace changes before repeating actions.]"
+        provider.last_wire_turn = {}
+        provider.last_portable_context = ""
+        previous_checkpoint = getattr(provider, "wire_checkpoint_callback", None)
+
+        def capture(event):
+            if event.kind in {"tool_start", "tool_done"}:
+                events.append(event)
+                del events[:-64]
+                session.checkpoint(provider, events)
+            if on_tool_event:
+                on_tool_event(event)
+
         try:
+            if session is not None:
+                session.begin(provider, prompt)
+                provider.wire_checkpoint_callback = lambda: session.checkpoint(provider, events)
             response, _tool_log = provider.ask_with_tools(
-                [{"role": "user", "content": prompt}],
+                messages,
                 WorkspaceTools(
                     worktree_path,
                     cancel_token=cancel_token,
@@ -385,11 +409,16 @@ def run_agent_in_worktree(
                 ).build(),
                 system=system,
                 max_rounds=max_rounds,
-                on_tool_event=on_tool_event,
+                on_tool_event=capture if session else on_tool_event,
             )
         finally:
-            if scoped is not None:
-                provider.permission_engine = engine
+            provider.wire_checkpoint_callback = previous_checkpoint
+            try:
+                if session is not None:
+                    session.record(provider, prompt, response, events)
+            finally:
+                if scoped is not None:
+                    provider.permission_engine = engine
         if cancel_token is not None:
             cancel_token.checkpoint()
         return response

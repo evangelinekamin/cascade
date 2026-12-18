@@ -100,3 +100,23 @@ def test_a_gpt5_payload_carries_reasoning():
 
 def test_a_non_reasoning_model_sends_no_reasoning_field():
     assert "reasoning" not in _run("deepseek/deepseek-v4-flash")
+
+
+def test_explicit_generation_allowance_and_reasoning_are_preserved():
+    assert "max_tokens" not in _run("xiaomi/mimo-v2.6-flash")
+    client = _FakeClient(_final_answer())
+    openai_ask_with_tools(client=client, url="http://x", headers={},
+        model="xiaomi/mimo-v2.6-flash", temperature=0, max_tokens=1234,
+        messages=[{"role":"user","content":"hi"}], tools={},
+        extra_payload={"reasoning":{"effort":"low"}})
+    assert client.payloads[0]["max_tokens"] == 1234
+    assert client.payloads[0]["reasoning"] == {"effort":"low"}
+
+
+def test_wrap_up_keeps_explicit_reasoning_disabled():
+    from cascade.providers._openai_tools import _wrap_up
+    client=_FakeClient(_final_answer())
+    _wrap_up(client,"http://x",{},"mimo",[],0,8192,None,None,1,None,
+             stream=False,extra_payload={"reasoning":{"enabled":False}})
+    assert client.payloads[0]["reasoning"]=={"enabled":False}
+    assert "tools" not in client.payloads[0]
