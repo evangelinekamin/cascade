@@ -5,6 +5,7 @@ IDs are replayed verbatim to the same model; portable context is separate.
 """
 from __future__ import annotations
 
+from ._interruptible_http import interruptible_stream
 import copy
 import json
 
@@ -15,7 +16,8 @@ from ..context.budget import window_for
 from ..tools.executor import ToolExecutor
 from ..tools.permissions import permission_context_from_messages
 
-CODEX_URL = "https://chatgpt.com/backend-api/codex/responses"
+CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
+CODEX_URL = f"{CODEX_BASE_URL}/responses"
 
 
 def payload_ceiling(config):
@@ -108,12 +110,7 @@ class ResponsesTurn:
     def _headers(self, *, rejected_token=None):
         p = self.provider
         if p._use_codex_oauth:
-            token, account = p._credentials.get(p.client, rejected_token=rejected_token)
-            headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json",
-                       "Accept": "text/event-stream", "User-Agent": "cascade/native-codex"}
-            if account:
-                headers["ChatGPT-Account-Id"] = account
-            return headers
+            return {**p._codex_headers(rejected_token=rejected_token), "Accept": "text/event-stream"}
         return {**p._headers(), "Accept": "text/event-stream"}
 
     def events(self, messages, tools, system=None, max_rounds=5, on_pending_message=None):
@@ -168,7 +165,7 @@ class ResponsesTurn:
             for auth_attempt in range(2):
                 p.raise_if_cancelled()
                 try:
-                    with p.client.stream("POST", url, headers=headers, json=payload) as response:
+                    with interruptible_stream(p.client, p.raise_if_cancelled, "POST", url, headers=headers, json=payload) as response:
                         if response.status_code == 401 and p._use_codex_oauth and auth_attempt == 0:
                             response.read()
                             headers = self._headers(rejected_token=headers["Authorization"][7:])

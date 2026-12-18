@@ -20,13 +20,14 @@ thing the user was paying for.
 import threading
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional
 
 from ..context.cost_source import ESTIMATED
+from ..tools.command_output import CommandOutputStore
 from .budget import Budget, Spend, budget_for
 from .continuation import (
-    PlanningSpend,
+    PlanningSpend, FollowUp,
     max_rounds_for,
     namespaced,
     plan_follow_up,
@@ -49,7 +50,8 @@ from .events import (
 )
 from .lifecycle import CancellationToken, RunCancelled, TaskStatus
 from .outcome import RunOutcome
-from .run_log import RunLog, git_head
+from .run_log import RunLog, git_head, event_record, event_from_record
+from .run_checkpoint import RunCheckpoint, plan_data, plan_from, task_from, fingerprint
 from .solve import (
     _annotate_verification,
     _run_tests_in,
@@ -196,18 +198,27 @@ def run_cascade(
     # ever moves would silently turn every land into a decline.
     root: str = ".",
     clock: Optional[Callable[[], float]] = None,
+    checkpoint: Optional[RunCheckpoint] = None,
 ) -> CascadeResult:
     """Execute *orchestrator_plan* wave by wave and return the merged result."""
     import time as _time
 
     now = clock or _time.monotonic
-    events: list[RunEvent] = []
-    budget = budget_for(budget_tier)
-    spend = Spend(budget=budget)
+    recovered = checkpoint.metadata if checkpoint is not None else None
+    if recovered is not None:
+        if objective != recovered["objective"] or orchestrator_plan != plan_from(recovered["initial_plan"]):
+            raise ValueError("Run objective or original plan does not match the checkpoint")
+        if recovered["needs_orchestrator"] and orchestrator is None:
+            raise ValueError("Recovery requires the configured supervisor")
+        root, context, timeout = recovered["root"], recovered["context"], recovered["timeout"]
+        max_rounds = recovered["allowed_rounds"]
+    events: list[RunEvent] = [event_from_record(e) for e in recovered["events"]] if recovered else []
+    budget = Budget(**recovered["budget"]) if recovered else budget_for(budget_tier)
+    spend = Spend(budget=budget, **recovered["spend"]) if recovered else Spend(budget=budget)
 
     # The append-only log is a second sink beside `events`. It is keyed by the
     # run id so its records tie back to the ledger, and never raises.
-    run_log = RunLog(getattr(run_context, "id", "") if run_context is not None else "")
+    run_log = RunLog(recovered["run_id"] if recovered else (getattr(run_context, "id", "") if run_context is not None else ""))
     # Paired under one lock so the log's order is exactly the event list's order.
     # emit() runs from pool threads, and without this the two lists could observe
     # a different interleaving -- which would make the log's reconstructed
@@ -336,7 +347,9 @@ def run_cascade(
     # them on every exit path -- including the ones that fire before a round
     # has begun.
     executed_tasks: list[CascadeTask] = list(orchestrator_plan.tasks)
-    planning_spend = PlanningSpend()
+    planning_spend = PlanningSpend(**recovered["planning_spend"]) if recovered else PlanningSpend()
+    if recovered:
+        executed_tasks = [task_from(t) for t in recovered["executed_tasks"]]
 
     # The commit the run starts from, captured once: recorded on run_started and
     # again on run_finished, and later compared to the repo's HEAD by /apply to
@@ -347,7 +360,7 @@ def run_cascade(
     # both facts the event list never held. Written before the first event so
     # run_started is genuinely seq 0.
     run_log.append(
-        kind="run_started",
+        kind="run_resumed" if recovered else "run_started",
         body=objective,
         data={
             "objective": objective,
@@ -376,6 +389,8 @@ def run_cascade(
         that appears only when its worker starts reads as a surprise.
         """
         for task in round_plan:
+            if any(isinstance(e, TaskDeclared) and e.task_id == task.id for e in events):
+                continue
             emit(TaskDeclared(
                 task_id=task.id, description=task.description,
                 depends_on=task.depends_on,
@@ -397,7 +412,7 @@ def run_cascade(
             ),
         )
 
-    test_cmd = _test_command(app, root=Path(root))
+    test_cmd = recovered["test_cmd"] if recovered else _test_command(app, root=Path(root))
     verification_kind = classify_verification(test_cmd)
 
     # A run is built entirely out of git worktrees: isolation, per-task diffs,
@@ -408,7 +423,10 @@ def run_cascade(
     # what the old wording did, and inside a real repository whose cache was
     # merely unwritable it confidently advised `git init`.
     try:
-        manager = WorktreeManager(cwd=root)
+        if recovered:
+            manager, restored_integration = checkpoint.restore_manager()
+        else:
+            manager = WorktreeManager(cwd=root)
     except Exception as exc:
         return finish(
             passed=False, outcome=RunOutcome.BLOCKED, started=started_at,
@@ -421,10 +439,48 @@ def run_cascade(
     round_index = 0
     stop_reason = ""
     objective_complete = None
-    superseded: set[str] = set()
-    outcomes: list[TaskOutcome] = []
-    failed_ids: set[str] = set()
-    skipped_ids: set[str] = set()
+    superseded: set[str] = set(recovered["superseded"]) if recovered else set()
+    def outcome_from(data):
+        return TaskOutcome(**{**data, "task": task_from(data["task"]),
+                              "models_used": tuple(data["models_used"]),
+                              "changed_files": tuple(data["changed_files"])})
+    outcomes: list[TaskOutcome] = [outcome_from(o) for o in recovered["outcomes"]] if recovered else []
+    failed_ids: set[str] = set(recovered["failed_ids"]) if recovered else set()
+    skipped_ids: set[str] = set(recovered["skipped_ids"]) if recovered else set()
+    task_paths = dict(recovered["task_paths"]) if recovered else {}
+    allowed_rounds = max(1, max_rounds if max_rounds is not None else max_rounds_for(budget.tier))
+    round_plan = plan_from(recovered["round_plan"]) if recovered else plan
+    round_index = recovered["round_index"] - 1 if recovered else 0
+    stopped_early = False
+
+    def spend_data():
+        with spend._lock:
+            return {key: getattr(spend, key) for key in (
+                "cost", "estimated_cost", "input_tokens", "output_tokens", "cache_read", "cache_write", "turns")}
+
+    def credit(**values):
+        if checkpoint is None:
+            spend.credit(**values)
+        else:
+            with checkpoint.mutex:
+                spend.credit(**values)
+                checkpoint.update(spend=spend_data())
+
+    def save_graph():
+        if checkpoint is None:
+            return
+        # Commit privately without moving the original diff baseline. A crash
+        # between this commit and the JSON rename leaves the previous commit
+        # authoritative; recovery creates a fresh tree at that saved commit.
+        commit = manager._capture_baseline(Path(integration_path))
+        checkpoint.update(
+            manager=checkpoint.capture_manager(manager), integration_path=integration_path,
+            integration_commit=commit, round_index=max(1, round_index),
+            round_plan=plan_data(round_plan), executed_tasks=[asdict(t) for t in executed_tasks],
+            outcomes=[asdict(o) for o in outcomes], failed_ids=sorted(failed_ids),
+            skipped_ids=sorted(skipped_ids), superseded=sorted(superseded), task_paths=task_paths,
+            events=[event_record(e) for e in events], spend=spend_data(),
+            planning_spend=asdict(planning_spend))
 
     def merged_patch() -> str:
         """The run's merged diff vs HEAD, re-appliable and lockfile-free.
@@ -447,21 +503,37 @@ def run_cascade(
 
         # A red base makes every task fix the same pre-existing failures, and
         # those redundant fixes then collide when the waves merge. Check once.
-        base = manager.prepare("_base")
-        _out, base_rc = _run_tests_in(test_cmd, base.path, timeout, cancel_token) \
-            if cancel_token is not None else _run_tests_in(test_cmd, base.path, timeout)
-        if base_rc != 0:
-            manager.cleanup()
-            return finish(
-                passed=False, outcome=RunOutcome.BLOCKED, started=started_at,
-                error=(
-                    "the base test suite is not green -- fix that first (a red base "
-                    "makes every task fix the same failures and collide on merge)"
-                ),
-            )
+        if recovered:
+            integration_path = restored_integration
+        else:
+            base = manager.prepare("_base")
+            _out, base_rc = _run_tests_in(test_cmd, base.path, timeout, cancel_token) \
+                if cancel_token is not None else _run_tests_in(test_cmd, base.path, timeout)
+            if base_rc != 0:
+                manager.cleanup()
+                return finish(
+                    passed=False, outcome=RunOutcome.BLOCKED, started=started_at,
+                    error=(
+                        "the base test suite is not green -- fix that first (a red base "
+                        "makes every task fix the same failures and collide on merge)"
+                    ),
+                )
 
-        integration = manager.prepare("_integration")
-        integration_path = integration.path
+            integration = manager.prepare("_integration")
+            integration_path = integration.path
+        from .worktree import WorktreeManager as DurableManager
+        if checkpoint is None and isinstance(manager, DurableManager):
+            checkpoint = RunCheckpoint.create_run({
+                "root": str(Path(root).resolve()), "base_sha": base_sha,
+                "source_fingerprint": fingerprint(manager), "objective": objective,
+                "initial_plan": plan_data(plan), "budget": asdict(budget), "context": context,
+                "timeout": timeout, "allowed_rounds": allowed_rounds, "test_cmd": test_cmd,
+                "run_id": run_log.run_id, "needs_orchestrator": orchestrator is not None,
+                "worker_model": worker_model, "escalation_model": escalation_model,
+            })
+        save_graph()
+        if checkpoint is not None:
+            run_log.append(kind="run_checkpoint", data={"path": str(checkpoint.path)})
         if run_context is not None:
             run_context.set_worktree(integration_path)
 
@@ -494,7 +566,7 @@ def run_cascade(
                 if cancel_token is not None:
                     cancel_token.checkpoint()
 
-                runnable = [t for t in wave if t.id not in skipped_ids]
+                runnable = [t for t in wave if t.id not in skipped_ids and not any(o.task.id == t.id for o in outcomes)]
                 if not runnable:
                     continue
                 if spend.exhausted:
@@ -517,7 +589,13 @@ def run_cascade(
                     if started_from_integration else ""
                 )
                 for order, task in enumerate(runnable, start=1):
-                    spot = manager.prepare(f"{stem}_t{order:02d}")
+                    existing_path = task_paths.get(task.id)
+                    if existing_path:
+                        prepared[task.id] = existing_path
+                        continue
+                    # Task ids, not the remaining-list position, identify spots.
+                    import hashlib
+                    spot = manager.prepare(f"{stem}_" + hashlib.sha256(task.id.encode()).hexdigest()[:12])
                     if seed:
                         if manager.apply_patch(spot.path, seed):
                             # Everything up to here is context, not this task's work;
@@ -532,6 +610,7 @@ def run_cascade(
                             # honest outcome, and it strands the right dependents.
                             unseeded.add(task.id)
                     prepared[task.id] = spot.path
+                    task_paths[task.id] = spot.path
                     if run_context is not None:
                         run_context.task_status(
                             task.id, task.description, TaskStatus.PENDING,
@@ -571,9 +650,15 @@ def run_cascade(
                     if not runnable:
                         continue
 
+                save_graph()
+
                 def build(task: CascadeTask) -> TaskOutcome:
                     if cancel_token is not None:
                         cancel_token.checkpoint()
+                    if checkpoint is not None:
+                        ready = checkpoint.metadata.get("ready", {}).get(task.id)
+                        if ready:
+                            return outcome_from(ready["outcome"])
                     path = prepared[task.id]
                     task_started = now()
                     emit(TaskStarted(task_id=task.id, model=worker_model))
@@ -586,6 +671,10 @@ def run_cascade(
                     seen_models: list[str] = []
 
                     def progress(stage: str, detail: str = "") -> None:
+                        if stage == "checkpoint":
+                            run_log.append(kind="checkpoint", task=task.id, data={"path": detail})
+                            if checkpoint is not None:
+                                checkpoint.task_update("workers", task.id, detail)
                         # Dock only. Fifteen workers narrating into the transcript is
                         # the firehose the event split exists to prevent.
                         emit(TaskAction(
@@ -596,39 +685,57 @@ def run_cascade(
                         input_tokens: int, output_tokens: int,
                         cache_read: int = 0, cache_write: int = 0,
                     ) -> None:
-                        spend.credit(
+                        credit(
                             input_tokens=input_tokens, output_tokens=output_tokens,
                             cache_read=cache_read, cache_write=cache_write,
                         )
 
+                    worker_session = None
                     try:
-                        result, models_used, _providers, *_rest = run_verified_task(
-                            _clone(worker_provider),
-                            path,
-                            task.prompt,
-                            test_cmd,
-                            bulk_model=worker_model,
-                            frontier_model=escalation_model or worker_model,
-                            max_iterations=budget.max_retries + 1,
-                            max_rounds=budget.max_rounds,
-                            # A worker whose provider keeps dropping the stream
-                            # is retried, not lost; the tier decides how much
-                            # patience that is worth before the task is abandoned.
-                            max_transport_failures=budget.max_transport_failures,
-                            escalate=bool(escalation_provider or escalation_model),
-                            escalate_after=1,
-                            escalation_provider=_clone(escalation_provider),
-                            escalation_model=escalation_model or None,
-                            timeout=timeout,
-                            on_progress=progress,
-                            on_tokens=credit_tokens,
-                            on_cost=lambda amount, source=ESTIMATED: spend.credit(
-                                cost=amount, cost_source=source,
-                            ),
-                            on_turns=lambda rounds: spend.credit(turns=rounds),
-                            cancel_token=cancel_token,
-                            context=context,
-                        )
+                        saved_worker = checkpoint.metadata.get("workers", {}).get(task.id) if checkpoint else None
+                        if saved_worker:
+                            from .worker_session import WorkerSession
+                            worker_session = WorkerSession.load(saved_worker, allow_finished=True)
+                        if worker_session is not None and worker_session.status != "running":
+                            from .solve import _restore_files
+                            from .verify_loop import WorkerResult
+                            worker_session.validate(path, task.prompt, test_cmd,
+                                budget.max_retries + 1, budget.max_rounds, require_attempt=False)
+                            _restore_files(worker_session.metadata["test_snapshot"])
+                            _, rc = _run_tests_in(test_cmd, path, timeout, cancel_token)
+                            result = WorkerResult(task=task.prompt,
+                                passed=worker_session.status == "succeeded" and rc == 0,
+                                iterations=worker_session.attempts_used, attempts=(), worktree_path=path)
+                            models_used = [turn["lane"][2] for turn in worker_session.turns]
+                        else:
+                            result, models_used, _providers, *_rest = run_verified_task(
+                                _clone(worker_provider),
+                                path,
+                                task.prompt,
+                                test_cmd,
+                                bulk_model=worker_model,
+                                frontier_model=escalation_model or worker_model,
+                                max_iterations=budget.max_retries + 1,
+                                max_rounds=budget.max_rounds,
+                                # A worker whose provider keeps dropping the stream
+                                # is retried, not lost; the tier decides how much
+                                # patience that is worth before the task is abandoned.
+                                max_transport_failures=budget.max_transport_failures,
+                                escalate=bool(escalation_provider or escalation_model),
+                                escalate_after=1,
+                                escalation_provider=_clone(escalation_provider),
+                                escalation_model=escalation_model or None,
+                                timeout=timeout,
+                                on_progress=progress,
+                                on_tokens=credit_tokens,
+                                on_cost=lambda amount, source=ESTIMATED: credit(
+                                    cost=amount, cost_source=source,
+                                ),
+                                on_turns=lambda rounds: credit(turns=rounds),
+                                cancel_token=cancel_token,
+                                context=context,
+                                **({"worker_session": worker_session} if worker_session else {}),
+                            )
                         seen_models = list(models_used or ())
                         # The per-attempt verification history the run otherwise
                         # discards: each iteration's pass/fail with its test output
@@ -670,12 +777,16 @@ def run_cascade(
                         if verified and not changed:
                             no_change = "no changes needed"
                             error = f"{error}; {no_change}" if error else no_change
-                        return TaskOutcome(
+                        task_result = TaskOutcome(
                             task=task, passed=passed, models_used=tuple(seen_models),
                             changed_files=changed, worktree_path=path,
                             seconds=max(0.0, now() - task_started), error=error,
                             report=_worker_report(result),
                         )
+                        if checkpoint is not None:
+                            checkpoint.task_update("ready", task.id, {
+                                "outcome": asdict(task_result), "patch": manager.diff_patch(path)})
+                        return task_result
                     except RunCancelled:
                         raise
                     except Exception as exc:  # noqa: BLE001 - one task, not the run
@@ -684,6 +795,9 @@ def run_cascade(
                             worktree_path=path, seconds=max(0.0, now() - task_started),
                             error=str(exc),
                         )
+                    finally:
+                        if worker_session is not None:
+                            worker_session.release()
 
                 width = max(1, min(len(runnable), budget.max_parallel))
                 with ThreadPoolExecutor(max_workers=width) as pool:
@@ -703,7 +817,8 @@ def run_cascade(
                         # report a phantom "integration conflict".
                         integrated = True
                     elif result.passed:
-                        whole = manager.diff_patch(result.worktree_path)
+                        saved_candidate = checkpoint.metadata.get("ready", {}).get(result.task.id) if checkpoint else None
+                        whole = saved_candidate["patch"] if saved_candidate else manager.diff_patch(result.worktree_path)
                         integrated = manager.apply_patch(integration_path, whole)
                         # A partial patch is not the verified candidate. Keep
                         # the complete patch for recovery instead of silently
@@ -725,6 +840,15 @@ def run_cascade(
                                 "dropped": landed_dropped,
                             },
                         )
+                    if not result.passed and result.changed_files:
+                        # Failed candidates must remain inspectable after scratch
+                        # worktrees are cleaned up. They are never integration patches.
+                        candidate_path = run_log.write_patch(
+                            result.task.id, manager.diff_patch(result.worktree_path),
+                        )
+                        run_log.append(kind="candidate", task=result.task.id, body=error,
+                                       data={"patch_path": candidate_path,
+                                             "files": list(result.changed_files), "verified": False})
                     outcomes.append(TaskOutcome(
                         task=result.task, passed=result.passed, integrated=integrated,
                         models_used=result.models_used, changed_files=result.changed_files,
@@ -763,6 +887,7 @@ def run_cascade(
                             worktree_path=result.worktree_path, error=error,
                             metadata={"changed_files": list(result.changed_files)},
                         )
+                    save_graph()
 
         # The merged whole has to pass on its own: each task verified against a
         # different base, so green parts do not imply a green sum.
@@ -773,7 +898,7 @@ def run_cascade(
             is anything left to do -- and the orchestrator's follow-up turn is
             worth nothing if it cannot be told whether the merge is green.
             """
-            _output, returncode = (
+            output, returncode = (
                 _run_tests_in(test_cmd, integration_path, timeout, cancel_token)
                 if cancel_token is not None
                 else _run_tests_in(test_cmd, integration_path, timeout)
@@ -822,16 +947,17 @@ def run_cascade(
                 run_error = "no task produced a verified change"
             else:
                 run_error = _unlanded_summary(unlanded, len(stranded))
-            return returncode, snapshot, passed, outcome, run_error
+            output_path = run_log.write_attempt("merged", round_index, output)
+            run_log.append(kind="verification", data={
+                "round": round_index, "exit_code": returncode, "command": test_cmd,
+                "output_path": output_path,
+            })
+            preview = CommandOutputStore(integration_path).preview(output)
+            return returncode, snapshot, passed, outcome, run_error, preview
 
         # A round is a plan plus the waves that execute it. The first one is the
         # orchestrator's original plan; every later one is its answer to what
         # the previous round actually did.
-        allowed_rounds = max(
-            1,
-            max_rounds if max_rounds is not None else max_rounds_for(budget.tier),
-        )
-        round_plan = plan
 
         while True:
             round_index += 1
@@ -851,11 +977,13 @@ def run_cascade(
                 )
                 declare(round_plan)
 
-            landed_before = sum(1 for o in outcomes if o.integrated)
+            save_graph()
+            round_ids = {t.id for t in round_plan}
+            landed_before = sum(1 for o in outcomes if o.integrated and o.task.id not in round_ids)
             execute_waves(round_plan, round_index)
             landed_now = sum(1 for o in outcomes if o.integrated)
 
-            returncode, snapshot, passed, outcome, run_error = evaluate()
+            returncode, snapshot, passed, outcome, run_error, verification_output = evaluate()
             verification_passed = returncode == 0
             if orchestrator is None:
                 break
@@ -873,31 +1001,43 @@ def run_cascade(
                 stop_reason = spend.stop_reason()
                 break
 
-            answer = plan_follow_up(
-                orchestrator,
-                objective,
-                round_digest(
-                    objective, events,
-                    round_index=round_index,
-                    merged_green=returncode == 0,
-                    merged_error=run_error,
-                    superseded=superseded,
-                ),
-                context=context, root=integration_path, cancel_token=cancel_token,
-            )
-            # The planning turn is the run's own spend: it was the run's idea,
-            # it is billed to the user, and a ceiling that cannot see it is not
-            # a ceiling on what the run costs.
-            planning_spend = planning_spend.add(answer.spend)
-            spend.credit(
-                cost=answer.spend.cost,
-                input_tokens=answer.spend.input_tokens,
-                output_tokens=answer.spend.output_tokens,
-                cost_source=answer.spend.cost_source,
-                cache_read=answer.spend.cache_read,
-                cache_write=answer.spend.cache_write,
-                turns=answer.spend.turns,
-            )
+            cached_answer = checkpoint.metadata.get("supervisor", {}).get(str(round_index)) if checkpoint else None
+            if cached_answer:
+                answer = FollowUp(**{**cached_answer,
+                    "plan": plan_from(cached_answer["plan"]) if cached_answer["plan"] else None,
+                    "spend": PlanningSpend(**cached_answer["spend"]),
+                    "supersedes": tuple(cached_answer["supersedes"])})
+            else:
+                answer = plan_follow_up(
+                    orchestrator,
+                    objective,
+                    round_digest(
+                        objective, events,
+                        round_index=round_index,
+                        merged_green=returncode == 0,
+                        merged_error=run_error,
+                        verification_output=verification_output,
+                        superseded=superseded,
+                    ),
+                    context=context, root=integration_path, cancel_token=cancel_token,
+                )
+                planning_spend = planning_spend.add(answer.spend)
+                spend.credit(
+                    cost=answer.spend.cost,
+                    input_tokens=answer.spend.input_tokens,
+                    output_tokens=answer.spend.output_tokens,
+                    cost_source=answer.spend.cost_source,
+                    cache_read=answer.spend.cache_read,
+                    cache_write=answer.spend.cache_write,
+                    turns=answer.spend.turns,
+                )
+                if checkpoint is not None:
+                    with checkpoint.mutex:
+                        checkpoint.metadata.setdefault("supervisor", {})[str(round_index)] = {
+                            "plan": plan_data(answer.plan) if answer.plan is not None else None,
+                            "notes": answer.notes, "error": answer.error, "done": answer.done,
+                            "supersedes": answer.supersedes, "spend": asdict(answer.spend)}
+                        checkpoint.update(spend=spend_data(), planning_spend=asdict(planning_spend))
             follow_up, notes, planning_error = answer.plan, answer.notes, answer.error
             if follow_up is None:
                 objective_complete = answer.done and passed
@@ -937,12 +1077,15 @@ def run_cascade(
             superseded |= (failed_ids | skipped_ids) & set(answer.supersedes)
             executed_tasks.extend(follow_up.tasks)
             round_plan = follow_up
+            round_index += 1
+            save_graph()
+            round_index -= 1
 
         if orchestrator is not None and not objective_complete:
             passed = False
             outcome = RunOutcome.PARTIAL if any(o.integrated for o in outcomes) else RunOutcome.FAILED
             run_error = run_error or stop_reason or "the objective is not yet complete"
-        return finish(
+        completed = finish(
             passed=passed, outcome=outcome, worktree=integration_path,
             diff_stat=snapshot.diff_stat, changed=tuple(snapshot.changed_files),
             started=started_at, outcomes=tuple(outcomes),
@@ -953,7 +1096,11 @@ def run_cascade(
             error=run_error, integration_patch=merged_patch(),
             rounds=round_index, stop_reason="" if passed else stop_reason,
         )
-    except RunCancelled as exc:
+        if checkpoint is not None:
+            checkpoint.finish(passed)
+        return completed
+    except (RunCancelled, KeyboardInterrupt) as exc:
+        stopped_early = True
         close_out("cancelled")
         return finish(
             passed=False, outcome=RunOutcome.CANCELLED, worktree=integration_path,
@@ -967,6 +1114,7 @@ def run_cascade(
         # entirely: no RunFinished, no result, and no mention of the integration
         # worktree that cleanup deliberately preserved with real merged work in
         # it. Losing the run is bad; losing the path to its output is worse.
+        stopped_early = True
         close_out(f"the run stopped: {exc}")
         return finish(
             passed=False, outcome=RunOutcome.FAILED, worktree=integration_path,
@@ -984,10 +1132,13 @@ def run_cascade(
                 keep_paths=tuple(
                     outcome.worktree_path for outcome in outcomes
                     if not outcome.integrated and outcome.worktree_path
-                ),
+                ) + ((integration_path,) if integration_path else ()) + (tuple(p.path for p in manager._prepared.values())
+                     if stopped_early and checkpoint is not None else ()),
             )
         except Exception:
             pass
+        if checkpoint is not None:
+            checkpoint.release()
 
 
 def _unlanded_summary(unlanded: list, stranded: int) -> str:

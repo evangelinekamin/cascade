@@ -40,6 +40,8 @@ class WorkerResult:
     worktree_path: str
     error: str = ""
     guardrail_fired: bool = False
+    blocked: bool = False
+    patch: str = ""
 
 
 RunAgent = Callable[[str, str], str]
@@ -114,6 +116,7 @@ class VerifiedWorker:
         max_iterations: int = 3,
         describe_changes: Optional[DescribeChanges] = None,
         context: str = "",
+        keep_searching: bool = False,
     ) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations must be >= 1")
@@ -123,6 +126,7 @@ class VerifiedWorker:
         self._max_iterations = max_iterations
         self._describe_changes = describe_changes
         self._context = context
+        self._keep_searching = keep_searching
 
     def run(
         self,
@@ -150,7 +154,7 @@ class VerifiedWorker:
             attempts.append(attempt)
             if on_attempt is not None:
                 on_attempt(attempt)
-            if returncode == 0:
+            if returncode == 0 and not self._keep_searching:
                 break
 
         return WorkerResult(
@@ -166,7 +170,14 @@ class VerifiedWorker:
             prompt = _INITIAL_PROMPT.format(task=task)
         else:
             failure = _compact_test_output(attempts[-1].test_output)
-            prompt = _RETRY_PROMPT.format(task=task, failure=failure)
+            if self._keep_searching:
+                prompt = (
+                    f"Brief:\n{task}\n\nPrevious attempt:\n{failure}\n\n"
+                    "Look for another strict improvement while preserving correctness. "
+                    "End with the report your instructions describe.\n"
+                )
+            else:
+                prompt = _RETRY_PROMPT.format(task=task, failure=failure)
             changes = self._changes_note(path)
             if changes:
                 prompt = _CHANGES_PREFIX.format(changes=changes) + prompt

@@ -104,7 +104,7 @@ def tui(tmp_path, make_tui):
 
 
 @pytest.mark.asyncio
-async def test_the_mode_strip_shows_the_live_plan_binding(tui):
+async def test_the_mode_strip_names_all_workflows(tui):
     async with tui.run_test(size=(140, 50)) as pilot:
         await pilot.pause()
         await pilot.press("shift+tab")
@@ -113,8 +113,7 @@ async def test_the_mode_strip_shows_the_live_plan_binding(tui):
         assert strip.has_class("open")
 
         plain = strip.render().plain
-        # A 16-cell column shows "moonshotai/kim..." -- the head is the identity.
-        assert "moonshotai/" in plain
+        assert all(name in plain for name in ("general", "cascade", "goal"))
         assert FROZEN_PLAN_MODEL not in plain
 
 
@@ -147,9 +146,9 @@ async def test_the_header_table_lists_plan_under_the_live_provider(tui):
 # -- the fallback, with no app at all ----------------------------------------
 
 
-def test_the_strip_renders_the_static_table_without_an_app():
+def test_the_strip_renders_workflows_without_an_app():
     plain = ModeSwitcher("build").render().plain
-    assert FROZEN_PLAN_MODEL in plain
+    assert "goal" in plain
 
 
 def test_the_table_renders_the_static_bindings_without_an_app():

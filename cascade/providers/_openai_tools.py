@@ -513,16 +513,16 @@ def _with_dropped_note(tool_message: dict, summary: str) -> dict:
 # Transient upstream conditions worth waiting out. A 400 is never retried: a
 # context-overflow or a malformed payload returns the same way every time.
 #
-# 429/502/503 are deliberately ABSENT. OpenRouter already answers those by
-# switching to the fallback model (openrouter.py `_RETRYABLE_FALLBACK_STATUS_CODES`),
-# which is a strictly better remedy than sleeping -- and two mechanisms racing
-# for the same status is worse than either alone. This set is what fallback
-# does not cover, plus every transport-level failure below.
+# Retry the current request before a provider considers fallback. This loop is
+# also used by direct OpenAI and compatible hosts, which have no OpenRouter
+# fallback. Retrying here preserves completed tool rounds and their evidence.
 # 520/522/524 are Cloudflare's own: the edge could not get an answer out of the
 # origin in time. 524 in particular is 504 by another number, and it is what a
 # long single generation earns when nothing streams -- the gateway gives up
 # while the model is still writing. Same class, same remedy.
-_RETRY_STATUSES = frozenset({408, 409, 425, 500, 504, 520, 522, 524})
+from ._interruptible_http import InterruptibleHTTP
+
+_RETRY_STATUSES = frozenset({408, 409, 425, 429, 500, 502, 503, 504, 520, 522, 524})
 _RETRY_ATTEMPTS = 3
 _RETRY_BASE_DELAY = 1.0
 _RETRY_MAX_DELAY = 30.0
@@ -575,9 +575,11 @@ def _post_with_retry(
         if check_cancelled is not None:
             check_cancelled()
         try:
-            response = client.post(url, json=payload, headers=headers)
-            response.raise_for_status()
-            return response.json()
+            with InterruptibleHTTP(check_cancelled) as io:
+                options = {"extensions": {"trace": io.trace}} if isinstance(client, httpx.Client) else {}
+                response = io.call(client.post, url, json=payload, headers=headers, **options)
+                response.raise_for_status()
+                return response.json()
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             if status not in retry_statuses or attempt == _RETRY_ATTEMPTS - 1:
@@ -657,62 +659,69 @@ def _stream_round(
             acc = _ToolCallAccumulator()
             generation_id = None
             chunk_id = None
-            with client.stream(
-                "POST", url, json=stream_payload, headers=headers,
-            ) as response:
-                # On an error status the body carries the provider's real reason;
-                # read it before raising so it is not lost with the unread stream.
-                if getattr(response, "status_code", 200) >= 400:
-                    try:
-                        response.read()
-                    except Exception:
-                        pass
-                    response.raise_for_status()
-                generation_id = (getattr(response, "headers", None) or {}).get(
-                    "X-Generation-Id"
-                )
-                for line in response.iter_lines():
-                    if check_cancelled is not None:
-                        check_cancelled()
-                    # Lenient parse: tolerate a missing space and skip comment /
-                    # keep-alive lines (e.g. ": OPENROUTER PROCESSING").
-                    if not line.startswith("data:"):
-                        continue
-                    started = True
-                    body = line[len("data:"):].lstrip()
-                    if body == "[DONE]":
-                        break
-                    try:
-                        data = json.loads(body)
-                    except json.JSONDecodeError:
-                        continue
-                    error = data.get("error")
-                    if error:
-                        # A mid-stream failure under HTTP 200: raise so it is
-                        # never recorded as a merely-short success. Not retried
-                        # -- output may already have been billed and shown.
-                        raise RuntimeError(_api_error_text(error))
-                    if chunk_id is None and data.get("id"):
-                        chunk_id = data["id"]
-                    learned = acc.add_chunk(data)
-                    # Announce each tool the moment its name is known, before its
-                    # arguments finish streaming, so a long write does not look
-                    # idle. None-safe: headless lanes pass None and nothing fires.
-                    if on_tool_pending is not None:
-                        for name in learned:
-                            on_tool_pending(name)
-                    if on_delta is not None:
-                        for choice in data.get("choices") or []:
-                            fragment = (choice.get("delta") or {}).get("content")
-                            if fragment:
-                                on_delta(fragment)
-                    # A response that has opened far more calls than can ever
-                    # run has run away. Stop reading: leaving the block closes
-                    # the stream, so the upstream can stop generating (and
-                    # billing) the rest. The loop then trims what was sealed.
-                    if acc.call_count > _RUNAWAY_STREAM_CALLS:
-                        acc.abandon(_RUNAWAY_STREAM_CALLS)
-                        break
+            with InterruptibleHTTP(check_cancelled) as io:
+                options = {"extensions": {"trace": io.trace}} if isinstance(client, httpx.Client) else {}
+                stream_context = client.stream("POST", url, json=stream_payload, headers=headers, **options)
+                response = io.call(stream_context.__enter__)
+                try:
+                    # On an error status the body carries the provider's real reason;
+                    # read it before raising so it is not lost with the unread stream.
+                    if getattr(response, "status_code", 200) >= 400:
+                        try:
+                            io.call(response.read)
+                        except Exception:
+                            pass
+                        response.raise_for_status()
+                    generation_id = (getattr(response, "headers", None) or {}).get(
+                        "X-Generation-Id"
+                    )
+                    for line in io.lines(response):
+                        if check_cancelled is not None:
+                            check_cancelled()
+                        # Lenient parse: tolerate a missing space and skip comment /
+                        # keep-alive lines (e.g. ": OPENROUTER PROCESSING").
+                        if not line.startswith("data:"):
+                            continue
+                        started = True
+                        body = line[len("data:"):].lstrip()
+                        if body == "[DONE]":
+                            break
+                        try:
+                            data = json.loads(body)
+                        except json.JSONDecodeError:
+                            continue
+                        error = data.get("error")
+                        if error:
+                            # A mid-stream failure under HTTP 200: raise so it is
+                            # never recorded as a merely-short success. Not retried
+                            # -- output may already have been billed and shown.
+                            raise RuntimeError(_api_error_text(error))
+                        if chunk_id is None and data.get("id"):
+                            chunk_id = data["id"]
+                        learned = acc.add_chunk(data)
+                        # Announce each tool the moment its name is known, before its
+                        # arguments finish streaming, so a long write does not look
+                        # idle. None-safe: headless lanes pass None and nothing fires.
+                        if on_tool_pending is not None:
+                            for name in learned:
+                                on_tool_pending(name)
+                        if on_delta is not None:
+                            for choice in data.get("choices") or []:
+                                fragment = (choice.get("delta") or {}).get("content")
+                                if fragment:
+                                    on_delta(fragment)
+                        # A response that has opened far more calls than can ever
+                        # run has run away. Stop reading: leaving the block closes
+                        # the stream, so the upstream can stop generating (and
+                        # billing) the rest. The loop then trims what was sealed.
+                        if acc.call_count > _RUNAWAY_STREAM_CALLS:
+                            acc.abandon(_RUNAWAY_STREAM_CALLS)
+                            break
+                except BaseException:
+                    io.abort()
+                    raise
+                finally:
+                    stream_context.__exit__(None, None, None)
             message = acc.finalize()
             return {
                 "choices": [
@@ -1237,6 +1246,7 @@ def openai_ask_with_tools(
             round_usage = parsed
 
     def _finalize_usage() -> None:
+        _save_conversation()
         if on_usage is not None and (total_usage.total or total_usage.cost):
             on_usage(total_usage)
         if on_round_usage is not None and round_usage is not None:
@@ -1245,8 +1255,25 @@ def openai_ask_with_tools(
             on_rounds(rounds_used)
 
     def _checkpoint() -> None:
+        _save_conversation()
         if check_cancelled is not None:
-            check_cancelled()
+            try:
+                check_cancelled()
+            except RunCancelled:
+                _finalize_usage()
+                raise
+
+    def _save_conversation() -> None:
+        if on_conversation is None:
+            return
+        saved = list(api_messages[turn_start:])
+        answered = {m.get("tool_call_id") for m in saved if m.get("role") == "tool"}
+        for message in list(saved):
+            for call in message.get("tool_calls", ()):
+                if call.get("id") and call["id"] not in answered:
+                    saved.append({"role": "tool", "tool_call_id": call["id"],
+                                  "content": "Interrupted: execution not confirmed. Inspect the workspace before repeating."})
+        on_conversation(saved)
 
     def _emit_text(text: str, round_num: int) -> bool:
         """Publish interstitial narration on the turn's ordered event stream.
@@ -1435,12 +1462,16 @@ def openai_ask_with_tools(
                 )
             _capture_usage(data)
         except httpx.HTTPStatusError as exc:
+            _finalize_usage()
             raise RuntimeError(_http_error_text(exc)) from exc
         except httpx.RequestError as exc:
+            _finalize_usage()
             raise RuntimeError(str(exc)) from exc
         except RunCancelled:
+            _finalize_usage()
             raise
         except Exception as exc:
+            _finalize_usage()
             raise RuntimeError(str(exc)) from exc
 
         # Flush the coalesced prose tail held back during the round so the last
@@ -1559,6 +1590,18 @@ def openai_ask_with_tools(
             return (carry + note).strip(), tool_log
 
         if not tool_calls:
+            # Reasoning can exhaust the output allowance before producing any
+            # visible text or tool call. A narration nudge with the same cap
+            # cannot recover that missing output; report the actual limit.
+            if finish_reason == "length":
+                api_messages.append(message)
+                _finalize_usage()
+                note = (
+                    "[stopped: the response hit its output token limit before "
+                    "producing a complete answer or tool call. Increase "
+                    "max_tokens or hand off to another model.]"
+                )
+                return ((content.rstrip() + "\n\n" + note) if content.strip() else note), tool_log
             # Narration bounce: a registry-flagged model that ends a turn
             # describing an edit (or just stops) instead of calling a tool is
             # pushed to actually act, rather than the run silently ending with
@@ -1832,7 +1875,6 @@ def openai_ask_with_tools(
                             for key, cid in seen_reads.items()
                             if key[1] != edited
                         }
-            _checkpoint()
             tool_log.append({
                 "tool": tool_name,
                 "input": tool_args,
@@ -1854,6 +1896,7 @@ def openai_ask_with_tools(
                 "tool_call_id": tc["id"],
                 "content": result,
             })
+            _checkpoint()
 
         # The last result just appended belongs to the last kept call.
         if dropped:
@@ -1883,19 +1926,19 @@ def openai_ask_with_tools(
         if batch:
             _emit_delta(batch, max_rounds)
 
-    summary = _wrap_up(
-        client, url, headers, model, api_messages, temperature, max_tokens,
-        provider_preferences, session_id, max_rounds, check_cancelled,
-        on_delta=(_wrap_delta if on_tool_event is not None else None),
-        capture_usage=_capture_usage,
-        stream=stream,
-    )
+    try:
+        summary = _wrap_up(
+            client, url, headers, model, api_messages, temperature, max_tokens,
+            provider_preferences, session_id, max_rounds, check_cancelled,
+            on_delta=(_wrap_delta if on_tool_event is not None else None),
+            capture_usage=_capture_usage,
+            stream=stream, extra_payload=extra_payload,
+        )
+    finally:
+        _finalize_usage()
     tail = coalescer.flush()
     if tail:
         _emit_delta(tail, max_rounds)
-    # After wrap-up, so its usage (captured above) reaches on_usage -- this path
-    # historically finalized before the wrap-up round and lost those tokens.
-    _finalize_usage()
     # `carry`, not `content`: the last round's narration is already published to
     # the event stream when there is a listener, and re-returning it there would
     # render the same paragraph twice.
@@ -1913,7 +1956,7 @@ _WRAP_UP_PROMPT = (
 def _wrap_up(
     client, url, headers, model, api_messages, temperature, max_tokens,
     provider_preferences, session_id, max_rounds, check_cancelled,
-    on_delta=None, capture_usage=None, stream=True,
+    on_delta=None, capture_usage=None, stream=True, extra_payload=None,
 ) -> str:
     """One tools-withheld request so an exhausted turn still ends in an answer.
 
@@ -1950,6 +1993,12 @@ def _wrap_up(
         payload["provider"] = provider_preferences
     if session_id:
         payload["session_id"] = session_id
+    settings = settings_for(model)
+    if settings.reasoning is not None:
+        payload["reasoning"] = settings.reasoning
+    if extra_payload:
+        payload.update(extra_payload)
+    payload.pop("tools", None)
     payload = apply_cache_breakpoints(payload)
     try:
         if stream:

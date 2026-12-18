@@ -1,0 +1,35 @@
+diff --git a/etchant/kicad/drc_report.py b/etchant/kicad/drc_report.py
+index 9826737..9b11855 100644
+--- a/etchant/kicad/drc_report.py
++++ b/etchant/kicad/drc_report.py
+@@ -17,7 +17,10 @@ from pathlib import Path
+ logger = logging.getLogger(__name__)
+ 
+ _VIOLATION_LINE = re.compile(r"^\[(?P<category>[a-z_]+)\]:")
+-_COUNT_LINE = re.compile(r"Found (?P<n>\d+) (?P<kind>DRC violations|unconnected pads|Footprint errors)")
++_COUNT_LINE = re.compile(
++    r"Found[ \t]+(?P<n>\d{1,3}(?:,\d{3})*|\d+)[ \t]+"
++    r"(?P<kind>DRC[ \t]+violations?|unconnected[ \t]+pads?|Footprint[ \t]+errors?)"
++)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -88,13 +91,13 @@ def parse_drc_text(text: str) -> DRCReport:
+ 
+         cm = _COUNT_LINE.search(line)
+         if cm:
+-            n = int(cm.group("n"))
+-            kind = cm.group("kind")
+-            if kind == "DRC violations":
++            n = int(cm.group("n").replace(",", ""))
++            kind = cm.group("kind").lower()
++            if kind.startswith("drc "):
+                 total = n
+-            elif kind == "unconnected pads":
++            elif kind.startswith("unconnected "):
+                 unconnected = n
+-            elif kind == "Footprint errors":
++            elif kind.startswith("footprint "):
+                 footprint_errs = n
+ 
+     return DRCReport(

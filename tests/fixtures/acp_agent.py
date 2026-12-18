@@ -115,6 +115,10 @@ for line in sys.stdin:
         result = {'sessionId': session, 'models': {'currentModelId': 'flash-test',
                   'availableModels': [{'modelId': 'flash-test', 'name': 'Flash'}]},
                   'modes': {'currentModeId': 'default', 'availableModes': [{'id': 'default', 'name': 'Default'}]}}
+        if mode == 'missing-models':
+            del result['models']
+        elif mode == 'empty-models':
+            result['models'] = {'availableModels': []}
     elif method == 'session/prompt':
         if mode == 'die':
             sys.exit(0)

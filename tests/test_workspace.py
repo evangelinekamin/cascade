@@ -92,7 +92,7 @@ def test_workspace_tools_build_exposes_the_edit_tool_set():
         tools = WorkspaceTools(root).build()
         assert set(tools) == {
             "read_file", "write_file", "append_file", "replace_in_file",
-            "list_files", "run_command",
+            "list_files", "run_command", "read_command_output",
         }
 
 
@@ -111,7 +111,7 @@ def test_workspace_read_tools_are_concurrency_safe():
 def test_read_only_workspace_tools_exclude_mutation_and_shell():
     with tempfile.TemporaryDirectory() as root:
         tools = WorkspaceTools(root).build_read_only()
-        assert set(tools) == {"read_file", "list_files", "search_files"}
+        assert set(tools) == {"read_file", "list_files", "search_files", "read_command_output"}
         assert all(tool.concurrency_safe for tool in tools.values())
 
 
@@ -163,7 +163,8 @@ def test_run_command_truncates_long_output_keeping_tail():
         )
         assert "[...truncated...]" in out
         assert "END_MARKER" in out  # the tail (where errors/summaries live) survives
-        assert len(out) <= 4100     # capped near 4000 chars, head dropped
+        assert len(out) <= 4300     # bounded excerpt plus recovery pointer
+        assert "read_command_output" in out
 
 
 def test_run_command_timeout_returns_message_not_raise():
@@ -187,7 +188,7 @@ def test_run_agent_api_provider_uses_workspace_tools():
     tools_arg = _args[1] if len(_args) > 1 else kwargs.get("tools")
     assert set(tools_arg) == {
         "read_file", "write_file", "append_file", "replace_in_file",
-        "list_files", "run_command",
+        "list_files", "run_command", "read_command_output",
     }
 
 

@@ -108,6 +108,48 @@ class FakeOrchestrator:
         return self.responses.pop(0)
 
 
+def test_supervisor_receives_recoverable_merged_failure(repo, harness, monkeypatch, tmp_path):
+    import re
+    from cascade.swarm.workspace import WorkspaceTools
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    output = "FIRST_FAILURE: integration contract\n" + "details\n" * 1000 + "LAST_FAILURE"
+    def verify(cmd, path, *args):
+        return (output, 1) if (Path(path) / "1.txt").exists() else ("baseline passed", 0)
+
+    monkeypatch.setattr("cascade.swarm.cascade_run._run_tests_in", verify)
+    orchestrator = FakeOrchestrator()
+    result = _run(Plan(tasks=(_task("1"),)), orchestrator=orchestrator)
+    request = orchestrator.requests[0]
+    assert "FIRST_FAILURE" in request and "LAST_FAILURE" in request
+    artifact_id = re.search(r'artifact_id="([a-f0-9]+)"', request)[1]
+    tools = WorkspaceTools(result.worktree_path).build_read_only()
+    assert "read_command_output" in tools
+    page = WorkspaceTools(result.worktree_path).read_command_output(artifact_id)
+    assert "FIRST_FAILURE" in page
+    assert not result.objective_complete
+    log_dir = Path(result.run_log_path).parent
+    assert (log_dir / "attempts" / "merged-1.txt").read_text() == output
+
+
+def test_failed_candidate_is_saved_without_integrating(repo, harness, monkeypatch):
+    from cascade.swarm.run_log_tool import _digest
+
+    def failed_worker(provider, path, task, command, **kwargs):
+        (Path(path) / "unfinished.txt").write_text("recoverable work\n")
+        return WorkerResult(task=task, passed=False, iterations=1, attempts=(),
+                            worktree_path=path, error="transport interrupted"), ["worker"], ["openrouter"]
+
+    monkeypatch.setattr("cascade.swarm.cascade_run.run_verified_task", failed_worker)
+    result = _run(Plan(tasks=(_task("1"),)))
+    assert not result.passed
+    assert not (Path(result.worktree_path) / "unfinished.txt").exists()
+    log_dir = Path(result.run_log_path).parent
+    patches = list((log_dir / "patches").glob("*.diff"))
+    assert len(patches) == 1 and "recoverable work" in patches[0].read_text()
+    assert "Unverified candidates retained" in _digest(log_dir.name)
+
+
 def _follow_up(*task_ids):
     return json.dumps({
         "tasks": [

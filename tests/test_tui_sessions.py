@@ -46,7 +46,7 @@ def test_tui_prefers_first_configured_provider_when_default_missing(tmp_path, mo
     app = CascadeTUI(cli_app=cli_app)
     try:
         assert app.state.active_provider == "claude"
-        assert app.state.mode == "plan"
+        assert app.state.mode == "general"
     finally:
         app.db.close()
 
@@ -181,7 +181,7 @@ def test_resume_resets_state_preserves_roles_and_emits_hook(tmp_path):
 
     assert app.state.session_id == session["id"]
     assert app.state.active_provider == "claude"
-    assert app.state.mode == "plan"
+    assert app.state.mode == "general"
     assert [msg.role for msg in app.state.messages] == ["you", "claude", "gemini"]
     assert [msg.content for msg in app.state.messages] == [
         "Hello",
@@ -194,7 +194,7 @@ def test_resume_resets_state_preserves_roles_and_emits_hook(tmp_path):
     chat.remove_children.assert_called_once()
     status.update_tokens.assert_called_once_with(app.state.provider_tokens)
     assert input_frame.active_provider == "claude"
-    assert input_frame.mode == "plan"
+    assert input_frame.mode == "general"
     assert header.display is False
     assert posted[-1].startswith("Resumed session: Saved Session (3 messages)")
     # The provider/model list is re-printed on resume.
@@ -226,6 +226,20 @@ def test_resume_restores_last_used_model(tmp_path):
 
     # The provider's model was restored to the session's stored model.
     assert prov.config.model == "claude-opus-4-8"
+
+
+def test_switching_lanes_persists_the_matching_model_for_resume(tui_app):
+    from types import SimpleNamespace
+
+    session = tui_app.ensure_session()
+    tui_app.cli_app = SimpleNamespace(providers={
+        "custom": SimpleNamespace(config=SimpleNamespace(model="new-release")),
+    })
+    tui_app.state.set_provider("custom", "goal")
+    tui_app.record_message("user", "Try the new model")
+    tui_app.record_message("claude", "orchestrator reply")
+    saved = tui_app.db.get_session(session["id"])
+    assert (saved["provider"], saved["model"]) == ("custom", "new-release")
 
 
 def test_update_session_model_persists(tmp_path):
@@ -453,7 +467,7 @@ def test_mode_command_rejects_mode_for_missing_provider():
         "Mode 'build' is unavailable because provider 'openrouter' is not configured. "
         "Available modes: plan"
     )
-    assert app.state.mode == "build"
+    assert app.state.mode == "general"
 
 
 def test_mode_command_uses_configured_mode_provider_and_model(tmp_path):
@@ -618,16 +632,9 @@ def test_cycle_mode_skips_unconfigured_providers():
     finally:
         active_app.reset(token)
 
-    # With claude + openrouter configured the cycle is plan -> build; the
-    # second press stages build, the commit applies it.
-    assert screen._active_provider == "openrouter"
-    assert screen._mode == "build"
-    assert app.state.active_provider == "openrouter"
-    assert app.state.mode == "build"
-    app.get_branching_session.return_value.create_branch.assert_called_once_with(
-        label="claude->openrouter",
-        provider="openrouter",
-    )
+    assert screen._active_provider == "claude"
+    assert screen._mode == app.state.mode == "cascade"
+    app.get_branching_session.return_value.create_branch.assert_not_called()
 
 
 def test_provider_ghost_table_stringifies_non_string_models():

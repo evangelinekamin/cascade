@@ -6,6 +6,7 @@ import re
 import time
 from dataclasses import replace
 from typing import Optional, Iterator, TYPE_CHECKING
+from ._interruptible_http import interruptible_stream
 import httpx
 from ._anthropic_cache import apply_cache_breakpoints
 from ._image_parts import content_for_openai
@@ -203,6 +204,18 @@ class OpenRouterProvider(BaseProvider):
         """Reported request cost when OpenRouter includes it in usage."""
         return self._last_usage.cost if self._last_usage else None
 
+    def model_choices(self) -> list[tuple[str, str]]:
+        from ._model_catalog import fetch_model_rows, model_pairs
+
+        rows = fetch_model_rows(
+            self.client, f"{self.base_url.rstrip('/')}/models", self._headers(),
+        ).get("data")
+        if isinstance(rows, list):
+            rows = sorted(rows, key=lambda row: row.get("created", 0)
+                          if isinstance(row, dict) and isinstance(row.get("created"), (int, float))
+                          else 0, reverse=True)
+        return model_pairs(rows)
+
     def _headers(self) -> dict:
         return {
             "Authorization": f"Bearer {self.config.api_key}",
@@ -292,7 +305,7 @@ class OpenRouterProvider(BaseProvider):
         # one a claude-* model on this lane pays full input price every turn.
         payload = apply_cache_breakpoints(payload)
 
-        with self.client.stream(
+        with interruptible_stream(self.client, self.raise_if_cancelled,
             "POST", url, json=payload, headers=self._headers()
         ) as response, self.cancellation_callback(
             getattr(response, "close", lambda: None)
@@ -498,6 +511,7 @@ class OpenRouterProvider(BaseProvider):
                 ),
                 provider_preferences=self._prefs_for(self.config.model),
                 session_id=session_id,
+                extra_payload=({"reasoning": self.config.reasoning} if self.config.reasoning is not None else None),
                 check_cancelled=self.raise_if_cancelled,
                 stream=self.config.stream_tool_loop,
             )
@@ -509,6 +523,20 @@ class OpenRouterProvider(BaseProvider):
                 and isinstance(cause, httpx.HTTPStatusError)
                 and self._should_try_fallback(cause)
             ):
+                # The previous requests may already have changed the workspace.
+                # Cross-model recovery gets readable evidence, never another
+                # model's encrypted reasoning or an empty restart.
+                resume_messages = list(messages)
+                wire = self.last_wire_turn
+                if wire:
+                    evidence = [{key: message[key] for key in
+                                 ("role", "content", "tool_calls", "tool_call_id") if key in message}
+                                for message in wire.get("messages", [])]
+                    resume_messages.extend([
+                        {"role": "assistant", "content": "Previous attempt's tool evidence:\n"
+                         + json.dumps(evidence, ensure_ascii=False)[-32000:]},
+                        {"role": "user", "content": "Continue from the existing workspace and evidence. Inspect before repeating completed actions."},
+                    ])
                 return openai_ask_with_tools(
                     client=self.client,
                     url=f"{self.base_url}/chat/completions",
@@ -516,7 +544,7 @@ class OpenRouterProvider(BaseProvider):
                     model=fallback_model,
                     temperature=self._temperature_to_send(),
                     max_tokens=self.config.max_tokens,
-                    messages=messages,
+                    messages=resume_messages,
                     tools=tools,
                     system=system,
                     max_rounds=max_rounds,
@@ -533,7 +561,8 @@ class OpenRouterProvider(BaseProvider):
                     ),
                     provider_preferences=self._prefs_for(fallback_model),
                     session_id=session_id,
-                    check_cancelled=self.raise_if_cancelled,
+                    extra_payload=({"reasoning": self.config.reasoning} if self.config.reasoning is not None else None),
+                check_cancelled=self.raise_if_cancelled,
                     stream=self.config.stream_tool_loop,
                 )
             raise

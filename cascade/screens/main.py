@@ -46,7 +46,7 @@ from ..widgets.status_bar import StatusBar
 from ..widgets.stream_message import StreamMessage
 from ..widgets.helper_view import HelperActivity, activity_label
 from ..widgets.tool_call import append_tool_activity
-from ..theme import PALETTE, MODE_CYCLE, MODES, get_default_mode
+from ..theme import PALETTE, WORK_MODES, MODES, normalize_work_mode
 from ..commands import CommandHandler
 from ..hooks import HookContext, HookEvent
 from ..keybindings import ChordManager, ChordState
@@ -268,7 +268,7 @@ class MainScreen(Screen):
     def __init__(
         self,
         active_provider: str = "kimi",
-        mode: str = "build",
+        mode: str = "general",
         providers: dict | None = None,
         **kwargs,
     ) -> None:
@@ -276,9 +276,8 @@ class MainScreen(Screen):
         self._providers = providers or {}
         if self._providers and active_provider not in self._providers:
             active_provider = next(iter(self._providers))
-            mode = get_default_mode(active_provider)
         self._active_provider = active_provider
-        self._mode = mode
+        self._mode = normalize_work_mode(mode)
         self._memory_policy = "summary"
         self._compaction_summary_enabled = True
         self._summary_failures = 0
@@ -745,16 +744,14 @@ class MainScreen(Screen):
         self._stream_msg = None
         self._turn_started_at = time.monotonic()
 
-        provider_name = self._active_provider
+        provider_name, model = self._mode_preview(self._mode)
+        self._last_route_decision = None
         session = self.app.ensure_session()
-        provider = getattr(self.app, "cli_app", None)
-        provider_obj = provider.providers.get(provider_name) if provider is not None else None
-        model = getattr(getattr(provider_obj, "config", None), "model", "")
         run = RunContext(
             objective=prompt,
-            workflow="routing",
+            workflow=self._mode if self._mode in WORK_MODES else "routing",
             provider=provider_name,
-            model=str(model or ""),
+            model=model,
             session_id=session["id"],
             ledger=getattr(self.app, "run_ledger", None),
         )
@@ -893,7 +890,8 @@ class MainScreen(Screen):
             _call(self._on_stream_error, error, terminal=True)
             return
 
-        run.start(workflow="routing", provider=provider_name, model=prov.config.model)
+        run.start(workflow=self._mode if self._mode in WORK_MODES else "routing",
+                  provider=provider_name, model=run.model or prov.config.model)
 
         # Build system prompt (no longer includes conversation history)
         final_system = self._build_system_prompt(cli_app, prompt, provider_name)
@@ -1054,29 +1052,27 @@ class MainScreen(Screen):
                 return
             messages = [dict(message) for message in transformed]
 
-        # Normal prompts in configured modes can be routed to a
-        # capability-constrained workflow. This is intentionally after request
-        # hooks/compaction, but before ordinary chat dispatch. Slash commands are
-        # retained as explicit overrides and debugging controls.
-        # Cascade mode short-circuits routing entirely. The user decided this
-        # prompt is a run when they typed /cascade, so paying a router call to
-        # re-derive that would be slower and less honest than believing them.
-        # `is True` rather than truthiness: the flag is a bool by contract, and
-        # a stand-in state object's auto-created attribute would otherwise route
-        # every prompt in the test suite into a full cascade run.
-        if getattr(self.app.state, "cascade_mode", False) is True:
+        if self._mode in ("cascade", "goal"):
             from ..conversation import build_lane_context
 
-            self._cascade_worker(
-                cli_app, prompt, provider_name,
-                run if managed_run else None,
-                context=build_lane_context(
-                    list(self.app.state.messages)[:-1], provider_name,
-                    policy=self._memory_policy,
-                    episodes=list(self.app.state.episodes),
-                    compaction_summary=self.app.state.compaction_summary,
-                ),
+            context = build_lane_context(
+                list(self.app.state.messages)[:-1], provider_name,
+                policy=self._memory_policy, episodes=list(self.app.state.episodes),
+                compaction_summary=self.app.state.compaction_summary,
             )
+            if self._mode == "goal":
+                from ..swarm.auto import RouteDecision, WorkflowKind
+
+                decision = RouteDecision(WorkflowKind.SOLVE, "goal mode", 1.0, worker_tier="selected")
+                self._auto_orchestration_worker(
+                    cli_app, prompt, provider_name, decision,
+                    run if managed_run else None, context=context,
+                )
+            else:
+                self._cascade_worker(
+                    cli_app, prompt, provider_name, run if managed_run else None,
+                    context=context,
+                )
             return
 
         from ..swarm.auto import (
@@ -1086,7 +1082,7 @@ class MainScreen(Screen):
             should_auto_orchestrate,
         )
 
-        if should_auto_orchestrate(cli_app, self._mode):
+        if self._mode not in WORK_MODES and should_auto_orchestrate(cli_app, self._mode):
             _call(self._on_stream_activity, "selecting workflow...")
             run.checkpoint()
             if managed_run:
@@ -1162,6 +1158,8 @@ class MainScreen(Screen):
 
         # Decide: tool-calling path or streaming path
         tool_registry = getattr(cli_app, "tool_registry", None)
+        if self._mode == "general" and tool_registry:
+            tool_registry = {k: v for k, v in tool_registry.items() if k not in {"assign", "delegate"}}
         use_tools = (
             tool_registry
             and len(tool_registry) > 0
@@ -1229,7 +1227,7 @@ class MainScreen(Screen):
             max_chars=history_char_budget(orchestrator, orchestrator_provider),
         )
         messages = history + [
-            {"role": "user", "content": prompt, "provider": "openrouter"}
+            {"role": "user", "content": prompt, "provider": orchestrator_provider}
         ]
 
         # The prose this turn renders, in order. Streamed narration arrives as
@@ -1833,16 +1831,17 @@ class MainScreen(Screen):
         """Execute and record a model-selected non-chat workflow."""
         from ..swarm.auto import execute_auto
 
+        workflow = "goal" if self._mode == "goal" else decision.workflow.value
         live_run = run or RunContext(
             objective=prompt,
-            workflow=decision.workflow.value,
+            workflow=workflow,
             provider=provider_name,
         )
-        live_run.start(workflow=decision.workflow.value)
+        live_run.start(workflow=workflow)
         self._emit_for_run(
             run,
             self._on_run_route,
-            decision.workflow.value,
+            workflow,
             live_run.id,
             getattr(live_run, "model", ""),
         )
@@ -2455,10 +2454,10 @@ class MainScreen(Screen):
             return existing
         try:
             chat = self.query_one(ChatHistory)
-            lane = self._active_provider
+            lane, model = self._effective_provider(self._active_provider)
             body = StreamMessage(
                 lane,
-                model=self._effective_provider(lane)[1],
+                model=model,
                 started_at=getattr(self, "_turn_started_at", None),
             )
             chat.mount(body)
@@ -3129,34 +3128,6 @@ class MainScreen(Screen):
     # Mode cycling
     # ------------------------------------------------------------------
 
-    def set_cascade_mode(self, on: bool) -> None:
-        """Reflect a /cascade toggle in the chrome above the composer."""
-        try:
-            self.query_one(InputFrame).set_cascade(on)
-        except Exception:
-            pass
-
-    def _available_modes(self) -> tuple[str, ...]:
-        # In cascade mode there is exactly one mode, so Shift+Tab still opens
-        # the strip and the strip visibly offers one thing -- the cycling code
-        # below needs no special case, it just gets a one-element sequence.
-        # Planning and testing happen inside the run now, not as modes you
-        # switch between by hand.
-        if getattr(self.app.state, "cascade_mode", False) is True:
-            from ..theme import CASCADE_MODE
-
-            return (CASCADE_MODE,)
-        cli_app = getattr(self.app, "cli_app", None)
-        if cli_app is not None and hasattr(cli_app, "config"):
-            candidates = cli_app.config.get_available_modes(self._providers.keys())
-            if isinstance(candidates, tuple):
-                available = tuple(mode for mode in candidates if mode in MODES)
-                if available:
-                    return available
-        from ..theme import get_available_modes
-
-        return get_available_modes(self._providers.keys()) or MODE_CYCLE
-
     def _lane_is_subscription(self, lane: str) -> bool:
         """True when *lane* proxies through a flat-rate CLI rather than an API.
 
@@ -3186,6 +3157,8 @@ class MainScreen(Screen):
         transcript margin must say so rather than naming a model that never
         saw the request.
         """
+        if self._mode == "cascade" and self._active_run is not None:
+            return self._active_run.provider, self._active_run.model
         prov = self._providers.get(provider)
         served_by = getattr(prov, "last_served_by", None)
         if served_by:
@@ -3204,23 +3177,25 @@ class MainScreen(Screen):
         return str(configured or MODES.get(self._mode, {}).get("model", ""))
 
     def _mode_preview(self, mode: str) -> tuple[str, str]:
+        if mode != "cascade":
+            return self._active_provider, self._current_model()
         cli_app = getattr(self.app, "cli_app", None)
         provider = MODES[mode]["provider"]
         model = MODES[mode]["model"]
         if cli_app is not None and hasattr(cli_app, "config"):
-            configured = cli_app.config.get_mode_provider(mode)
-            if isinstance(configured, str) and configured in self._providers:
+            configured = cli_app.config.get_mode_provider("plan")
+            if isinstance(configured, str) and configured:
                 provider = configured
-            resolved = cli_app.config.get_model_for(provider, mode, fast=False)
+            resolved = cli_app.config.get_model_for(provider, "plan", fast=False)
             if isinstance(resolved, str) and resolved:
                 model = resolved
         return provider, model
 
     def action_cycle_mode(self) -> None:
         """Open the strip first; further presses stage the next available mode."""
-        available = self._available_modes()
-        if not available:
+        if self._active_run is not None or self._input_hook_pending:
             return
+        available = WORK_MODES
         if self._pending_mode is None:
             self._pending_mode = self._mode if self._mode in available else available[0]
         elif len(available) > 1:
@@ -3263,75 +3238,25 @@ class MainScreen(Screen):
 
     def _restore_committed_mode_view(self) -> None:
         try:
-            self.query_one(InputFrame).active_provider = self._active_provider
+            provider, model = self._mode_preview(self._mode)
+            self.query_one(InputFrame).active_provider = provider
             self.query_one(StatusBar).set_mode(
-                self._mode, self._active_provider, self._current_model()
+                self._mode, provider, model
             )
         except Exception:
             pass
 
     def _apply_mode(self, next_mode: str) -> None:
         """Commit one staged binding and refresh its live indicators."""
-        previous_provider = self._active_provider
-        cli_app = getattr(self.app, "cli_app", None)
+        next_mode = normalize_work_mode(next_mode)
         self._mode = next_mode
-        if cli_app is not None and hasattr(cli_app, "config"):
-            configured_provider = cli_app.config.get_mode_provider(self._mode)
-            if isinstance(configured_provider, str) and configured_provider in self._providers:
-                self._active_provider = configured_provider
-            else:
-                self._active_provider = MODES[self._mode]["provider"]
-            prov = cli_app.providers.get(self._active_provider)
-            if prov is not None:
-                model = cli_app.config.get_model_for(self._active_provider, self._mode, fast=False)
-                if isinstance(model, str) and model:
-                    prov.config.model = model
-        else:
-            self._active_provider = MODES[self._mode]["provider"]
-
-        # Update state
-        self.app.state.fast_mode = False
-        self.app.state.set_provider(self._active_provider, self._mode)
-
-        # Update widgets
-        try:
-            inp = self.query_one(InputFrame)
-            inp.active_provider = self._active_provider
-            inp.mode = self._mode
-        except Exception:
-            pass
-
-        try:
-            self.query_one(StatusBar).set_mode(
-                self._mode,
-                self._active_provider,
-                self._current_model(),
-            )
-        except Exception:
-            pass
-
-        if previous_provider != self._active_provider:
-            # Fire PROVIDER_SWITCH hook
-            cli_app = getattr(self.app, "cli_app", None)
-            if cli_app is not None:
-                cli_app.hook_runner.emit(
-                    HookEvent.PROVIDER_SWITCH,
-                    HookContext(
-                        event=HookEvent.PROVIDER_SWITCH.value,
-                        provider=self._active_provider,
-                        mode=self._mode,
-                        metadata=(("previous_provider", previous_provider),),
-                    ),
-                )
-
-            # Auto-branch on provider switch
-            try:
-                bs = self.app.get_branching_session()
-                label = f"{previous_provider}->{self._active_provider}"
-                bs.create_branch(label=label, provider=self._active_provider)
-            except Exception:
-                pass  # branching failure is non-fatal
-
+        self.app.state.set_provider(self._active_provider, next_mode)
+        if next_mode != "cascade":
+            self.app.state.pending_plan_path = ""
+        inp = self.query_one(InputFrame)
+        inp.mode = next_mode
+        inp.set_cascade(next_mode == "cascade")
+        self._restore_committed_mode_view()
 
     # ------------------------------------------------------------------
     # Exit

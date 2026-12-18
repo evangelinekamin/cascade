@@ -244,8 +244,8 @@ class WorktreeManager:
         # contribution -- filter it out with the same predicate the sweep uses.
         changed_files = tuple(
             path
-            for path in self._parse_changed_files(status)
-            if not is_debris(path)
+            for path in self._git(["diff", "--name-only", "-z", baseline_ref], cwd=worktree_path).split("\0")
+            if path and not is_debris(path)
         )
         return WorktreeSnapshot(
             status=status.strip(),

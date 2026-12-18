@@ -18,25 +18,66 @@ This puts a `cascade` command on your PATH. Requires Python 3.10+.
 cascade
 ```
 
-`Shift+Tab` cycles modes (plan / build / test), each bound to a
-provider. Ordinary prompts are automatically classified in every mode:
+Shift+Tab opens the workflow selector. Press it again to cycle, type to commit,
+or press Escape to dismiss. You can also use `/mode general|cascade|goal`.
 
-- conversation stays on the selected chat model;
-- repository questions use a read-only reconnaissance worker;
-- focused edits run in an isolated worktree and must pass the configured tests;
-- dependent changes use a sequential verified pipeline; and
-- genuinely independent, disjoint changes may fan out and merge in parallel.
+- **General** starts a conversation with your selected model. Ask it to explore,
+  plan, or edit directly in your workspace.
+- **Cascade** brings the conversation to the orchestrator. It can split a plan
+  across workers and verify their combined changes.
+- **Goal** gives the selected model one objective in an isolated Git worktree.
+  Cascade runs the project's configured check, feeds failures back to the model,
+  and allows up to three attempts by default. Set `workflows.goal.max_attempts`
+  in your Cascade config for a longer run. For a specific target, set
+  `verify.test` in the project’s `.cascade.yml` to a command that fails until
+  the target is met. Review the worktree diff and land a passing patch with `/apply`.
 
-The control and recon lanes both run `openai/gpt-5.6-luna-pro` through
-OpenRouter, requiring support for every requested parameter. They are two
-settings rather than one because the workloads are opposite: the router makes a
-single non-streaming call with no tools, while recon drives a read-only tool loop
-over a growing transcript. Host order is not pinned — it is computed per request
-from live endpoint metadata, ranked on cache-read price, quantization, and
-throughput. Tiny, low-blast-radius solves may start on `stepfun/step-3.7-flash`,
-then escalate to the selected frontier provider if the verification gate fails.
-These defaults only activate when OpenRouter is configured; otherwise Cascade
-falls back to conservative local routing.
+For an optimization goal, add a benchmark in the project's `.cascade.yml`.
+For example, to reduce a parser's runtime while preserving its output:
+
+```yaml
+workflows:
+  verify:
+    test: python3 -m unittest discover
+  goal:
+    benchmark:
+      command: python3 benchmarks/parser_time.py
+      direction: minimize
+      protect: [benchmarks/inputs]
+```
+
+The benchmark should exit successfully and print one finite number. Use
+`maximize` for metrics such as throughput. For timings, have the script repeat
+the measurement and report a stable statistic such as the median. Goal checks
+and measures the starting code first. Each attempt starts from the current
+winner. Cascade runs the tests and benchmark in a fresh checkout of the proposed
+patch and keeps strict improvements. Equal scores keep the earlier version.
+Cascade protects a directly invoked project script (such as the one above).
+List helpers, inputs, and entry points invoked through wrappers or shell
+pipelines under `protect` to keep them fixed.
+
+The receipt lists the baseline, attempts, and winning score. Each new winner
+also writes `goal-results/best.json` beside the worker's worktree, with the
+score, attempt, baseline commit, and filename of the saved Git patch. The patch
+can be inspected after an interruption. If the latest run has a saved winner,
+`/status` shows its receipt path. On completion, `/apply` offers the
+winning patch. Leave out the benchmark for the usual retry-until-passing Goal.
+
+Open `/model` to browse by provider. Search for a name like `fable` to see
+which providers have matching entries, then press Enter to see their models.
+OpenRouter also groups its catalog by publisher. Esc goes back one level.
+Type `/model pick openrouter` to browse one provider, or `/model set openrouter vendor/model-id`
+to try a release by ID. A custom provider can list local choices under `models`
+and disable catalog lookup with `discover_models: false`. General and Goal share
+your selection. Cascade uses its configured roles. For example, `/mode-model plan <id>`
+changes its orchestrator on the provider bound to plan.
+
+Subscription connections read their own catalogs. Codex requests the signed-in
+account’s model list, Claude Code supplies its model menu, and Antigravity
+supplies the models its current session advertises. Opening the picker sends no
+chat prompt. The provider enforces plan access and quota when you use a model.
+
+The older plan, build, and test profiles remain available through `/mode`.
 
 ### Cascade mode
 
@@ -64,6 +105,69 @@ work. Passing tests alone does not establish that the whole objective is done:
 the supervisor must explicitly accept it. Recovery remains bounded by the run's
 round and spending limits. Merge conflicts retain the complete candidate for
 recovery; source changes are never dropped just to make integration succeed.
+
+Workers retain long command output outside the worktree, with a bounded
+beginning/end excerpt and a `read_command_output` reference for paging through
+the complete text. Output remains available to later attempts in the same
+worktree. The supervisor receives merged verification output through the same
+mechanism, and the run log keeps a full copy of each merged check. Temporary
+429/502/503 failures in the shared chat-completions loop retry the current
+request before falling back, preserving completed tool rounds during retries.
+
+Verification retries retain their worker conversation and unfinished edits.
+Same-model attempts replay supported native state; model changes receive bounded
+readable tool evidence without foreign encrypted reasoning. Claude subscription
+workers resume their native CLI session within the same workspace and model.
+Failed attempts still contribute reported usage to the run budget. Unverified
+candidate patches are retained in the run log for inspection and never merged
+merely because an upstream request stopped.
+
+Workers also save private, atomic checkpoints under
+`~/.cache/cascade/worker-sessions` (or `$XDG_CACHE_HOME/cascade/worker-sessions`).
+Each checkpoint identifies its retained worktree and original test contract.
+The run log records checkpoint paths. To recover one worker after a process exit:
+
+```sh
+cascade-cli resume-worker /path/to/checkpoint.json --provider openrouter --json
+```
+
+Recovery consumes the remaining saved attempt allowance, checks that Git HEAD
+still matches, restores the original tests, and refuses concurrent resumes.
+Its candidate stays in the worktree for review; this command does not apply
+changes or restart the surrounding task graph. The receipt reports usage for
+the recovery invocation; a process crash may prevent the interrupted request's
+usage receipt from being recorded. This standalone recovery does not restore
+the surrounding run's dollar budget. Missing worktrees and exhausted attempt
+limits require a fresh run.
+
+Interrupted cascade graphs also have checkpoints under
+`$XDG_CACHE_HOME/cascade/run-checkpoints` (default `~/.cache/cascade/run-checkpoints`).
+The run log and `read_run_log` show their paths. Resume the saved graph with:
+
+```sh
+cascade-cli resume-run /path/to/run-checkpoint.json --provider openrouter --orchestrator openai --json
+```
+
+Omit `--orchestrator` for a run that had no supervisor; add
+`--escalation-provider NAME` when recovering with a separate escalation lane.
+Recovery preserves the plan, dependency order, completed worker results,
+supervisor decisions, recorded spend, and original round/retry limits. It
+rebuilds integration from the last committed snapshot, so a crash during a merge
+does not apply a patch twice. Pending workers keep their own checkpoints and
+candidate edits. The source checkout must still match its saved commit and
+working-tree contents. A recovered result remains available for review and
+`/apply`; `resume-run` itself does not modify the source checkout.
+
+OpenRouter configurations can explicitly set `reasoning` alongside `max_tokens`,
+for example `reasoning: {effort: low}` or `reasoning: {enabled: false}` where the
+model supports it. These settings also carry into the tools-withheld summary
+request. The parser evaluations have not established a universally better
+reasoning setting, so no new model-wide defaults are imposed.
+
+HTTP cancellation interrupts the caller's wait for headers or streamed data and
+discards late tool calls. It shuts down the request socket when available;
+remote generation may still incur charges, and missing receipts remain unknown.
+Usage already received is retained even if the final summary is cancelled.
 
 While a run is live a checklist sits above the composer showing each task, what
 it is waiting on, and the last action of every running worker. Completed tasks,

@@ -83,6 +83,8 @@ class ProviderConfig:
     base_url: Optional[str] = None
     temperature: float = 0.7
     max_tokens: Optional[int] = None
+    # Explicit OpenRouter reasoning controls; None preserves per-model defaults.
+    reasoning: Optional[dict] = None
     fallback_model: Optional[str] = None
     # The model's real context window in tokens when explicitly configured
     # (local/glm ship 32768). None means "unknown" — resolve through
@@ -127,6 +129,8 @@ class ProviderConfig:
     # silence, not work: a turn that keeps making progress may run longer.
     acp_timeout: float = 300.0
     acp_models: Optional[list[dict]] = None
+    models: list[str] | dict[str, str] | None = None
+    discover_models: bool = True
 
     @property
     def effective_price_cliff(self) -> Optional[int]:
@@ -182,6 +186,14 @@ class BaseProvider(ABC):
         self._workdir_override: Optional[str] = None
         self._cancellation = threading.local()
 
+    def model_choices(self) -> list[tuple[str, str]]:
+        """Return provider-specific (ID, label) pairs using metadata only.
+
+        Adapters may implement this for a provider's API catalog or a local
+        harness inventory. The picker calls it off the UI thread.
+        """
+        return []
+
     def record_wire_turn(self, messages: list[dict], format: str = "openai", *, model: str | None = None) -> None:
         """Keep a detached native turn for same-model continuation and persistence."""
         import json
@@ -193,6 +205,9 @@ class BaseProvider(ABC):
         if len(encoded) <= 2_000_000:
             self.last_wire_turn = {"model": model or self.config.model, "format": format,
                                    "messages": json.loads(encoded)}
+        checkpoint = getattr(self, "wire_checkpoint_callback", None)
+        if checkpoint is not None:
+            checkpoint()
 
     @property
     def last_usage(self) -> Optional[Usage]:

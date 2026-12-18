@@ -2,11 +2,48 @@
 
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from cascade.providers.base import ProviderConfig
 from cascade.providers.claude import ClaudeProvider, _cache_last_message
 from cascade.providers.usage import Usage
+
+
+def test_claude_api_choices_use_anthropic_models_endpoint():
+    def handler(request):
+        assert request.method == "GET"
+        assert request.url.path == "/v1/models"
+        assert request.url.params["limit"] == "1000"
+        assert request.headers["x-api-key"] == "test-api-key"
+        assert request.headers["anthropic-version"] == "2023-06-01"
+        return httpx.Response(200, json={"data": [{"id": "claude-sonnet-5", "display_name": "Claude Sonnet 5"}]})
+
+    p = ClaudeProvider(ProviderConfig(api_key="test-api-key", model="claude-opus-5"))
+    p.client.close()
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        p.client = client
+        assert p.model_choices() == [("claude-sonnet-5", "Claude Sonnet 5")]
+
+
+@pytest.mark.parametrize("binary,choices", [("/bin/claude", ["opus", "sonnet", "haiku"]), (None, [])])
+def test_claude_code_choices_do_not_use_the_api(binary, choices):
+    def handler(request):
+        pytest.fail(f"Unexpected Claude catalog API request to {request.url}")
+
+    with patch("cascade.providers.claude.shutil.which", return_value=binary):
+        p = ClaudeProvider(ProviderConfig(api_key="sk-ant-oat01-test", model="claude-opus-5"))
+    p.client.close()
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        p.client = client
+        with patch.object(p, "_cli_model_choices", return_value=None):
+            assert [model for model, _ in p.model_choices()] == choices
+        if binary:
+            p.config.model = choices[1]
+            with patch("cascade.providers.claude.stream_cli_proxy", return_value=iter(["OK"])) as stream:
+                assert p.ask([{"role": "user", "content": "Hello"}]) == "OK"
+            command = stream.call_args.args[0].cmd_args
+            assert command[command.index("--model") + 1] == "sonnet"
 
 
 def test_cache_last_message_wraps_string_content_with_breakpoint():

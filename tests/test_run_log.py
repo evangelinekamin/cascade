@@ -329,3 +329,20 @@ def test_the_ledger_links_the_plan_and_base_sha(tmp_path, monkeypatch):
     metadata = ledger.get_run(live_run.id)["metadata"]
     assert metadata["plan_path"] == session.saved_path
     assert metadata["base_sha"] == head
+
+
+
+def test_resume_preserves_valid_records_after_a_torn_last_append(tmp_path, monkeypatch):
+    monkeypatch.setenv("CASCADE_RUN_LOG_ROOT", str(tmp_path))
+    log = RunLog("interrupted")
+    log.append("first")
+    log._fh.close()
+    with Path(log.path).open("a") as handle:
+        handle.write('{"seq":1,"kind":"unfinished')
+    recovered = RunLog("interrupted")
+    recovered.append("resumed")
+    recovered._fh.close()
+    records = records_from(log.path)
+    assert [r["kind"] for r in records] == ["first", "resumed"]
+    assert [r["seq"] for r in records] == [0, 1]
+    assert "unfinished" in Path(log.path).read_text()

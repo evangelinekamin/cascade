@@ -10,6 +10,7 @@ from typing import Optional, Iterator, TYPE_CHECKING
 import json
 import os
 import shutil
+from ._interruptible_http import interruptible_stream
 import httpx
 from .base import BaseProvider, ProviderConfig, Message, ToolEvent, ToolEventCallback
 from ._cli_proxy import CLIProxyConfig, GeminiEventHandler, stream_cli_proxy
@@ -194,6 +195,37 @@ class GeminiProvider(BaseProvider):
             return self.config.model.replace("pro", "flash")
         return None
 
+    def model_choices(self) -> list[tuple[str, str]]:
+        from ._model_catalog import fetch_model_rows, model_pairs
+
+        if self._use_acp:
+            from ._antigravity_acp import discover_models
+
+            rows = discover_models(self.config)
+            self.last_acp_models = rows
+            return model_pairs(rows, id_key="modelId")
+        if self._use_cli_proxy:
+            # Documented Gemini CLI --model aliases. The CLI resolves them
+            # using its runtime configuration and the signed-in account.
+            return [
+                (alias, "Gemini CLI routing alias")
+                for alias in ("auto", "pro", "flash", "flash-lite")
+            ]
+        headers, params = self._auth_params()
+        models = []
+        for _ in range(5):
+            page = fetch_model_rows(self.client, self.base_url, headers, params=params)
+            for row in page.get("models", []):
+                if isinstance(row, dict) and "generateContent" in row.get("supportedGenerationMethods", []):
+                    for model, label in model_pairs([row], id_key="name", label_key="displayName"):
+                        model_id = model.removeprefix("models/")
+                        models.append((model_id, model_id if label == model else label))
+            token = page.get("nextPageToken")
+            if not token:
+                break
+            params = {"pageToken": token}
+        return models
+
     def _auth_params(self) -> tuple[dict, dict]:
         """Return (headers, params) for authentication.
 
@@ -328,7 +360,7 @@ class GeminiProvider(BaseProvider):
                 ],
             }
 
-            with self.client.stream(
+            with interruptible_stream(self.client, self.raise_if_cancelled,
                 "POST", url, json=payload, params=params, headers=headers
             ) as response, self.cancellation_callback(
                 getattr(response, "close", lambda: None)

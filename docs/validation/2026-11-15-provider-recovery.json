@@ -1,0 +1,145 @@
+{
+  "openai": {
+    "provider": "openai",
+    "model": "gpt-6-astra",
+    "passed": true,
+    "replies": [
+      "orchid-729",
+      "orchid-729"
+    ],
+    "wire_formats": [
+      "responses",
+      "responses"
+    ],
+    "native_session_reused": false,
+    "usage": [
+      {
+        "input": 1068,
+        "output": 27,
+        "cost": null
+      },
+      {
+        "input": 596,
+        "output": 8,
+        "cost": null
+      }
+    ],
+    "seconds": 33.73,
+    "openrouter_reserved_upper_bound": 0.0,
+    "openrouter_requests": 0
+  },
+  "claude": {
+    "provider": "claude",
+    "model": "claude-fable-5",
+    "passed": true,
+    "replies": [
+      "CASCADE_PROBE_VALUE=orchid-729",
+      "orchid-729"
+    ],
+    "wire_formats": [
+      "claude-cli",
+      "claude-cli"
+    ],
+    "native_session_reused": true,
+    "usage": [
+      {
+        "input": 4,
+        "output": 310,
+        "cost": null
+      },
+      {
+        "input": 2,
+        "output": 7,
+        "cost": null
+      }
+    ],
+    "seconds": 13.25,
+    "openrouter_reserved_upper_bound": 0.0,
+    "openrouter_requests": 0
+  },
+  "gemini": {
+    "provider": "gemini",
+    "model": "gemini-3.8-flash-low",
+    "passed": true,
+    "replies": [
+      "orchid-729",
+      "orchid-729"
+    ],
+    "wire_formats": [
+      "antigravity-acp",
+      "antigravity-acp"
+    ],
+    "native_session_reused": true,
+    "usage": [
+      {
+        "input": null,
+        "output": null,
+        "cost": null
+      },
+      {
+        "input": null,
+        "output": null,
+        "cost": null
+      }
+    ],
+    "seconds": 42.01,
+    "openrouter_reserved_upper_bound": 0.0,
+    "openrouter_requests": 0
+  },
+  "openrouter": {
+    "provider": "openrouter",
+    "model": "xiaomi/mimo-v2.6-flash",
+    "passed": true,
+    "replies": [
+      "CASCADE_PROBE_VALUE=orchid-729",
+      "CASCADE_PROBE_VALUE=orchid-729"
+    ],
+    "wire_formats": [
+      "openai",
+      "openai"
+    ],
+    "native_session_reused": false,
+    "usage": [
+      {
+        "input": 978,
+        "output": 48,
+        "cost": 0.0001222848
+      },
+      {
+        "input": 143,
+        "output": 35,
+        "cost": 2.58528e-05
+      }
+    ],
+    "seconds": 8.94,
+    "openrouter_reserved_upper_bound": 0.157248,
+    "openrouter_requests": 3
+  },
+  "recovery": {
+    "passed": true,
+    "iterations": 2,
+    "attempts": [
+      {
+        "passed": false,
+        "transport_failure": true
+      },
+      {
+        "passed": true,
+        "transport_failure": false
+      }
+    ],
+    "external_check_passed": true,
+    "injected_failures": 3,
+    "reported_cost": 0.00031542720000000003,
+    "reserved_upper_bound": 0.35726399999999997,
+    "requests": 5,
+    "seconds": 28.79
+  },
+  "total_reported_openrouter_cost_usd": 0.0059044984,
+  "project_probes_report": "2026-11-15-project-evaluation.json",
+  "reported_project_probes_cost_usd": 0.0054409336,
+  "regression_validation": {
+    "passed": 3088,
+    "seconds": 140.92
+  }
+}

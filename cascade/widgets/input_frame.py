@@ -14,7 +14,7 @@ from textual.widgets import Static, Label, TextArea
 from textual.reactive import reactive
 
 from ..clipboard_image import image_paths_in, read_clipboard_image
-from ..theme import MODE_CYCLE, MODES, PALETTE, get_provider_tint
+from ..theme import MODE_CYCLE, MODES, PALETTE, WORK_MODES, get_provider_tint
 from ..commands import get_matching_commands, is_known_command, live_mode_bindings
 from ..ui.grid import fit, lead
 from ..ui.ledger import fields, section_rule, stack
@@ -624,7 +624,7 @@ class FramedInput(Widget):
 
 
 class ModeSwitcher(Static):
-    """Transient mode/model ledger opened by Shift+Tab."""
+    """Workflows available to the next prompt."""
 
     DEFAULT_CSS = f"""
     ModeSwitcher {{
@@ -661,32 +661,13 @@ class ModeSwitcher(Static):
 
     def render(self) -> Text:
         width = max(1, self.size.width or 80)
-        columns = 4 if width >= 72 else 2
-        field_width = max(12, min(16, (width - lead(width)) // columns))
-        bindings = _live_bindings(self)
-        available = set(self._providers) if self._providers else {
-            bindings[name]["provider"] for name in MODE_CYCLE
-        }
-
-        names: list[Text] = []
-        underlines: list[Text] = []
-        models: list[Text] = []
-        for name in MODE_CYCLE[:columns]:
-            binding = bindings[name]
-            provider = binding["provider"]
-            enabled = provider in available
+        field_width = max(1, min(22, (width - lead(width)) // len(WORK_MODES)))
+        names, underlines, descriptions = [], [], []
+        for name, description in zip(WORK_MODES, ("one agent", "team of agents", "retry with tests")):
             selected = name == self._selected
-            name_style = (
-                f"bold {PALETTE.bright}" if selected and enabled
-                else PALETTE.text if enabled else PALETTE.faint
-            )
-            underline_style = PALETTE.accent if selected and enabled else PALETTE.ghost
-            names.append(Text(name, style=name_style))
-            underlines.append(Text("▔" * min(6, len(name) + 1), style=underline_style))
-            model = Text()
-            model.append("▌", style=get_provider_tint(provider) if enabled else PALETTE.ghost)
-            model.append(binding["model"], style=PALETTE.text_dim if enabled else PALETTE.faint)
-            models.append(model)
+            names.append(Text(name, style=f"bold {PALETTE.bright}" if selected else PALETTE.text))
+            underlines.append(Text("▔" * len(name), style=PALETTE.accent if selected else PALETTE.ghost))
+            descriptions.append(Text(description, style=PALETTE.text_dim))
 
         def row(items: list[Text]) -> Text:
             # The strip opens directly above the composer, so its columns
@@ -703,5 +684,5 @@ class ModeSwitcher(Static):
             ),
             row(names),
             row(underlines),
-            row(models),
+            row(descriptions),
         ])

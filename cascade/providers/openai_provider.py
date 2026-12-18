@@ -1,15 +1,18 @@
 """OpenAI API and native subscription-backed Codex Responses provider."""
 import json
+import re
 from typing import Optional, Iterator, TYPE_CHECKING
+from ._interruptible_http import interruptible_stream
 import httpx
 from .base import BaseProvider, ProviderConfig, Message, ToolEventCallback
 from ._image_parts import content_for_openai
+from ._model_catalog import fetch_model_rows, model_pairs
 from .usage import Usage
 from ..context.budget import window_for
 from ._openai_tools import openai_ask_with_tools
-from ._responses import ResponsesTurn
+from ._responses import CODEX_BASE_URL, ResponsesTurn
 from .registry import register_provider
-from ..codex_auth import CodexCredentials
+from ..codex_auth import CodexCredentials, cli_auth_path, read_auth, token_fields
 
 if TYPE_CHECKING:
     from ..tools.schema import ToolDef
@@ -42,6 +45,66 @@ class OpenAIProvider(BaseProvider):
 
     def _headers(self):
         return {"Authorization": f"Bearer {self.config.api_key}", "Content-Type": "application/json"}
+
+    def _codex_headers(self, *, rejected_token=None):
+        token, account = self._credentials.get(self.client, rejected_token=rejected_token)
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "cascade/native-codex",
+        }
+        if account:
+            headers["ChatGPT-Account-Id"] = account
+        return headers
+
+    @staticmethod
+    def _codex_model_pairs(rows):
+        if not isinstance(rows, list):
+            raise TypeError("Expected a Codex model list")
+        visible = [row for row in rows if isinstance(row, dict) and row.get("visibility") == "list"]
+        return model_pairs(visible, id_key="slug", label_key="display_name")
+
+    def _fetch_codex_model_catalog(self, version):
+        url = f"{CODEX_BASE_URL}/models"
+        params = {"client_version": version}
+        headers = self._codex_headers()
+        try:
+            return fetch_model_rows(self.client, url, headers, params=params)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 401:
+                raise
+            rejected = headers["Authorization"].removeprefix("Bearer ")
+            return fetch_model_rows(
+                self.client, url, self._codex_headers(rejected_token=rejected), params=params,
+            )
+
+    def _codex_model_choices(self):
+        cli_path = cli_auth_path()
+        cache = read_auth(cli_path.with_name("models_cache.json"))
+        version = cache.get("client_version")
+        if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+            # A native Cascade login can discover models without a Codex install.
+            version = "0.171.0"
+        try:
+            catalog = self._fetch_codex_model_catalog(version)
+            return self._codex_model_pairs(catalog.get("models"))
+        except (httpx.HTTPError, TypeError, ValueError, RuntimeError):
+            # An offline catalog is only usable for the CLI's signing identity.
+            active_file = self._credentials.path
+            active = token_fields(read_auth(active_file)) if active_file else {}
+            cli = token_fields(read_auth(cli_path))
+            token = active.get("access_token") or self._credentials.token
+            if token and token == cli.get("access_token") and isinstance(cache.get("models"), list):
+                rows = self._codex_model_pairs(cache["models"])
+                if rows:
+                    return [(model, f"{label} (cached)") for model, label in rows]
+            raise
+
+    def model_choices(self) -> list[tuple[str, str]]:
+        if self._use_codex_oauth:
+            return self._codex_model_choices()
+        catalog = fetch_model_rows(self.client, f"{self.base_url.rstrip('/')}/models", self._headers())
+        return model_pairs(catalog.get("data"))
 
     def ask(self, messages, system=None):
         return "".join(self.stream(messages, system))
@@ -77,7 +140,7 @@ class OpenAIProvider(BaseProvider):
             if self.config.max_tokens:
                 payload["max_tokens"] = self.config.max_tokens
 
-            with self.client.stream(
+            with interruptible_stream(self.client, self.raise_if_cancelled,
                 "POST", url, json=payload, headers=self._headers()
             ) as response, self.cancellation_callback(
                 getattr(response, "close", lambda: None)

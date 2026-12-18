@@ -14,6 +14,7 @@ from pathlib import Path
 from ._acp_transport import AcpProcess, AcpError, AcpRpcError
 from ._acp_tools import ToolBridge
 from .base import ToolEvent
+from ._model_catalog import model_pairs
 from .usage import Usage
 from ..tools.executor import ToolExecutor
 from ..tools.permissions import permission_context_from_messages
@@ -58,9 +59,10 @@ def agent_env(config):
     return env
 
 
-def initialize(process):
+def initialize(process, *, timeout=90, ceiling=None):
     result = process.request('initialize', {'protocolVersion': 1, 'clientCapabilities': {},
-        'clientInfo': {'name': 'cascade', 'title': 'Cascade', 'version': '0.3.0'}})
+        'clientInfo': {'name': 'cascade', 'title': 'Cascade', 'version': '0.3.0'}},
+        timeout=timeout, ceiling=ceiling)
     if result.get('protocolVersion') != 1:
         raise AcpError('Antigravity negotiated an unsupported ACP version')
     return result
@@ -88,6 +90,26 @@ def login(config, on_stderr=print):
         process.request('authenticate', {'methodId': 'oauth-personal'}, timeout=600)
         session = process.request('session/new', {'cwd': os.getcwd(), 'mcpServers': []})
         return session.get('models') or {}
+    finally:
+        process.close()
+
+
+def discover_models(config) -> list[dict]:
+    """Read ACP session metadata without authenticating or sending a prompt."""
+    home = agent_home(config)
+    if not (home / 'antigravity-acp/acp_token.json').is_file():
+        raise AcpError('Sign in first with cascade-cli login gemini (Google Antigravity ACP)')
+    cwd = os.getcwd()
+    process = AcpProcess(agent_command(config), cwd=cwd, env=agent_env(config))
+    try:
+        process.start()
+        initialize(process, timeout=4, ceiling=4)
+        session = process.request('session/new', {'cwd': cwd, 'mcpServers': []}, timeout=4, ceiling=4)
+        models = session.get('models')
+        rows = models.get('availableModels') if isinstance(models, dict) else None
+        if not isinstance(rows, list) or (rows and not model_pairs(rows, id_key='modelId')):
+            raise AcpError('Antigravity did not return an account model catalog')
+        return rows
     finally:
         process.close()
 

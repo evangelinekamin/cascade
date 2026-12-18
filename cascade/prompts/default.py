@@ -7,6 +7,8 @@ and conventions into a single coherent system prompt.
 from datetime import datetime
 from typing import Optional
 
+from ..theme import normalize_work_mode
+
 
 DEFAULT_IDENTITY = (
     "You are Cascade, a multi-model AI assistant for software work, running in "
@@ -108,6 +110,7 @@ Handoff:
 # ---------------------------------------------------------------------------
 
 MODE_DIRECTIVES: dict[str, str] = {
+    "general": "Work directly with the user as the sole agent. Do the investigation and edits yourself. When asked to plan, discuss the plan before implementing it.",
     # The plan -> approve -> hand off -> check -> report loop. The approval
     # rules carry the weight: "a request is not approval" stops a planner from
     # starting on its own, and "a clear yes approves the whole plan" stops it
@@ -168,7 +171,7 @@ Be thorough and skeptical. Do not treat reading code as proof that it works.""",
 
 def get_mode_directive(mode: str) -> str:
     """Return the system prompt directive for a given mode, or empty string."""
-    return MODE_DIRECTIVES.get(mode, "")
+    return MODE_DIRECTIVES.get(normalize_work_mode(mode), "")
 
 
 def build_default_prompt(current_date: Optional[str] = None) -> str:

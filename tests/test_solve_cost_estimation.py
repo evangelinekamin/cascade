@@ -99,6 +99,21 @@ def test_real_reported_cost_wins_over_the_estimate(monkeypatch):
     assert costs == [(0.99, REPORTED)]
 
 
+def test_failed_attempt_still_credits_reported_usage(monkeypatch):
+    _patch_worker_env(monkeypatch)
+    provider = _FakeProvider("claude-opus-4-8", Usage(input=1000, output=500, cost=0.01), cost=0.01)
+
+    def interrupted(*args, **kwargs):
+        raise RuntimeError("503 after completed rounds")
+
+    monkeypatch.setattr(solve_mod, "run_agent_in_worktree", interrupted)
+    costs = []
+    result, _, _, tokens, breakdown = _run(provider, on_cost=lambda amount, source: costs.append(amount))
+    assert not result.passed
+    assert dict(breakdown) == pytest.approx({"claude": 0.01})
+    assert costs == [0.01]
+
+
 def test_unknown_model_contributes_no_cost(monkeypatch):
     _patch_worker_env(monkeypatch)
     usage = Usage(input=1000, output=500)

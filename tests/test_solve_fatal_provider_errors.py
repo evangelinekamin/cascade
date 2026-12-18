@@ -125,8 +125,8 @@ def test_a_fatal_abort_reports_progress_and_records_the_attempt(monkeypatch):
     assert not any(phase == "provider-error" for phase, _ in events)
 
 
-def test_a_fatal_death_mid_edit_rewinds_the_worktree(tmp_path, monkeypatch):
-    """No retry follows, so half-finished work must not be left to be merged."""
+def test_a_fatal_death_retains_candidate_without_passing_verification(tmp_path, monkeypatch):
+    """Keep evidence for recovery, but never mark an interrupted candidate green."""
     import subprocess
 
     root = tmp_path / "wt"
@@ -154,8 +154,8 @@ def test_a_fatal_death_mid_edit_rewinds_the_worktree(tmp_path, monkeypatch):
     )
 
     assert result.passed is False
-    assert (root / "keep.py").read_text() == "original\n"
-    assert not (root / "half.py").exists()
+    assert (root / "keep.py").read_text() == "clobbered\n"
+    assert (root / "half.py").exists()
 
 
 CEILING_MESSAGE = (

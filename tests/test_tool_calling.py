@@ -683,13 +683,13 @@ class TestOpenRouterToolCalling:
         }
         fallback_response.raise_for_status = MagicMock()
 
-        with patch.object(prov.client, "post", side_effect=[httpx.HTTPStatusError("503", request=first_request, response=first_response), fallback_response]) as mock_post:
+        with patch.object(prov.client, "post", side_effect=[httpx.HTTPStatusError("503", request=first_request, response=first_response)] * 3 + [fallback_response]) as mock_post, patch("cascade.providers._openai_tools._sleep_cancellably"):
             result, log = prov.ask_with_tools(_msgs("test"), tools)
 
         assert result == "OK"
         assert log == []
         first_payload = mock_post.call_args_list[0].kwargs["json"]
-        second_payload = mock_post.call_args_list[1].kwargs["json"]
+        second_payload = mock_post.call_args_list[3].kwargs["json"]
         assert first_payload["model"] == "qwen/qwen3.5-9b"
         assert second_payload["model"] == "minimax/minimax-m2.5"
 

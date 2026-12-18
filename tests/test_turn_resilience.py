@@ -206,13 +206,21 @@ def test_a_400_is_never_retried(monkeypatch):
     assert client.calls == 1
 
 
-def test_503_is_left_to_the_model_fallback(monkeypatch):
-    """Switching models beats sleeping, and two remedies must not race."""
+@pytest.mark.parametrize("status", [429, 502, 503])
+@pytest.mark.parametrize("stream", [False, True])
+def test_transient_status_retries_without_replaying_completed_tools(monkeypatch, status, stream):
+    """The same pending round is retried, preserving earlier tool evidence."""
     _no_wait(monkeypatch)
-    client = _Client([_status_error(503), _round("unreachable")])
-    with pytest.raises(RuntimeError):
-        _call(client)
-    assert client.calls == 1
+    client = _RecordingClient([
+        _round(call_id="write1", tool="write_file", args={"path": "result.txt", "content": "ok"}),
+        _status_error(status),
+        _round("recovered"),
+    ])
+    text, log = _call(client, stream=stream)
+    assert text == "recovered"
+    assert len(log) == 1
+    assert client.calls == 3
+    assert client.sent[1] == client.sent[2]
 
 
 def test_a_retry_is_announced(monkeypatch):
@@ -317,6 +325,20 @@ def test_repeated_truncation_stops_instead_of_looping(stream):
     assert tool_log == []
     assert "token limit" in text and "handing off" in text
     assert client.calls == _TRUNCATION_ABORT
+
+
+@_TRANSPORTS
+@pytest.mark.parametrize("content", ["", "I will update the parser"])
+def test_output_limit_without_tool_calls_reports_limit_without_narration_retry(stream, content):
+    body = _round(content, finish="length")
+    body["usage"] = {"prompt_tokens": 100, "completion_tokens": 512}
+    client = _Client([body])
+    usage = []
+    text, tool_log = _call(client, stream=stream, on_usage=usage.append)
+    assert "output token limit" in text and "max_tokens" in text
+    assert "described the edit" not in text
+    assert client.calls == 1 and tool_log == []
+    assert usage[-1].output == 512
 
 
 @_TRANSPORTS
@@ -622,3 +644,20 @@ def test_no_wrap_up_when_the_model_already_answered():
     )
     assert text == "all done"
     assert client.calls == 2
+
+
+@_TRANSPORTS
+def test_cancelled_wrap_up_keeps_usage_and_reasoning_policy(stream):
+    from cascade.swarm.lifecycle import RunCancelled
+    body = _round("editing", "one", "write_file", {"path":"a.py"})
+    body["usage"] = {"prompt_tokens":100,"completion_tokens":40,"cost":0.01}
+    client = _RecordingClient([body, RunCancelled("deadline")])
+    usages=[]
+    with pytest.raises(RunCancelled):
+        openai_ask_with_tools(client=client,url="http://x",headers={},model="mimo",
+            temperature=0,max_tokens=8192,messages=[{"role":"user","content":"edit"}],
+            tools=_tools(),max_rounds=1,stream=stream,on_usage=usages.append,
+            extra_payload={"reasoning":{"enabled":False}})
+    assert usages[-1].output==40 and usages[-1].cost==.01
+    # RecordingClient saves messages only; a dedicated payload capture checks
+    # wrap-up settings in the model-settings tests.

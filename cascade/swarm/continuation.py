@@ -147,6 +147,7 @@ def round_digest(
     round_index: int,
     merged_green: bool,
     merged_error: str = "",
+    verification_output: str = "",
     superseded: Iterable[str] = (),
 ) -> str:
     """What the round did, in the shape ``read_run_log`` reports a finished run.
@@ -191,6 +192,8 @@ def round_digest(
             "The merged tree does NOT pass the project's test command"
             + (f": {merged_error}" if merged_error else ".")
         )
+    if verification_output:
+        lines.extend(["", "Merged verification output (command evidence):", verification_output])
     return "\n".join(lines)
 
 

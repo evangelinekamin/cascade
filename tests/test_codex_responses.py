@@ -42,6 +42,56 @@ def provider(handler, **config):
     return p
 
 
+def test_codex_choices_use_local_cache_and_send_exact_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    auth = tmp_path / "auth.json"
+    auth.write_text(json.dumps({"tokens": {"access_token": "eyJ.e30.signature"}}))
+
+    def handler(request):
+        if request.method == "GET":
+            assert request.url.path == "/backend-api/codex/models"
+            return httpx.Response(503)
+        assert request.method == "POST"
+        assert json.loads(request.content)["model"] == "gpt-6.2-astra"
+        return completed([message("OK")])
+
+    p = provider(handler)
+    with pytest.raises(httpx.HTTPStatusError):
+        p.model_choices()
+    cache = tmp_path / "models_cache.json"
+    cache.write_text(json.dumps({"models": [
+        {"slug": "gpt-6.2-astra", "display_name": "GPT-6.2 Astra", "visibility": "list"},
+        {"slug": "hidden", "visibility": "hide"},
+        {"slug": "gpt-6.2-sol", "visibility": "list"},
+        {"visibility": "list"},
+        None,
+    ]}))
+    assert p.model_choices() == [
+        ("gpt-6.2-astra", "GPT-6.2 Astra (cached)"),
+        ("gpt-6.2-sol", "gpt-6.2-sol (cached)"),
+    ]
+    p.config.model = p.model_choices()[0][0]
+    assert p.ask([{"role": "user", "content": "Hello"}]) == "OK"
+    cache.write_text("malformed")
+    with pytest.raises(httpx.HTTPStatusError):
+        p.model_choices()
+
+
+def test_openai_api_choices_use_the_configured_models_endpoint():
+    def handler(request):
+        assert request.method == "GET"
+        assert request.url == "https://provider.example/v1/models"
+        assert request.headers["authorization"] == "Bearer test-api-key"
+        return httpx.Response(200, json={"data": [{"id": "gpt-6-terra"}]})
+
+    p = OpenAIProvider(ProviderConfig(api_key="test-api-key", model="gpt-6-astra",
+                                      base_url="https://provider.example/v1/"))
+    p.client.close()
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        p.client = client
+        assert p.model_choices() == [("gpt-6-terra", "gpt-6-terra")]
+
+
 def test_native_tools_reasoning_stream_and_second_turn():
     requests = []
     reasoning = {"id": "rs_1", "type": "reasoning", "encrypted_content": "opaque-secret",

@@ -153,7 +153,19 @@ def records_from(log_path: "str | Path") -> list[dict[str, Any]]:
         text = Path(log_path).read_text(encoding="utf-8")
     except OSError:
         return []
-    return [json.loads(line) for line in text.splitlines() if line.strip()]
+    records = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            # A hard exit can tear the last append. Keep the raw fragment for
+            # forensics, but it cannot hide valid records before/after recovery.
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
 
 
 class RunLog:
@@ -178,6 +190,11 @@ class RunLog:
         self._dir = runs_root() / self.run_id
         self._log_path = self._dir / "log.jsonl"
         self._fh = self._open()
+        if self._log_path.exists():
+            try:
+                self._seq = max((r.get("seq", -1) for r in records_from(self._log_path)), default=-1) + 1
+            except (OSError, ValueError):
+                pass
 
     def _open(self):
         try:
@@ -185,7 +202,16 @@ class RunLog:
             _prune(runs_root())
             # Append mode: even if a run dir is somehow reused, existing records
             # are never truncated -- the log is meant to be immutable history.
-            return open(self._log_path, "a", encoding="utf-8")
+            needs_newline = False
+            if self._log_path.exists() and self._log_path.stat().st_size:
+                with self._log_path.open("rb") as previous:
+                    previous.seek(-1, 2)
+                    needs_newline = previous.read(1) != b"\n"
+            handle = open(self._log_path, "a", encoding="utf-8")
+            if needs_newline:
+                handle.write("\n")
+                handle.flush()
+            return handle
         except Exception:
             return None
 
